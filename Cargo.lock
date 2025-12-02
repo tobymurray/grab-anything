@@ -378,6 +378,7 @@ dependencies = [
  "serde",
  "serde-wasm-bindgen",
  "shared",
+ "uuid",
 ]
 
 [[package]]
@@ -1473,6 +1474,7 @@ name = "shared"
 version = "0.1.0"
 dependencies = [
  "serde",
+ "uuid",
 ]
 
 [[package]]
@@ -1756,6 +1758,7 @@ checksum = "e2e054861b4bd027cd373e18e8d8d8e6548085000e41290d95ce0c373a654b4a"
 dependencies = [
  "getrandom",
  "js-sys",
+ "serde_core",
  "wasm-bindgen",
 ]
 

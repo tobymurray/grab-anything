@@ -3,6 +3,7 @@ use leptos::wasm_bindgen::JsValue;
 use serde_wasm_bindgen;
 use serde_wasm_bindgen::{from_value, to_value};
 use shared::Item;
+use uuid::Uuid;
 
 const DB_NAME: &str = "grab-anything";
 const STORE_NAME: &str = "items";
@@ -31,9 +32,8 @@ pub async fn get_all_items(db: &Database<JsValue>) -> Result<Vec<Item>, JsValue>
     db.transaction(&[STORE_NAME])
         .run(|t| async move {
             let store = t.object_store(STORE_NAME)?;
-            let values = store.get_all(None).await?; // Vec<JsValue>
+            let values = store.get_all(None).await?;
 
-            // Deserialize each JS value into Item
             let items = values
                 .into_iter()
                 .map(|js_val| from_value(js_val).map_err(|e| JsValue::from_str(&e.to_string())))
@@ -60,14 +60,13 @@ pub async fn put_item(db: &Database<JsValue>, item: &Item) -> Result<(), JsValue
         .map_err(js_error)
 }
 
-/// Delete an item by ID.
-pub async fn delete_item(db: &Database<JsValue>, id: u64) -> Result<(), JsValue> {
-    let id = id;
+/// Delete an item by UUID.
+pub async fn delete_item(db: &Database<JsValue>, id: Uuid) -> Result<(), JsValue> {
     db.transaction(&[STORE_NAME])
         .rw()
         .run(move |t| async move {
             let store = t.object_store(STORE_NAME)?;
-            store.delete(&JsValue::from_f64(id as f64)).await?;
+            store.delete(&JsValue::from_str(&id.to_string())).await?;
             Ok(())
         })
         .await

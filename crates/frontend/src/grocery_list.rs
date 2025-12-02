@@ -2,8 +2,9 @@ use leptos::prelude::{ElementChild, For, Get, OnAttribute, Set};
 use leptos::reactive::spawn_local;
 use leptos::{prelude::RwSignal, *};
 use shared::Item;
+use uuid::Uuid;
 
-use crate::storage::{get_all_items, open_db, put_item};
+use crate::storage::{delete_item, get_all_items, open_db, put_item};
 
 #[component]
 pub fn GroceryList() -> impl IntoView {
@@ -24,12 +25,7 @@ pub fn GroceryList() -> impl IntoView {
         move |_| {
             // Generate the new item
             let mut current = items.get().to_vec();
-            let new_item = Item {
-                id: current.len() as u64 + 1,
-                name: format!("Item {}", current.len() + 1),
-                completed: false,
-                quantity: 1,
-            };
+            let new_item = Item::new(format!("Item {}", current.len() + 1), 1);
             current.push(new_item.clone());
             items.set(current);
 
@@ -44,6 +40,19 @@ pub fn GroceryList() -> impl IntoView {
         }
     };
 
+    fn remove_item(items: RwSignal<Vec<Item>>, item_id: Uuid) {
+        // Remove from signal
+        let mut current = items.get().to_vec();
+        current.retain(|i| i.id != item_id);
+        items.set(current);
+
+        // Remove from IndexedDB asynchronously
+        spawn_local(async move {
+            let db = open_db().await.unwrap();
+            delete_item(&db, item_id).await.unwrap();
+        });
+    }
+
     view! {
         <div>
             <h2>"Grocery List"</h2>
@@ -52,7 +61,17 @@ pub fn GroceryList() -> impl IntoView {
                 <For
                     each=move || items.get()
                     key=|item| item.id
-                    children=move |item| view! { <li>{item.name}</li> }
+                    children=move |item| {
+                        let items = items.clone();
+                        let item_id = item.id;
+                        let item_name = item.name.clone(); // clone name too
+                        view! {
+                            <li>
+                                {item_name}
+                                <button on:click=move |_| remove_item(items.clone(), item_id)>"Delete"</button>
+                            </li>
+                        }
+                    }
                 />
             </ul>
         </div>
