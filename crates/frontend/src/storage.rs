@@ -1,5 +1,8 @@
+use std::rc::Rc;
+
 use indexed_db::{Database, Factory};
 use leptos::wasm_bindgen::JsValue;
+use once_cell::unsync::OnceCell;
 use serde_wasm_bindgen;
 use serde_wasm_bindgen::{from_value, to_value};
 use shared::Item;
@@ -8,7 +11,24 @@ use uuid::Uuid;
 const DB_NAME: &str = "grab-anything";
 const STORE_NAME: &str = "items";
 
-/// Open (or create) the IndexedDB database.
+thread_local! {
+    static DB: OnceCell<Rc<Database<JsValue>>> = OnceCell::new();
+}
+
+/// Initialize the database and store it in a thread-local cell.
+/// This no longer spawns anything — just returns a Future for the caller to await.
+pub async fn init_db() -> Result<(), JsValue> {
+    let db = open_db().await?;
+    DB.with(|cell| {
+        cell.set(Rc::new(db)).ok();
+    });
+    Ok(())
+}
+
+pub fn db() -> Rc<Database<JsValue>> {
+    DB.with(|cell| cell.get().expect("DB not initialized").clone())
+}
+
 pub async fn open_db() -> Result<Database<JsValue>, JsValue> {
     let factory = Factory::<JsValue>::get().map_err(js_error)?;
 
