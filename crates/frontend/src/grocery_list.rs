@@ -1,6 +1,6 @@
-use leptos::prelude::{Effect, ElementChild, For, Get, OnAttribute, Set, Show};
+use leptos::prelude::{ElementChild, For, Get, OnAttribute, RwSignal, Set, Show};
 use leptos::reactive::spawn_local;
-use leptos::{prelude::RwSignal, *};
+use leptos::*;
 use shared::Item;
 
 use crate::storage::{db, delete_item, get_all_items, init_db, put_item};
