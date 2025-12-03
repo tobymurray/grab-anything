@@ -3,7 +3,6 @@ use std::rc::Rc;
 use indexed_db::{Database, Factory};
 use leptos::wasm_bindgen::JsValue;
 use once_cell::unsync::OnceCell;
-use serde_wasm_bindgen;
 use serde_wasm_bindgen::{from_value, to_value};
 use shared::Item;
 use uuid::Uuid;
@@ -12,7 +11,7 @@ const DB_NAME: &str = "grab-anything";
 const STORE_NAME: &str = "items";
 
 thread_local! {
-    static DB: OnceCell<Rc<Database<JsValue>>> = OnceCell::new();
+    static DB: OnceCell<Rc<Database<JsValue>>> = const { OnceCell::new() };
 }
 
 /// Initialize the database and store it in a thread-local cell.

@@ -13,8 +13,6 @@ pub fn GroceryList() -> impl IntoView {
 
     // Load items asynchronously
     spawn_local({
-        let items = items.clone();
-        let loading = loading.clone();
         async move {
             init_db().await.unwrap(); // initialize DB first
             let database = db(); // safe now
@@ -30,7 +28,6 @@ pub fn GroceryList() -> impl IntoView {
 
     // Add a new item
     let add_item = {
-        let items = items.clone();
         move |_| {
             let mut current = items.get().to_vec();
             let new_item = Item::new(format!("Item {}", current.len() + 1), 1);
@@ -65,7 +62,6 @@ pub fn GroceryList() -> impl IntoView {
                             each=move || items.get()
                             key=|item| item.id
                             children=move |item| {
-                                let items = items.clone();
                                 let item_id = item.id;
                                 let item_name = item.name.clone();
 
