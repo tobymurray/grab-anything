@@ -1,7 +1,14 @@
-use axum::{Json, Router, extract::State, http::StatusCode, routing::get};
+use axum::{
+    Json, Router,
+    extract::State,
+    http::{HeaderValue, Method, StatusCode},
+    routing::get,
+};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::Mutex;
+use tower_http::cors::{Any, CorsLayer};
 
 // Shared in-memory state
 #[derive(Clone, Default)]
@@ -23,11 +30,19 @@ async fn main() {
     // Initialize state
     let state = AppState::default();
 
-    // Build application with routes
+    // CORS layer
+    let cors = CorsLayer::new()
+        .allow_origin(HeaderValue::from_static("http://localhost:8080"))
+        .allow_methods(vec![Method::GET, Method::POST, Method::OPTIONS])
+        .allow_headers(Any)
+        .max_age(Duration::from_secs(3600));
+
+    // Build application with routes and CORS
     let app = Router::new()
         .route("/", get(root))
         .route("/items", get(get_items).post(add_item))
-        .with_state(state);
+        .with_state(state)
+        .layer(cors);
 
     // Bind to address and serve
     let listener = tokio::net::TcpListener::bind("0.0.0.0:3000").await.unwrap();
