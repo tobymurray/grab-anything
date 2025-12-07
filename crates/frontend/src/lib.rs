@@ -115,14 +115,6 @@ pub fn GroceryList() -> impl IntoView {
                     />
                 </header>
                 <section class="main" class:hidden=move || items.get().is_empty()>
-                    <input
-                        id="toggle-all"
-                        class="toggle-all"
-                        type="checkbox"
-                        prop:checked=move || { items.get().remaining() > 0 }
-                        on:input=move |_| set_items.update(|t| t.toggle_all())
-                    />
-                    <label for="toggle-all">"Mark all as complete"</label>
                     <ul class="todo-list">
                         <For each=filtered_items key=|todo| todo.id let:todo>
                             <TodoView todo=todo set_items=set_items.clone()/>
