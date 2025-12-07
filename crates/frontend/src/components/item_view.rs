@@ -1,5 +1,4 @@
-use crate::models::Items;
-use crate::{ENTER_KEY, ESCAPE_KEY, Todo};
+use crate::{ENTER_KEY, ESCAPE_KEY, components::item_list_view::Todo, models::Items};
 use leptos::{html::Input, prelude::*};
 use shared::Item;
 
