@@ -9,7 +9,7 @@ codegen-units = 1
 lto = true
 
 [dependencies]
-# shared = { path = "../shared" }
+shared = { path = "../shared" }
 
 leptos = { version = "0.8", features = ["csr"] }
 console_error_panic_hook = "0.1"

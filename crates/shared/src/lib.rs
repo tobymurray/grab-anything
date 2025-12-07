@@ -1,21 +1,19 @@
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-#[derive(Clone, Serialize, Deserialize, Debug)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Item {
     #[serde(with = "uuid::serde::simple")]
     pub id: Uuid,
-    pub name: String,
-    pub quantity: u32,
+    pub title: String,
     pub completed: bool,
 }
 
 impl Item {
-    pub fn new(name: impl Into<String>, quantity: u32) -> Self {
+    pub fn new(title: impl Into<String>) -> Self {
         Self {
             id: Uuid::now_v7(),
-            name: name.into(),
-            quantity,
+            title: title.into(),
             completed: false,
         }
     }

@@ -1,23 +1,17 @@
 use leptos::{ev, html::Input, prelude::*};
 use serde::{Deserialize, Serialize};
+use shared::Item;
 use uuid::Uuid;
 use web_sys::KeyboardEvent;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TodoData {
-    pub id: Uuid,
-    pub title: String,
-    pub completed: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Todos(pub Vec<TodoData>);
+pub struct Items(pub Vec<Item>);
 
 const STORAGE_KEY: &str = "todos-leptos";
 
-impl Default for Todos {
+impl Default for Items {
     fn default() -> Self {
-        let starting_todos = window()
+        let starting_items = window()
             .local_storage()
             .ok()
             .flatten()
@@ -26,19 +20,19 @@ impl Default for Todos {
                     .get_item(STORAGE_KEY)
                     .ok()
                     .flatten()
-                    .and_then(|value| serde_json::from_str::<Vec<TodoData>>(&value).ok())
+                    .and_then(|value| serde_json::from_str::<Vec<Item>>(&value).ok())
             })
             .unwrap_or_default();
-        Self(starting_todos)
+        Self(starting_items)
     }
 }
 
-impl Todos {
+impl Items {
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
 
-    pub fn add(&mut self, todo: TodoData) {
+    pub fn add(&mut self, todo: Item) {
         self.0.push(todo);
     }
 
@@ -74,7 +68,7 @@ pub struct Todo {
 }
 
 impl Todo {
-    pub fn from_data(data: TodoData) -> Self {
+    pub fn from_data(data: Item) -> Self {
         Self {
             id: data.id,
             title: RwSignal::new(data.title),
@@ -82,8 +76,8 @@ impl Todo {
         }
     }
 
-    pub fn to_data(&self) -> TodoData {
-        TodoData {
+    pub fn to_data(&self) -> Item {
+        Item {
             id: self.id,
             title: self.title.get(),
             completed: self.completed.get(),
@@ -99,9 +93,9 @@ const ESCAPE_KEY: u32 = 27;
 const ENTER_KEY: u32 = 13;
 
 #[component]
-pub fn TodoMVC() -> impl IntoView {
-    let (todos, set_todos) = signal(Todos::default());
-    provide_context(set_todos);
+pub fn GroceryList() -> impl IntoView {
+    let (items, set_items) = signal(Items::default());
+    provide_context(set_items);
 
     let (mode, set_mode) = signal(Mode::Active);
 
@@ -117,8 +111,8 @@ pub fn TodoMVC() -> impl IntoView {
         if ev.key_code() == ENTER_KEY {
             let title = input.value().trim().to_string();
             if !title.is_empty() {
-                set_todos.update(|t| {
-                    t.add(TodoData {
+                set_items.update(|t| {
+                    t.add(Item {
                         id: Uuid::new_v4(),
                         title: title.clone(),
                         completed: false,
@@ -129,9 +123,9 @@ pub fn TodoMVC() -> impl IntoView {
         }
     };
 
-    let filtered_todos = move || {
-        let all_todos = todos.get();
-        all_todos
+    let filtered_items = move || {
+        let all_items = items.get();
+        all_items
             .0
             .iter()
             .filter(|td| match mode.get() {
@@ -146,7 +140,7 @@ pub fn TodoMVC() -> impl IntoView {
     // Save to localStorage
     Effect::new(move |_| {
         if let Ok(Some(storage)) = window().local_storage() {
-            let json = serde_json::to_string(&todos.get()).expect("couldn't serialize Todos");
+            let json = serde_json::to_string(&items.get()).expect("couldn't serialize Items");
             if storage.set_item(STORAGE_KEY, &json).is_err() {
                 leptos::logging::error!("error while trying to set item in localStorage");
             }
@@ -163,34 +157,34 @@ pub fn TodoMVC() -> impl IntoView {
         <main>
             <section class="todoapp">
                 <header class="header">
-                    <h1>"todos"</h1>
+                    <h1>"Grocery List"</h1>
                     <input
                         class="new-todo"
-                        placeholder="What needs to be done?"
+                        placeholder="Grab anything?"
                         autofocus
                         on:keydown=add_todo
                         node_ref=input_ref
                     />
                 </header>
-                <section class="main" class:hidden=move || todos.get().is_empty()>
+                <section class="main" class:hidden=move || items.get().is_empty()>
                     <input
                         id="toggle-all"
                         class="toggle-all"
                         type="checkbox"
-                        prop:checked=move || { todos.get().remaining() > 0 }
-                        on:input=move |_| set_todos.update(|t| t.toggle_all())
+                        prop:checked=move || { items.get().remaining() > 0 }
+                        on:input=move |_| set_items.update(|t| t.toggle_all())
                     />
                     <label for="toggle-all">"Mark all as complete"</label>
                     <ul class="todo-list">
-                        <For each=filtered_todos key=|todo| todo.id let:todo>
-                            <TodoView todo=todo set_todos=set_todos.clone()/>
+                        <For each=filtered_items key=|todo| todo.id let:todo>
+                            <TodoView todo=todo set_items=set_items.clone()/>
                         </For>
                     </ul>
                 </section>
-                <footer class="footer" class:hidden=move || todos.get().is_empty()>
+                <footer class="footer" class:hidden=move || items.get().is_empty()>
                     <span class="todo-count">
-                        <strong>{move || todos.get().remaining().to_string()}</strong>
-                        {move || if todos.get().remaining() == 1 { " item" } else { " items" }}
+                        <strong>{move || items.get().remaining().to_string()}</strong>
+                        {move || if items.get().remaining() == 1 { " item" } else { " items" }}
                         " left"
                     </span>
                     <ul class="filters">
@@ -206,8 +200,8 @@ pub fn TodoMVC() -> impl IntoView {
                     </ul>
                     <button
                         class="clear-completed hidden"
-                        class:hidden=move || todos.get().completed() == 0
-                        on:click=move |_| set_todos.update(|t| t.clear_completed())
+                        class:hidden=move || items.get().completed() == 0
+                        on:click=move |_| set_items.update(|t| t.clear_completed())
                     >
                         "Clear completed"
                     </button>
@@ -221,17 +215,17 @@ pub fn TodoMVC() -> impl IntoView {
 }
 
 #[component]
-pub fn TodoView(todo: TodoData, set_todos: WriteSignal<Todos>) -> impl IntoView {
+pub fn TodoView(todo: Item, set_items: WriteSignal<Items>) -> impl IntoView {
     let (editing, set_editing) = signal(false);
     let todo_signal = Todo::from_data(todo.clone());
 
-    // Sync changes back to Todos
+    // Sync changes back to Items
     Effect::new(move |_| {
         let id = todo_signal.id;
         let title_signal = todo_signal.title.clone();
         let completed_signal = todo_signal.completed.clone();
-        set_todos.update(|todos| {
-            if let Some(td) = todos.0.iter_mut().find(|td| td.id == id) {
+        set_items.update(|items| {
+            if let Some(td) = items.0.iter_mut().find(|td| td.id == id) {
                 td.title = title_signal.get();
                 td.completed = completed_signal.get();
             }
@@ -243,7 +237,7 @@ pub fn TodoView(todo: TodoData, set_todos: WriteSignal<Todos>) -> impl IntoView 
     let save = move |value: &str| {
         let value = value.trim();
         if value.is_empty() {
-            set_todos.update(|t| t.remove(todo_signal.id));
+            set_items.update(|t| t.remove(todo_signal.id));
         } else {
             todo_signal.title.set(value.to_string());
         }
@@ -269,7 +263,7 @@ pub fn TodoView(todo: TodoData, set_todos: WriteSignal<Todos>) -> impl IntoView 
                 </label>
                 <button
                     class="destroy"
-                    on:click=move |_| set_todos.update(|t| t.remove(todo_signal.id))
+                    on:click=move |_| set_items.update(|t| t.remove(todo_signal.id))
                 ></button>
             </div>
 
