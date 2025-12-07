@@ -31,24 +31,24 @@ impl Items {
         self.0.is_empty()
     }
 
-    pub fn add(&mut self, todo: Item) {
-        self.0.push(todo);
+    pub fn add(&mut self, item: Item) {
+        self.0.push(item);
     }
 
     pub fn remove(&mut self, id: Uuid) {
-        self.0.retain(|todo| todo.id != id);
+        self.0.retain(|item| item.id != id);
     }
 
     pub fn remaining(&self) -> usize {
-        self.0.iter().filter(|todo| !todo.completed).count()
+        self.0.iter().filter(|item| !item.completed).count()
     }
 
     pub fn completed(&self) -> usize {
-        self.0.iter().filter(|todo| todo.completed).count()
+        self.0.iter().filter(|item| item.completed).count()
     }
 
     pub fn clear_completed(&mut self) {
-        self.0.retain(|todo| !todo.completed);
+        self.0.retain(|item| !item.completed);
     }
 }
 

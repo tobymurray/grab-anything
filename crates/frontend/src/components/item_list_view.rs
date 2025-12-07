@@ -10,31 +10,19 @@ use uuid::Uuid;
 use web_sys::KeyboardEvent;
 
 #[derive(Clone)]
-pub struct Todo {
+pub struct ItemSignal {
     pub id: Uuid,
     pub title: RwSignal<String>,
     pub completed: RwSignal<bool>,
 }
 
-impl Todo {
+impl ItemSignal {
     pub fn from_data(data: Item) -> Self {
         Self {
             id: data.id,
             title: RwSignal::new(data.title),
             completed: RwSignal::new(data.completed),
         }
-    }
-
-    pub fn to_data(&self) -> Item {
-        Item {
-            id: self.id,
-            title: self.title.get(),
-            completed: self.completed.get(),
-        }
-    }
-
-    pub fn toggle(&self) {
-        self.completed.update(|c| *c = !*c);
     }
 }
 
@@ -51,7 +39,7 @@ pub fn ItemListView() -> impl IntoView {
     });
 
     let input_ref = NodeRef::<Input>::new();
-    let add_todo = move |ev: KeyboardEvent| {
+    let add_item = move |ev: KeyboardEvent| {
         let input = input_ref.get().unwrap();
         ev.stop_propagation();
         if ev.key_code() == ENTER_KEY {
@@ -108,19 +96,19 @@ pub fn ItemListView() -> impl IntoView {
                         class="new-todo"
                         placeholder="Grab anything?"
                         autofocus
-                        on:keydown=add_todo
+                        on:keydown=add_item
                         node_ref=input_ref
                     />
                 </header>
                 <section class="main" class:hidden=move || items.get().is_empty()>
                     <ul class="todo-list">
-                        <For each=filtered_items key=|todo| todo.id let:todo>
-                            <ItemView todo=todo set_items=set_items.clone()/>
+                        <For each=filtered_items key=|item| item.id let:item>
+                            <ItemView item=item set_items=set_items/>
                         </For>
                     </ul>
                 </section>
                 <footer class="footer" class:hidden=move || items.get().is_empty()>
-                    <span class="todo-count">
+                    <span class="item-count">
                         <strong>{move || items.get().remaining().to_string()}</strong>
                         {move || if items.get().remaining() == 1 { " item" } else { " items" }}
                         " left"
@@ -146,7 +134,7 @@ pub fn ItemListView() -> impl IntoView {
                 </footer>
             </section>
             <footer class="info">
-                <p>"Double-click to edit a todo"</p>
+                <p>"Double-click to edit an item"</p>
             </footer>
         </main>
     }
