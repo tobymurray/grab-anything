@@ -1,8 +1,9 @@
 use crate::{
-    ENTER_KEY, STORAGE_KEY,
+    ENTER_KEY,
     components::item_view::ItemView,
     models::{Items, Mode},
     routes::route,
+    storage::Storage,
 };
 use leptos::{ev, html::Input, prelude::*};
 use shared::Item;
@@ -28,7 +29,7 @@ impl ItemSignal {
 
 #[component]
 pub fn ItemListView() -> impl IntoView {
-    let (items, set_items) = signal(Items::default());
+    let (items, set_items) = signal(Storage::load::<Items>());
     provide_context(set_items);
 
     let (mode, set_mode) = signal(Mode::Active);
@@ -71,14 +72,8 @@ pub fn ItemListView() -> impl IntoView {
             .collect::<Vec<_>>()
     };
 
-    // Save to localStorage
     Effect::new(move |_| {
-        if let Ok(Some(storage)) = window().local_storage() {
-            let json = serde_json::to_string(&items.get()).expect("couldn't serialize Items");
-            if storage.set_item(STORAGE_KEY, &json).is_err() {
-                leptos::logging::error!("error while trying to set item in localStorage");
-            }
-        }
+        Storage::save(&items.get());
     });
 
     Effect::new(move |_| {

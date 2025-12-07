@@ -1,8 +1,7 @@
 mod components;
 mod models;
 mod routes;
-
-const STORAGE_KEY: &str = "todos-leptos";
+mod storage;
 
 const ESCAPE_KEY: u32 = 27;
 const ENTER_KEY: u32 = 13;

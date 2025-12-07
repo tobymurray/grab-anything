@@ -1,30 +1,9 @@
-use leptos::prelude::*;
 use serde::{Deserialize, Serialize};
 use shared::Item;
 use uuid::Uuid;
 
-use crate::STORAGE_KEY;
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Items(pub Vec<Item>);
-
-impl Default for Items {
-    fn default() -> Self {
-        let starting_items = window()
-            .local_storage()
-            .ok()
-            .flatten()
-            .and_then(|storage| {
-                storage
-                    .get_item(STORAGE_KEY)
-                    .ok()
-                    .flatten()
-                    .and_then(|value| serde_json::from_str::<Vec<Item>>(&value).ok())
-            })
-            .unwrap_or_default();
-        Self(starting_items)
-    }
-}
 
 impl Items {
     pub fn is_empty(&self) -> bool {
