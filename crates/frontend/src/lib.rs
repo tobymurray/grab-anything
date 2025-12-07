@@ -1,10 +1,11 @@
-use crate::models::Items;
+use crate::{models::{Items, Mode}, routes::route};
 use leptos::{ev, html::Input, prelude::*};
 use shared::Item;
 use uuid::Uuid;
 use web_sys::KeyboardEvent;
 
 mod models;
+mod routes;
 
 const STORAGE_KEY: &str = "todos-leptos";
 
@@ -230,21 +231,5 @@ pub fn TodoView(todo: Item, set_items: WriteSignal<Items>) -> impl IntoView {
                 }
             }}
         </li>
-    }
-}
-
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub enum Mode {
-    Active,
-    Completed,
-    #[default]
-    All,
-}
-
-pub fn route(hash: &str) -> Mode {
-    match hash {
-        "/active" => Mode::Active,
-        "/completed" => Mode::Completed,
-        _ => Mode::All,
     }
 }
