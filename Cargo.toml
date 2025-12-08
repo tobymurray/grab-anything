@@ -5,3 +5,7 @@ members = [
     "crates/frontend",
     "crates/shared",
 ]
+
+[profile.release]
+codegen-units = 1
+lto = true
