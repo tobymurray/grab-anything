@@ -33,9 +33,7 @@ pub fn ItemView(
                     completed: completed.get_untracked(),
                 };
                 let db = db.clone();
-                spawn_local(async move {
-                    db.update(updated_item);
-                });
+                db.update(updated_item);
             }
             set_editing.set(false);
         }
@@ -67,9 +65,7 @@ pub fn ItemView(
                                 completed: completed.get_untracked(),
                             };
                             let db = db.clone();
-                            spawn_local(async move {
-                                db.update(updated_item);
-                            });
+                            db.update(updated_item);
                         }
                     }
                 />

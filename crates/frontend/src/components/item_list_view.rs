@@ -1,14 +1,7 @@
-use crate::{components::item_view::ItemView, db_service::DbService};
+use crate::{components::item_view::ItemView, db_service::DbService, models::Mode};
 use leptos::prelude::*;
 use shared::Item;
 use uuid::Uuid;
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Mode {
-    All,
-    Active,
-    Completed,
-}
 
 #[component]
 pub fn ItemListView(db: DbService) -> impl IntoView {
@@ -92,7 +85,7 @@ pub fn ItemListView(db: DbService) -> impl IntoView {
         <main>
             <section class="todoapp">
                 <header class="header">
-                    <h1>"Grocery List"</h1>
+                    <h1>"Grcery List"</h1>
                     <input
                         placeholder="Grab anything?"
                         node_ref=input_ref
