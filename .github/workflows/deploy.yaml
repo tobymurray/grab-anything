@@ -1,15 +1,39 @@
-deploy:
-    needs: build
+name: Build Frontend
+
+on:
+  push:
+    branches: [ master ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
     runs-on: ubuntu-latest
-    if: github.ref == 'refs/heads/master'
+
     steps:
-    - uses: actions/download-artifact@v4
-      with:
-        name: dist
-        path: dist
-    
-    - name: Deploy to GitHub Pages
-      uses: peaceiris/actions-gh-pages@v3
-      with:
-        github_token: ${{ secrets.GITHUB_TOKEN }}
-        publish_dir: ./dist
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Install Trunk
+        run: cargo install trunk
+
+      - name: Build frontend
+        working-directory: crates/frontend
+        run: trunk build --release
+
+      - name: Create deployable archive
+        run: |
+          cd crates/frontend/dist
+          tar -czf ../../frontend-dist.tar.gz .
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: frontend-dist
+          path: crates/frontend/frontend-dist.tar.gz
+          compression-level: 0   # don't re-compress
