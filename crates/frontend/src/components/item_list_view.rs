@@ -1,14 +1,14 @@
 use crate::{
     ENTER_KEY, components::item_view::ItemView, db_service::DbService, models::Mode,
-    store::ItemStore,
+    store::ItemStore, sync_service::SyncService,
 };
 use leptos::prelude::*;
 use shared::Item;
 
 #[component]
 pub fn ItemListView(db: DbService) -> impl IntoView {
-    // Create centralized store
-    let store = ItemStore::new(db);
+    let sync = SyncService::new();
+    let store = ItemStore::new(db, sync);
     let (mode, set_mode) = signal(Mode::All);
 
     // Input ref

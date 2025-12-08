@@ -1,4 +1,4 @@
-use crate::{db_service::DbService, mutation::ItemMutation};
+use crate::{db_service::DbService, mutation::ItemMutation, sync_service::SyncService};
 use leptos::prelude::*;
 use shared::Item;
 use uuid::Uuid;
@@ -9,24 +9,50 @@ use uuid::Uuid;
 pub struct ItemStore {
     items: RwSignal<Vec<Item>>,
     db: StoredValue<DbService>,
+    sync: SyncService,
+    pending_mutations: RwSignal<Vec<ItemMutation>>,
 }
 
 impl ItemStore {
-    pub fn new(db: DbService) -> Self {
+    pub fn new(db: DbService, sync: SyncService) -> Self {
         let items = RwSignal::new(Vec::new());
+        let pending_mutations = RwSignal::new(Vec::new());
         let db_stored = StoredValue::new(db.clone());
 
-        // Load initial items
+        // Load initial items from IndexedDB
         db.load_all({
+            let items = items;
             move |loaded| {
                 items.set(loaded);
             }
         });
 
-        Self {
+        // Fetch all items from server and merge
+        sync.fetch_all({
+            let items = items;
+            move |server_items| {
+                items.update(|local_items| {
+                    // Simple merge: add server items that don't exist locally
+                    for server_item in server_items {
+                        if !local_items.iter().any(|i| i.id == server_item.id) {
+                            local_items.push(server_item);
+                        }
+                    }
+                });
+            }
+        });
+
+        let store = Self {
             items,
             db: db_stored,
-        }
+            sync,
+            pending_mutations,
+        };
+
+        // Start periodic sync every 5 seconds
+        store.start_periodic_sync();
+
+        store
     }
 
     /// Apply a mutation - this is the ONLY way to modify items
@@ -51,8 +77,59 @@ impl ItemStore {
             ItemMutation::Delete(id) => db.delete(*id),
         });
 
-        // TODO: Send to CRDT sync layer here
-        // self.sync.send_mutation(mutation);
+        // Add to pending mutations for next sync
+        self.pending_mutations.update(|pending| {
+            pending.push(mutation);
+        });
+    }
+
+    /// Apply mutations from server (don't add to pending)
+    fn apply_server_mutations(&self, mutations: Vec<ItemMutation>) {
+        for mutation in mutations {
+            // Apply to local state
+            self.items.update(|items| {
+                mutation.apply(items);
+            });
+
+            // Persist to database
+            self.db.with_value(|db| match &mutation {
+                ItemMutation::Add(item) => db.add(item.clone()),
+                ItemMutation::UpdateTitle { id, .. } | ItemMutation::ToggleComplete(id) => {
+                    if let Some(item) = self
+                        .items
+                        .with(|items| items.iter().find(|i| i.id == *id).cloned())
+                    {
+                        db.update(item);
+                    }
+                }
+                ItemMutation::Delete(id) => db.delete(*id),
+            });
+        }
+    }
+
+    fn start_periodic_sync(&self) {
+        let sync = self.sync;
+        let pending_mutations = self.pending_mutations;
+        let store_copy = *self;
+
+        leptos::task::spawn_local(async move {
+            loop {
+                // Wait 5 seconds
+                gloo_timers::future::TimeoutFuture::new(5000).await;
+
+                // Get and clear pending mutations
+                let mutations = pending_mutations.with_untracked(|p| p.clone());
+
+                if !mutations.is_empty() {
+                    pending_mutations.set(Vec::new());
+
+                    // Sync with server
+                    sync.sync(mutations, move |server_mutations| {
+                        store_copy.apply_server_mutations(server_mutations);
+                    });
+                }
+            }
+        });
     }
 
     /// Get read-only access to items
