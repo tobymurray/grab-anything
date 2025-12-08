@@ -1,72 +1,88 @@
+mod db;
+mod handlers;
+mod models;
+mod state;
+
+use anyhow::Context;
 use axum::{
-    Json, Router,
-    extract::State,
-    http::{HeaderValue, Method, StatusCode},
-    routing::get,
+    Router,
+    routing::{get, post},
 };
-use serde::{Deserialize, Serialize};
-use std::sync::Arc;
-use std::time::Duration;
-use tokio::sync::Mutex;
-use tower_http::cors::{Any, CorsLayer};
+use std::net::SocketAddr;
+use tower_http::{
+    cors::{Any, CorsLayer},
+    services::ServeDir,
+    trace::TraceLayer,
+};
+use tracing::info;
+use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
-// Shared in-memory state
-#[derive(Clone, Default)]
-struct AppState {
-    items: Arc<Mutex<Vec<Item>>>,
-}
-
-#[derive(Serialize, Deserialize, Clone)]
-struct Item {
-    id: u32,
-    name: String,
-}
+use crate::{db::Database, state::AppState};
 
 #[tokio::main]
-async fn main() {
+async fn main() -> anyhow::Result<()> {
+    // Load environment variables from .env file
+    dotenvy::dotenv().ok();
+
     // Initialize tracing
-    tracing_subscriber::fmt::init();
+    tracing_subscriber::registry()
+        .with(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "backend=debug,tower_http=debug".into()),
+        )
+        .with(tracing_subscriber::fmt::layer())
+        .init();
 
-    // Initialize state
-    let state = AppState::default();
+    // Get database URL from environment
+    let database_url =
+        std::env::var("DATABASE_URL").unwrap_or_else(|_| "sqlite:grocery.db".to_string());
 
-    // CORS layer
+    info!("Using database: {}", database_url);
+
+    // Initialize database
+    let db = Database::new(&database_url)
+        .await
+        .context("Failed to initialize database")?;
+
+    // Create app state
+    let state = AppState::new(db);
+
+    // Configure CORS
     let cors = CorsLayer::new()
-        .allow_origin(HeaderValue::from_static("http://localhost:8080"))
-        .allow_methods(vec![Method::GET, Method::POST, Method::OPTIONS])
-        .allow_headers(Any)
-        .max_age(Duration::from_secs(3600));
+        .allow_origin(Any)
+        .allow_methods(Any)
+        .allow_headers(Any);
 
-    // Build application with routes and CORS
+    // Build router
     let app = Router::new()
-        .route("/", get(root))
-        .route("/items", get(get_items).post(add_item))
+        // API routes
+        .route("/api/items", get(handlers::get_items))
+        .route("/api/items", post(handlers::create_item))
+        .route("/api/items/{id}", post(handlers::update_item))
+        .route(
+            "/api/items/{id}",
+            axum::routing::delete(handlers::delete_item),
+        )
+        .route("/api/sync", post(handlers::sync_mutations))
+        .route("/api/ws", get(handlers::websocket_handler))
+        // Health check
+        .route("/health", get(|| async { "OK" }))
+        .layer(cors)
+        .layer(TraceLayer::new_for_http())
         .with_state(state)
-        .layer(cors);
+        // Serve static files - must be last
+        .fallback_service(ServeDir::new("../frontend/dist").append_index_html_on_directories(true));
 
-    // Bind to address and serve
-    let listener = tokio::net::TcpListener::bind("0.0.0.0:3000").await.unwrap();
-    println!("Server running on http://0.0.0.0:3000");
-    axum::serve(listener, app).await.unwrap();
-}
+    let addr = SocketAddr::from(([0, 0, 0, 0], 3000));
+    info!("Starting server on {}", addr);
 
-// Root handler
-async fn root() -> &'static str {
-    "Hello, Grocery List!"
-}
+    let listener = tokio::net::TcpListener::bind(addr)
+        .await
+        .context("Failed to bind to address")?;
 
-// Get all items
-async fn get_items(State(state): State<AppState>) -> Json<Vec<Item>> {
-    let items = state.items.lock().await;
-    Json(items.clone())
-}
+    info!("Server running at http://{}", addr);
 
-// Add an item
-async fn add_item(
-    State(state): State<AppState>,
-    Json(new_item): Json<Item>,
-) -> (StatusCode, Json<Item>) {
-    let mut items = state.items.lock().await;
-    items.push(new_item.clone());
-    (StatusCode::CREATED, Json(new_item))
+    axum::serve(listener, app).await.context("Server error")?;
+
+    Ok(())
 }

@@ -17,3 +17,19 @@ impl Item {
         }
     }
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LoggedMutation {
+    pub id: Uuid,
+    pub client_id: Uuid,
+    pub ts: u64,
+    pub mutation: ItemMutation,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum ItemMutation {
+    Add(Item),
+    UpdateTitle { id: Uuid, title: String },
+    ToggleComplete(Uuid),
+    Delete(Uuid),
+}
