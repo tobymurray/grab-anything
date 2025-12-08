@@ -1,86 +1,98 @@
-use crate::{
-    ENTER_KEY,
-    components::item_view::ItemView,
-    models::{Items, Mode},
-    routes::route,
-    storage::Storage,
-};
-use leptos::{ev, html::Input, prelude::*};
+use crate::{components::item_view::ItemView, db_service::DbService};
+use leptos::prelude::*;
 use shared::Item;
 use uuid::Uuid;
-use web_sys::KeyboardEvent;
 
-#[derive(Clone)]
-pub struct ItemSignal {
-    pub id: Uuid,
-    pub title: RwSignal<String>,
-    pub completed: RwSignal<bool>,
-}
-
-impl ItemSignal {
-    pub fn from_data(data: Item) -> Self {
-        Self {
-            id: data.id,
-            title: RwSignal::new(data.title),
-            completed: RwSignal::new(data.completed),
-        }
-    }
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    All,
+    Active,
+    Completed,
 }
 
 #[component]
-pub fn ItemListView() -> impl IntoView {
-    let (items, set_items) = signal(Storage::load::<Items>());
-    provide_context(set_items);
+pub fn ItemListView(db: DbService) -> impl IntoView {
+    // Signals
+    let (items, set_items) = signal::<Vec<Item>>(Vec::new());
+    let (mode, set_mode) = signal(Mode::All);
 
-    let (mode, set_mode) = signal(Mode::Active);
-
-    window_event_listener(ev::hashchange, move |_| {
-        let new_mode = location_hash().map(|hash| route(&hash)).unwrap_or_default();
-        set_mode.set(new_mode);
+    // Load initial items from DB
+    db.load_all({
+        let set_items = set_items.clone();
+        move |loaded| set_items.set(loaded)
     });
 
-    let input_ref = NodeRef::<Input>::new();
-    let add_item = move |ev: KeyboardEvent| {
-        let input = input_ref.get().unwrap();
-        ev.stop_propagation();
-        if ev.key_code() == ENTER_KEY {
-            let title = input.value().trim().to_string();
-            if !title.is_empty() {
-                set_items.update(|t| {
-                    t.add(Item {
-                        id: Uuid::new_v4(),
-                        title: title.clone(),
-                        completed: false,
-                    })
-                });
-                input.set_value("");
+    // Input ref
+    let input_ref = NodeRef::<leptos::html::Input>::new();
+
+    // Add item handler
+    let add_item = {
+        let set_items = set_items.clone();
+        let db = db.clone();
+        move |title: String| {
+            let item = Item {
+                id: Uuid::new_v4(),
+                title,
+                completed: false,
+            };
+            set_items.update(|list| list.insert(0, item.clone()));
+            db.add(item);
+        }
+    };
+
+    let on_key = move |ev: web_sys::KeyboardEvent| {
+        if ev.key_code() == 13 {
+            if let Some(input) = input_ref.get() {
+                let title = input.value().trim().to_string();
+                if !title.is_empty() {
+                    add_item(title);
+                    input.set_value("");
+                }
             }
         }
     };
 
+    // Toggle completed
+    let toggle_item = {
+        let set_items = set_items.clone();
+        let db = db.clone();
+        move |id: Uuid| {
+            set_items.update(|list| {
+                if let Some(item) = list.iter_mut().find(|i| i.id == id) {
+                    item.completed = !item.completed;
+                    db.update(item.clone());
+                }
+            });
+        }
+    };
+
+    // Delete item
+    let delete_item = {
+        let set_items = set_items.clone();
+        let db = db.clone();
+        move |id: Uuid| {
+            set_items.update(|list| list.retain(|i| i.id != id));
+            db.delete(id);
+        }
+    };
+
+    // Filtered items
     let filtered_items = move || {
         let all_items = items.get();
         all_items
-            .0
             .iter()
-            .filter(|td| match mode.get() {
+            .filter(|item| match mode.get() {
                 Mode::All => true,
-                Mode::Active => !td.completed,
-                Mode::Completed => td.completed,
+                Mode::Active => !item.completed,
+                Mode::Completed => item.completed,
             })
             .cloned()
-            .collect::<Vec<_>>()
+            .collect::<Vec<Item>>()
     };
 
-    Effect::new(move |_| {
-        Storage::save(&items.get());
-    });
-
-    Effect::new(move |_| {
-        if let Some(input) = input_ref.get() {
-            let _ = input.focus();
-        }
-    });
+    // Clone for use in multiple closures
+    let delete_item_for_list = delete_item.clone();
+    let delete_item_for_clear = delete_item.clone();
 
     view! {
         <main>
@@ -88,49 +100,52 @@ pub fn ItemListView() -> impl IntoView {
                 <header class="header">
                     <h1>"Grocery List"</h1>
                     <input
-                        class="new-todo"
                         placeholder="Grab anything?"
-                        autofocus
-                        on:keydown=add_item
                         node_ref=input_ref
+                        on:keydown=on_key
+                        autofocus
                     />
                 </header>
                 <section class="main" class:hidden=move || items.get().is_empty()>
-                    <ul class="todo-list">
-                        <For each=filtered_items key=|item| item.id let:item>
-                            <ItemView item=item set_items=set_items/>
-                        </For>
-                    </ul>
+                <ul class="todo-list">
+                    <For
+                        each=move || filtered_items()
+                        key=|item| item.id
+                        children=move |item: Item| view! {
+                            <ItemView
+                                item=item
+                                db=db.clone()
+                                toggle_item=toggle_item.clone()
+                                delete_item=delete_item_for_list.clone()
+                            />
+                        }
+                    />
+                </ul>
                 </section>
                 <footer class="footer" class:hidden=move || items.get().is_empty()>
                     <span class="item-count">
-                        <strong>{move || items.get().remaining().to_string()}</strong>
-                        {move || if items.get().remaining() == 1 { " item" } else { " items" }}
-                        " left"
+                        <strong>{move || items.get().iter().filter(|i| !i.completed).count()}</strong>
+                        " item(s) left"
                     </span>
                     <ul class="filters">
-                        <li>
-                            <a href="#/" class:selected=move || mode.get() == Mode::All>"All"</a>
-                        </li>
-                        <li>
-                            <a href="#/active" class:selected=move || mode.get() == Mode::Active>"Active"</a>
-                        </li>
-                        <li>
-                            <a href="#/completed" class:selected=move || mode.get() == Mode::Completed>"Completed"</a>
-                        </li>
+                        <li><a href="#/" class:selected=move || mode.get() == Mode::All on:click=move |_| set_mode.set(Mode::All)>"All"</a></li>
+                        <li><a href="#/active" class:selected=move || mode.get() == Mode::Active on:click=move |_| set_mode.set(Mode::Active)>"Active"</a></li>
+                        <li><a href="#/completed" class:selected=move || mode.get() == Mode::Completed on:click=move |_| set_mode.set(Mode::Completed)>"Completed"</a></li>
                     </ul>
                     <button
-                        class="clear-completed hidden"
-                        class:hidden=move || items.get().completed() == 0
-                        on:click=move |_| set_items.update(|t| t.clear_completed())
+                        class="clear-completed"
+                        class:hidden=move || items.get().iter().all(|i| !i.completed)
+                        on:click=move |_| {
+                            let completed_ids: Vec<Uuid> = items.get().iter().filter(|i| i.completed).map(|i| i.id).collect();
+                            for id in completed_ids {
+                                delete_item_for_clear(id);
+                            }
+                        }
                     >
                         "Clear completed"
                     </button>
                 </footer>
             </section>
-            <footer class="info">
-                <p>"Double-click to edit an item"</p>
-            </footer>
         </main>
     }
 }

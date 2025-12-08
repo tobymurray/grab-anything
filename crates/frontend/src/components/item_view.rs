@@ -1,82 +1,102 @@
-use crate::{ENTER_KEY, ESCAPE_KEY, components::item_list_view::ItemSignal, models::Items};
-use leptos::{html::Input, prelude::*};
+use leptos::{prelude::*, task::spawn_local};
 use shared::Item;
+use uuid::Uuid;
+use web_sys::wasm_bindgen::JsCast;
+
+use crate::db_service::DbService;
 
 #[component]
-pub fn ItemView(item: Item, set_items: WriteSignal<Items>) -> impl IntoView {
+pub fn ItemView(
+    item: Item,
+    db: DbService,
+    toggle_item: impl Fn(Uuid) + Clone + 'static + Send + Sync,
+    delete_item: impl Fn(Uuid) + Clone + 'static + Send + Sync,
+) -> impl IntoView {
+    let (title, set_title) = signal(item.title.clone());
+    let (completed, set_completed) = signal(item.completed);
     let (editing, set_editing) = signal(false);
-    let item_signal = ItemSignal::from_data(item.clone());
 
-    // Sync changes back to Items
-    Effect::new(move |_| {
-        let id = item_signal.id;
-        let title_signal = item_signal.title;
-        let completed_signal = item_signal.completed;
-        set_items.update(|items| {
-            if let Some(td) = items.0.iter_mut().find(|td| td.id == id) {
-                td.title = title_signal.get();
-                td.completed = completed_signal.get();
+    let save = {
+        let db = db.clone();
+        let delete_item = delete_item.clone();
+        let id = item.id;
+        move |value: &str| {
+            let value = value.trim();
+            if value.is_empty() {
+                delete_item(id);
+            } else {
+                set_title.set(value.to_string());
+                // Persist the title change to the database
+                let updated_item = Item {
+                    id,
+                    title: value.to_string(),
+                    completed: completed.get_untracked(),
+                };
+                let db = db.clone();
+                spawn_local(async move {
+                    let _ = db.update(updated_item);
+                });
             }
-        });
-    });
-
-    let item_input = NodeRef::<Input>::new();
-
-    let save = move |value: &str| {
-        let value = value.trim();
-        if value.is_empty() {
-            set_items.update(|t| t.remove(item_signal.id));
-        } else {
-            item_signal.title.set(value.to_string());
+            set_editing.set(false);
         }
-        set_editing.set(false);
     };
 
+    // Store the save callback to make it cloneable and callable multiple times
+    let save = StoredValue::new(save);
+
     view! {
-        <li class="item" class:editing=editing class:completed=move || item_signal.completed.get()>
+        <li class="item"
+            class:editing=move || editing.get()
+            class:completed=move || completed.get()
+        >
             <div class="view">
                 <input
-                    node_ref=item_input
-                    class="toggle"
                     type="checkbox"
-                    bind:checked=item_signal.completed
-                />
-                <label on:dblclick=move |_| {
-                    set_editing.set(true);
-                    if let Some(input) = item_input.get() {
-                        _ = input.focus();
+                    class="toggle"
+                    prop:checked=move || completed.get()
+                    on:change={
+                        let db = db.clone();
+                        let id = item.id;
+                        move |_| {
+                            set_completed.update(|v| *v = !*v);
+                            toggle_item(id);
+                            // Persist the completion toggle to the database
+                            let updated_item = Item {
+                                id,
+                                title: title.get_untracked(),
+                                completed: completed.get_untracked(),
+                            };
+                            let db = db.clone();
+                            spawn_local(async move {
+                                let _ = db.update(updated_item);
+                            });
+                        }
                     }
-                }>
-                    {move || item_signal.title.get()}
+                />
+                <label on:dblclick=move |_| set_editing.set(true)>
+                    {move || title.get()}
                 </label>
-                <button
-                    class="destroy"
-                    on:click=move |_| set_items.update(|t| t.remove(item_signal.id))
-                ></button>
+                <button class="destroy" on:click=move |_| delete_item(item.id) />
             </div>
-
-            {move || {
-                if editing.get() {
-                    Some(view! {
-                        <input
-                            class="edit"
-                            class:hidden=move || !editing.get()
-                            prop:value=move || item_signal.title.get()
-                            on:focusout:target=move |ev| save(&ev.target().value())
-                            on:keyup:target=move |ev| {
-                                let key_code = ev.key_code();
-                                if key_code == ENTER_KEY {
-                                    save(&ev.target().value());
-                                } else if key_code == ESCAPE_KEY {
-                                    set_editing.set(false);
-                                }
-                            }
-                        />
-                    })
-                } else {
-                    None
-                }
-            }}
+            <Show when=move || editing.get()>
+                <input
+                    class="edit"
+                    prop:value=move || title.get()
+                    on:focusout=move |ev| {
+                        let input: web_sys::HtmlInputElement = ev.target().unwrap().unchecked_into();
+                        save.with_value(|save| save(&input.value()));
+                    }
+                    on:keyup=move |ev| {
+                        let key = ev.key_code();
+                        if key == 13 {
+                            let input: web_sys::HtmlInputElement = ev.target().unwrap().unchecked_into();
+                            save.with_value(|save| save(&input.value()));
+                        } else if key == 27 {
+                            set_editing.set(false);
+                        }
+                    }
+                />
+            </Show>
         </li>
     }
 }

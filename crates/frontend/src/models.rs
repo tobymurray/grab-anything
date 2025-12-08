@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use shared::Item;
 use uuid::Uuid;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct Items(pub Vec<Item>);
 
 impl Items {

@@ -3,7 +3,6 @@ use uuid::Uuid;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Item {
-    #[serde(with = "uuid::serde::simple")]
     pub id: Uuid,
     pub title: String,
     pub completed: bool,
