@@ -13,7 +13,7 @@ jobs:
   test:
     runs-on: ubuntu-latest
     steps:
-    - uses: actions/checkout@v4
+    - uses: actions/checkout@v6
     
     - name: Install Rust
       uses: dtolnay/rust-toolchain@stable
@@ -44,7 +44,7 @@ jobs:
   build-frontend:
     runs-on: ubuntu-latest
     steps:
-    - uses: actions/checkout@v4
+    - uses: actions/checkout@v6
     
     - name: Install Rust
       uses: dtolnay/rust-toolchain@stable
@@ -52,7 +52,7 @@ jobs:
         targets: wasm32-unknown-unknown
     
     - name: Install Trunk
-      uses: jetli/trunk-action@v0.5.0
+      uses: jetli/trunk-action@v0.5.1
       with:
         version: 'latest'
     
@@ -79,7 +79,7 @@ jobs:
       run: trunk build --release
     
     - name: Upload dist artifacts
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@v5
       with:
         name: dist
         path: crates/frontend/dist/
@@ -87,7 +87,7 @@ jobs:
   build-backend:
     runs-on: ubuntu-latest
     steps:
-    - uses: actions/checkout@v4
+    - uses: actions/checkout@v6
     
     - name: Install Rust
       uses: dtolnay/rust-toolchain@stable
@@ -114,7 +114,7 @@ jobs:
       run: cargo build --release -p backend
     
     - name: Upload backend binary
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@v5
       with:
         name: backend
         path: target/release/backend
@@ -122,7 +122,7 @@ jobs:
   lint:
     runs-on: ubuntu-latest
     steps:
-    - uses: actions/checkout@v4
+    - uses: actions/checkout@v6
     
     - name: Install Rust
       uses: dtolnay/rust-toolchain@stable
