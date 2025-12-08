@@ -85,7 +85,7 @@ pub fn ItemListView(db: DbService) -> impl IntoView {
         <main>
             <section class="todoapp">
                 <header class="header">
-                    <h1>"Grcery List"</h1>
+                    <h1>"Grocery List"</h1>
                     <input
                         placeholder="Grab anything?"
                         node_ref=input_ref
