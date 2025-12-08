@@ -34,16 +34,6 @@ impl ItemMutation {
             }
         }
     }
-
-    /// Get the item ID this mutation affects (if applicable)
-    pub fn item_id(&self) -> Option<Uuid> {
-        match self {
-            ItemMutation::Add(item) => Some(item.id),
-            ItemMutation::UpdateTitle { id, .. } => Some(*id),
-            ItemMutation::ToggleComplete(id) => Some(*id),
-            ItemMutation::Delete(id) => Some(*id),
-        }
-    }
 }
 
 #[cfg(test)]
