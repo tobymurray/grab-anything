@@ -17,17 +17,13 @@ pub fn ItemListView(db: DbService) -> impl IntoView {
     let (mode, set_mode) = signal(Mode::All);
 
     // Load initial items from DB
-    db.load_all({
-        let set_items = set_items.clone();
-        move |loaded| set_items.set(loaded)
-    });
+    db.load_all({ move |loaded| set_items.set(loaded) });
 
     // Input ref
     let input_ref = NodeRef::<leptos::html::Input>::new();
 
     // Add item handler
     let add_item = {
-        let set_items = set_items.clone();
         let db = db.clone();
         move |title: String| {
             let item = Item {
@@ -54,7 +50,6 @@ pub fn ItemListView(db: DbService) -> impl IntoView {
 
     // Toggle completed
     let toggle_item = {
-        let set_items = set_items.clone();
         let db = db.clone();
         move |id: Uuid| {
             set_items.update(|list| {
@@ -68,7 +63,6 @@ pub fn ItemListView(db: DbService) -> impl IntoView {
 
     // Delete item
     let delete_item = {
-        let set_items = set_items.clone();
         let db = db.clone();
         move |id: Uuid| {
             set_items.update(|list| list.retain(|i| i.id != id));
