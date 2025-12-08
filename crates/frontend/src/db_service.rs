@@ -1,4 +1,4 @@
-use futures::{SinkExt, StreamExt, channel::mpsc};
+use futures::{StreamExt, channel::mpsc};
 use indexed_db::{Database, Error as DbError, Factory};
 use leptos::task::spawn_local;
 use serde_wasm_bindgen;
@@ -131,31 +131,31 @@ impl DbService {
     }
 
     pub fn add(&self, item: Item) {
-        let mut tx = self.sender.clone();
+        let tx = self.sender.clone();
         spawn_local(async move {
-            let _ = tx.send(DbRequest::Add(item)).await;
+            let _ = tx.unbounded_send(DbRequest::Add(item));
         });
     }
 
     pub fn update(&self, item: Item) {
-        let mut tx = self.sender.clone();
+        let tx = self.sender.clone();
         spawn_local(async move {
-            let _ = tx.send(DbRequest::Update(item)).await;
+            let _ = tx.unbounded_send(DbRequest::Update(item));
         });
     }
 
     pub fn delete(&self, id: Uuid) {
-        let mut tx = self.sender.clone();
+        let tx = self.sender.clone();
         spawn_local(async move {
-            let _ = tx.send(DbRequest::Delete(id)).await;
+            let _ = tx.unbounded_send(DbRequest::Delete(id));
         });
     }
 
     pub fn load_all(&self, callback: impl FnOnce(Vec<Item>) + 'static) {
-        let mut tx = self.sender.clone();
+        let tx = self.sender.clone();
         spawn_local(async move {
             let (resp_tx, mut resp_rx) = mpsc::unbounded();
-            let _ = tx.send(DbRequest::LoadAll(resp_tx)).await;
+            let _ = tx.unbounded_send(DbRequest::LoadAll(resp_tx));
             if let Some(items) = resp_rx.next().await {
                 callback(items);
             }
