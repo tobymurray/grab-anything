@@ -101,24 +101,45 @@ impl SyncService {
                     match req {
                         SyncRequest::GetAll => {
                             console::log_1(&"Fetching all items from server...".into());
-                            
-                            if let Ok(items) = fetch_all_items().await {
-                                console::log_1(&format!("Received {} items from server", items.len()).into());
-                                let _ = resp_tx.unbounded_send(SyncResponse::AllItems(items));
-                            } else {
-                                console::log_1(&"Failed to fetch items from server".into());
+
+                            match fetch_all_items().await {
+                                Ok(items) => {
+                                    console::log_1(
+                                        &format!(
+                                            "Successfully received {} items from server",
+                                            items.len()
+                                        )
+                                        .into(),
+                                    );
+                                    let _ = resp_tx.unbounded_send(SyncResponse::AllItems(items));
+                                }
+                                Err(e) => {
+                                    console::log_1(
+                                        &format!("ERROR fetching items from server: {}", e).into(),
+                                    );
+                                }
                             }
                         }
                         SyncRequest::Sync(mutations) => {
-                            console::log_1(&format!("Syncing {} mutations to server...", mutations.len()).into());
-                            
+                            console::log_1(
+                                &format!("Syncing {} mutations to server...", mutations.len())
+                                    .into(),
+                            );
+
                             let last_sync = last_sync_timestamp.get_untracked();
-                            
+
                             match sync_mutations(mutations, last_sync).await {
                                 Ok((server_mutations, new_timestamp)) => {
-                                    console::log_1(&format!("Received {} mutations from server", server_mutations.len()).into());
+                                    console::log_1(
+                                        &format!(
+                                            "Received {} mutations from server",
+                                            server_mutations.len()
+                                        )
+                                        .into(),
+                                    );
                                     last_sync_timestamp.set(Some(new_timestamp));
-                                    let _ = resp_tx.unbounded_send(SyncResponse::Mutations(server_mutations));
+                                    let _ = resp_tx
+                                        .unbounded_send(SyncResponse::Mutations(server_mutations));
                                 }
                                 Err(e) => {
                                     console::log_1(&format!("Sync failed: {}", e).into());
@@ -142,7 +163,7 @@ impl SyncService {
             spawn_local(async move {
                 let (resp_tx, mut resp_rx) = mpsc::unbounded();
                 let _ = tx.unbounded_send((SyncRequest::GetAll, resp_tx));
-                
+
                 if let Some(SyncResponse::AllItems(items)) = resp_rx.next().await {
                     callback(items);
                 }
@@ -150,13 +171,17 @@ impl SyncService {
         });
     }
 
-    pub fn sync(&self, mutations: Vec<ItemMutation>, callback: impl FnOnce(Vec<ItemMutation>) + 'static) {
+    pub fn sync(
+        &self,
+        mutations: Vec<ItemMutation>,
+        callback: impl FnOnce(Vec<ItemMutation>) + 'static,
+    ) {
         self.sender.with_value(|tx| {
             let tx = tx.clone();
             spawn_local(async move {
                 let (resp_tx, mut resp_rx) = mpsc::unbounded();
                 let _ = tx.unbounded_send((SyncRequest::Sync(mutations), resp_tx));
-                
+
                 if let Some(SyncResponse::Mutations(mutations)) = resp_rx.next().await {
                     callback(mutations);
                 }
@@ -188,7 +213,7 @@ async fn sync_mutations(
     last_sync_timestamp: Option<i64>,
 ) -> Result<(Vec<ItemMutation>, i64), String> {
     let api_mutations: Vec<ApiMutation> = mutations.into_iter().map(ApiMutation::from).collect();
-    
+
     let request = SyncRequestPayload {
         mutations: api_mutations,
         last_sync_timestamp,

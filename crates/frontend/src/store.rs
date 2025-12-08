@@ -19,35 +19,47 @@ impl ItemStore {
         let pending_mutations = RwSignal::new(Vec::new());
         let db_stored = StoredValue::new(db.clone());
 
-        // Load initial items from IndexedDB
-        db.load_all({
-            let items = items;
-            move |loaded| {
-                items.set(loaded);
-            }
-        });
-
-        // Fetch all items from server and merge
-        sync.fetch_all({
-            let items = items;
-            move |server_items| {
-                items.update(|local_items| {
-                    // Simple merge: add server items that don't exist locally
-                    for server_item in server_items {
-                        if !local_items.iter().any(|i| i.id == server_item.id) {
-                            local_items.push(server_item);
-                        }
-                    }
-                });
-            }
-        });
-
         let store = Self {
             items,
             db: db_stored,
             sync,
             pending_mutations,
         };
+
+        // Load initial items from IndexedDB first
+        db.load_all({
+            let items = items;
+            let sync = sync;
+            move |loaded| {
+                web_sys::console::log_1(
+                    &format!("Loaded {} items from IndexedDB", loaded.len()).into(),
+                );
+                items.set(loaded);
+
+                // After loading from IndexedDB, fetch from server and merge
+                sync.fetch_all({
+                    let items = items;
+                    move |server_items| {
+                        web_sys::console::log_1(
+                            &format!("Received {} items from server", server_items.len()).into(),
+                        );
+                        items.update(|local_items| {
+                            // Merge: add server items that don't exist locally
+                            let mut added = 0;
+                            for server_item in server_items {
+                                if !local_items.iter().any(|i| i.id == server_item.id) {
+                                    local_items.push(server_item);
+                                    added += 1;
+                                }
+                            }
+                            web_sys::console::log_1(
+                                &format!("Added {} new items from server", added).into(),
+                            );
+                        });
+                    }
+                });
+            }
+        });
 
         // Start periodic sync every 5 seconds
         store.start_periodic_sync();
