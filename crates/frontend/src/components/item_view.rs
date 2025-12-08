@@ -1,9 +1,9 @@
-use leptos::{prelude::*, task::spawn_local};
+use leptos::prelude::*;
 use shared::Item;
 use uuid::Uuid;
 use web_sys::wasm_bindgen::JsCast;
 
-use crate::db_service::DbService;
+use crate::{ENTER_KEY, ESCAPE_KEY, db_service::DbService};
 
 #[component]
 pub fn ItemView(
@@ -84,10 +84,10 @@ pub fn ItemView(
                     }
                     on:keyup=move |ev| {
                         let key = ev.key_code();
-                        if key == 13 {
+                        if key == ENTER_KEY {
                             let input: web_sys::HtmlInputElement = ev.target().unwrap().unchecked_into();
                             save.with_value(|save| save(&input.value()));
-                        } else if key == 27 {
+                        } else if key == ESCAPE_KEY {
                             set_editing.set(false);
                         }
                     }

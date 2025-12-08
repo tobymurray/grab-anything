@@ -1,4 +1,4 @@
-use crate::{components::item_view::ItemView, db_service::DbService, models::Mode};
+use crate::{ENTER_KEY, components::item_view::ItemView, db_service::DbService, models::Mode};
 use leptos::prelude::*;
 use shared::Item;
 use uuid::Uuid;
@@ -10,7 +10,7 @@ pub fn ItemListView(db: DbService) -> impl IntoView {
     let (mode, set_mode) = signal(Mode::All);
 
     // Load initial items from DB
-    db.load_all({ move |loaded| set_items.set(loaded) });
+    db.load_all(move |loaded| set_items.set(loaded));
 
     // Input ref
     let input_ref = NodeRef::<leptos::html::Input>::new();
@@ -30,13 +30,13 @@ pub fn ItemListView(db: DbService) -> impl IntoView {
     };
 
     let on_key = move |ev: web_sys::KeyboardEvent| {
-        if ev.key_code() == 13 {
-            if let Some(input) = input_ref.get() {
-                let title = input.value().trim().to_string();
-                if !title.is_empty() {
-                    add_item(title);
-                    input.set_value("");
-                }
+        if ev.key_code() == ENTER_KEY
+            && let Some(input) = input_ref.get()
+        {
+            let title = input.value().trim().to_string();
+            if !title.is_empty() {
+                add_item(title);
+                input.set_value("");
             }
         }
     };

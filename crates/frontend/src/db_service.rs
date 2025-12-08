@@ -21,6 +21,7 @@ pub struct DbService {
 }
 
 impl DbService {
+    #[allow(clippy::new_without_default)]
     pub fn new() -> Self {
         let (tx, mut rx) = mpsc::unbounded::<DbRequest>();
 
