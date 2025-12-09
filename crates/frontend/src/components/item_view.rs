@@ -4,10 +4,15 @@ use shared::Item;
 use web_sys::wasm_bindgen::JsCast;
 
 #[component]
-pub fn ItemView(item: Item, store: ItemStore) -> impl IntoView {
+pub fn ItemView(
+    item: Item,
+    store: ItemStore,
+    #[prop(optional)] index: Option<usize>,
+) -> impl IntoView {
     let (title, set_title) = signal(item.title.clone());
     let (completed, set_completed) = signal(item.completed);
     let (editing, set_editing) = signal(false);
+    let (dragging, set_dragging) = signal(false);
     let id = item.id;
 
     let save = move |value: &str| {
@@ -21,16 +26,61 @@ pub fn ItemView(item: Item, store: ItemStore) -> impl IntoView {
         set_editing.set(false);
     };
 
-    // Store the save callback to make it cloneable and callable multiple times
     let save = StoredValue::new(save);
+
+    // Drag handlers
+    let on_dragstart = move |ev: web_sys::DragEvent| {
+        set_dragging.set(true);
+        if let Some(dt) = ev.data_transfer() {
+            let _ = dt.set_data("text/plain", &id.to_string());
+            dt.set_effect_allowed("move");
+        }
+    };
+
+    let on_dragend = move |_ev: web_sys::DragEvent| {
+        set_dragging.set(false);
+    };
+
+    let on_dragover = move |ev: web_sys::DragEvent| {
+        ev.prevent_default();
+        if let Some(dt) = ev.data_transfer() {
+            dt.set_drop_effect("move");
+        }
+    };
+
+    let on_drop = move |ev: web_sys::DragEvent| {
+        ev.prevent_default();
+        ev.stop_propagation();
+
+        if let Some(dt) = ev.data_transfer() {
+            if let Ok(dragged_id) = dt.get_data("text/plain") {
+                if let Ok(dragged_uuid) = dragged_id.parse::<uuid::Uuid>() {
+                    if dragged_uuid != id {
+                        // Get the index of the item we dropped on
+                        if let Some(target_index) = index {
+                            store.reorder_item(dragged_uuid, target_index);
+                        }
+                    }
+                }
+            }
+        }
+    };
 
     view! {
         <li
             class="item"
             class:editing=move || editing.get()
             class:completed=move || completed.get()
+            class:dragging=move || dragging.get()
+            draggable="true"
+            data-id=id.to_string()
+            on:dragstart=on_dragstart
+            on:dragend=on_dragend
+            on:dragover=on_dragover
+            on:drop=on_drop
         >
             <div class="view">
+                <span class="drag-handle">"☰"</span>
                 <input
                     type="checkbox"
                     class="toggle"

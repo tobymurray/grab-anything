@@ -1,8 +1,9 @@
 use anyhow::Result;
-use sqlx::{sqlite::SqlitePoolOptions, SqlitePool};
+use shared::ItemMutation;
+use sqlx::{SqlitePool, sqlite::SqlitePoolOptions};
 use uuid::Uuid;
 
-use crate::models::{DbItem, Mutation, MutationRecord};
+use crate::models::{DbItem, MutationRecord};
 
 #[derive(Clone)]
 pub struct Database {
@@ -29,6 +30,7 @@ impl Database {
                 id TEXT PRIMARY KEY,
                 title TEXT NOT NULL,
                 completed INTEGER NOT NULL DEFAULT 0,
+                position REAL NOT NULL DEFAULT 0,
                 created_at INTEGER NOT NULL,
                 updated_at INTEGER NOT NULL
             )
@@ -68,9 +70,9 @@ impl Database {
     pub async fn get_all_items(&self) -> Result<Vec<DbItem>> {
         let items = sqlx::query_as::<_, DbItem>(
             r#"
-            SELECT id, title, completed, created_at, updated_at
+            SELECT id, title, completed, position, created_at, updated_at
             FROM items
-            ORDER BY created_at DESC
+            ORDER BY position ASC
             "#,
         )
         .fetch_all(&self.pool)
@@ -82,7 +84,7 @@ impl Database {
     pub async fn get_item(&self, id: Uuid) -> Result<Option<DbItem>> {
         let item = sqlx::query_as::<_, DbItem>(
             r#"
-            SELECT id, title, completed, created_at, updated_at
+            SELECT id, title, completed, position, created_at, updated_at
             FROM items
             WHERE id = ?
             "#,
@@ -97,13 +99,14 @@ impl Database {
     pub async fn create_item(&self, item: &DbItem) -> Result<()> {
         sqlx::query(
             r#"
-            INSERT INTO items (id, title, completed, created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?)
+            INSERT INTO items (id, title, completed, position, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?)
             "#,
         )
         .bind(item.id.to_string())
         .bind(&item.title)
         .bind(item.completed as i64)
+        .bind(item.position)
         .bind(item.created_at)
         .bind(item.updated_at)
         .execute(&self.pool)
@@ -116,12 +119,13 @@ impl Database {
         sqlx::query(
             r#"
             UPDATE items
-            SET title = ?, completed = ?, updated_at = ?
+            SET title = ?, completed = ?, position = ?, updated_at = ?
             WHERE id = ?
             "#,
         )
         .bind(&item.title)
         .bind(item.completed as i64)
+        .bind(item.position)
         .bind(item.updated_at)
         .bind(item.id.to_string())
         .execute(&self.pool)
@@ -144,19 +148,25 @@ impl Database {
     }
 
     // Mutation log for CRDT sync
-    pub async fn log_mutation(&self, mutation: &Mutation, device_id: Option<String>) -> Result<()> {
+    pub async fn log_mutation(
+        &self,
+        mutation: &ItemMutation,
+        device_id: Option<String>,
+    ) -> Result<()> {
         let mutation_type = match mutation {
-            Mutation::Add(_) => "add",
-            Mutation::UpdateTitle { .. } => "update_title",
-            Mutation::ToggleComplete(_) => "toggle_complete",
-            Mutation::Delete(_) => "delete",
+            ItemMutation::Add(_) => "add",
+            ItemMutation::UpdateTitle { .. } => "update_title",
+            ItemMutation::ToggleComplete(_) => "toggle_complete",
+            ItemMutation::UpdatePosition { .. } => "update_position",
+            ItemMutation::Delete(_) => "delete",
         };
 
         let item_id = match mutation {
-            Mutation::Add(item) => item.id,
-            Mutation::UpdateTitle { id, .. } => *id,
-            Mutation::ToggleComplete(id) => *id,
-            Mutation::Delete(id) => *id,
+            ItemMutation::Add(item) => item.id,
+            ItemMutation::UpdateTitle { id, .. } => *id,
+            ItemMutation::ToggleComplete(id) => *id,
+            ItemMutation::UpdatePosition { id, .. } => *id,
+            ItemMutation::Delete(id) => *id,
         };
 
         let data = serde_json::to_string(mutation)?;

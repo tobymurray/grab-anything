@@ -275,3 +275,25 @@ label {
         justify-content: center;
     }
 }
+
+.drag-handle {
+    cursor: grab;
+    color: #d1d5db;
+    font-size: 18px;
+    user-select: none;
+    padding: 0 4px;
+    transition: color 0.15s;
+}
+
+.drag-handle:hover {
+    color: #9ca3af;
+}
+
+.drag-handle:active {
+    cursor: grabbing;
+}
+
+.item.dragging {
+    opacity: 0.5;
+    background: #f3f4f6;
+}

@@ -1,12 +1,13 @@
+use shared::ItemMutation;
 use tokio::sync::broadcast;
 
-use crate::{db::Database, models::Mutation};
+use crate::db::Database;
 
 /// Shared application state
 #[derive(Clone)]
 pub struct AppState {
     pub db: Database,
-    pub mutation_tx: broadcast::Sender<Mutation>,
+    pub mutation_tx: broadcast::Sender<ItemMutation>,
 }
 
 impl AppState {
@@ -22,13 +23,13 @@ impl AppState {
     }
 
     /// Broadcast a mutation to all connected WebSocket clients
-    pub fn broadcast_mutation(&self, mutation: Mutation) {
+    pub fn broadcast_mutation(&self, mutation: ItemMutation) {
         // We don't care if there are no receivers
         let _ = self.mutation_tx.send(mutation);
     }
 
     /// Subscribe to mutation broadcasts
-    pub fn subscribe_mutations(&self) -> broadcast::Receiver<Mutation> {
+    pub fn subscribe_mutations(&self) -> broadcast::Receiver<ItemMutation> {
         self.mutation_tx.subscribe()
     }
 }

@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use shared::Item;
+use shared::{Item, ItemMutation};
 use uuid::Uuid;
 
 /// Database representation of an item with timestamps
@@ -8,6 +8,7 @@ pub struct DbItem {
     pub id: Uuid,
     pub title: String,
     pub completed: bool,
+    pub position: f64,
     pub created_at: i64,
     pub updated_at: i64,
 }
@@ -26,6 +27,7 @@ impl<'r> sqlx::FromRow<'r, sqlx::sqlite::SqliteRow> for DbItem {
             id,
             title: row.try_get("title")?,
             completed: completed_int != 0,
+            position: row.try_get("position")?,
             created_at: row.try_get("created_at")?,
             updated_at: row.try_get("updated_at")?,
         })
@@ -33,12 +35,13 @@ impl<'r> sqlx::FromRow<'r, sqlx::sqlite::SqliteRow> for DbItem {
 }
 
 impl DbItem {
-    pub fn new(title: String) -> Self {
+    pub fn new(title: String, position: f64) -> Self {
         let now = chrono::Utc::now().timestamp_millis();
         Self {
             id: Uuid::new_v4(),
             title,
             completed: false,
+            position,
             created_at: now,
             updated_at: now,
         }
@@ -49,6 +52,7 @@ impl DbItem {
             id: self.id,
             title: self.title.clone(),
             completed: self.completed,
+            position: self.position,
         }
     }
 
@@ -58,20 +62,11 @@ impl DbItem {
             id: item.id,
             title: item.title,
             completed: item.completed,
+            position: item.position,
             created_at: now,
             updated_at: now,
         }
     }
-}
-
-/// Mutation types for CRDT synchronization
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "type")]
-pub enum Mutation {
-    Add(Item),
-    UpdateTitle { id: Uuid, title: String },
-    ToggleComplete(Uuid),
-    Delete(Uuid),
 }
 
 /// Stored mutation record with metadata
@@ -108,7 +103,7 @@ impl<'r> sqlx::FromRow<'r, sqlx::sqlite::SqliteRow> for MutationRecord {
 /// Request to sync mutations from client
 #[derive(Debug, Deserialize)]
 pub struct SyncRequest {
-    pub mutations: Vec<Mutation>,
+    pub mutations: Vec<ItemMutation>,
     pub last_sync_timestamp: Option<i64>,
     pub device_id: Option<String>,
 }
@@ -116,7 +111,7 @@ pub struct SyncRequest {
 /// Response with mutations from server
 #[derive(Debug, Serialize)]
 pub struct SyncResponse {
-    pub mutations: Vec<Mutation>,
+    pub mutations: Vec<ItemMutation>,
     pub timestamp: i64,
 }
 
@@ -131,13 +126,14 @@ pub struct CreateItemRequest {
 pub struct UpdateItemRequest {
     pub title: Option<String>,
     pub completed: Option<bool>,
+    pub position: Option<f64>,
 }
 
 /// WebSocket message types
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type")]
 pub enum WsMessage {
-    Mutation { mutation: Mutation },
+    Mutation { mutation: ItemMutation },
     Sync { timestamp: i64 },
     Ping,
     Pong,

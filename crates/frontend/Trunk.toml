@@ -1,0 +1,4 @@
+[serve]
+addresses = ["127.0.0.1"]
+open = true
+open-url = "http://localhost:8080"

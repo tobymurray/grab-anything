@@ -7,7 +7,10 @@ use shared::Item;
 
 #[component]
 pub fn ItemListView(db: DbService) -> impl IntoView {
+    // Create sync service
     let sync = SyncService::new();
+
+    // Create centralized store with both db and sync
     let store = ItemStore::new(db, sync);
     let (mode, set_mode) = signal(Mode::All);
 
@@ -58,10 +61,10 @@ pub fn ItemListView(db: DbService) -> impl IntoView {
                 <section class="main" class:hidden=move || items_signal.get().is_empty()>
                     <ul class="todo-list">
                         <For
-                            each=move || filtered_items()
-                            key=|item| item.id
-                            children=move |item: Item| view! {
-                                <ItemView item=item store=store />
+                            each=move || filtered_items().into_iter().enumerate()
+                            key=|(_, item)| item.id
+                            children=move |(index, item): (usize, Item)| view! {
+                                <ItemView item=item store=store index=index />
                             }
                         />
                     </ul>

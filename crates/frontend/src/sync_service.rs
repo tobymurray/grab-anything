@@ -2,56 +2,23 @@ use futures::{StreamExt, channel::mpsc};
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 use serde::{Deserialize, Serialize};
-use shared::Item;
+use shared::{Item, ItemMutation};
 use uuid::Uuid;
 use web_sys::console;
-
-use crate::mutation::ItemMutation;
 
 /// Backend API base URL
 const API_BASE: &str = "http://localhost:3000/api";
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "type")]
-pub enum ApiMutation {
-    Add(Item),
-    UpdateTitle { id: Uuid, title: String },
-    ToggleComplete(Uuid),
-    Delete(Uuid),
-}
-
-impl From<ItemMutation> for ApiMutation {
-    fn from(mutation: ItemMutation) -> Self {
-        match mutation {
-            ItemMutation::Add(item) => ApiMutation::Add(item),
-            ItemMutation::UpdateTitle { id, title } => ApiMutation::UpdateTitle { id, title },
-            ItemMutation::ToggleComplete(id) => ApiMutation::ToggleComplete(id),
-            ItemMutation::Delete(id) => ApiMutation::Delete(id),
-        }
-    }
-}
-
-impl From<ApiMutation> for ItemMutation {
-    fn from(mutation: ApiMutation) -> Self {
-        match mutation {
-            ApiMutation::Add(item) => ItemMutation::Add(item),
-            ApiMutation::UpdateTitle { id, title } => ItemMutation::UpdateTitle { id, title },
-            ApiMutation::ToggleComplete(id) => ItemMutation::ToggleComplete(id),
-            ApiMutation::Delete(id) => ItemMutation::Delete(id),
-        }
-    }
-}
-
 #[derive(Debug, Serialize)]
 struct SyncRequestPayload {
-    mutations: Vec<ApiMutation>,
+    mutations: Vec<ItemMutation>,
     last_sync_timestamp: Option<i64>,
     device_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
 struct SyncResponsePayload {
-    mutations: Vec<ApiMutation>,
+    mutations: Vec<ItemMutation>,
     timestamp: i64,
 }
 
@@ -60,6 +27,7 @@ struct DbItem {
     id: Uuid,
     title: String,
     completed: bool,
+    position: f64,
 }
 
 impl From<DbItem> for Item {
@@ -68,6 +36,7 @@ impl From<DbItem> for Item {
             id: item.id,
             title: item.title,
             completed: item.completed,
+            position: item.position,
         }
     }
 }
@@ -212,10 +181,8 @@ async fn sync_mutations(
     mutations: Vec<ItemMutation>,
     last_sync_timestamp: Option<i64>,
 ) -> Result<(Vec<ItemMutation>, i64), String> {
-    let api_mutations: Vec<ApiMutation> = mutations.into_iter().map(ApiMutation::from).collect();
-
     let request = SyncRequestPayload {
-        mutations: api_mutations,
+        mutations,
         last_sync_timestamp,
         device_id: None, // TODO: Generate and store device ID
     };
@@ -228,7 +195,10 @@ async fn sync_mutations(
         .map_err(|e| format!("Fetch error: {:?}", e))?;
 
     if !response.ok() {
-        return Err(format!("HTTP error: {}", response.status()));
+        let status = response.status();
+        let body = response.text().await.unwrap_or_default();
+        console::log_1(&format!("❌ HTTP {} error: {}", status, body).into());
+        return Err(format!("HTTP error: {} - {}", status, body));
     }
 
     let sync_response: SyncResponsePayload = response
@@ -236,11 +206,5 @@ async fn sync_mutations(
         .await
         .map_err(|e| format!("JSON parse error: {:?}", e))?;
 
-    let mutations: Vec<ItemMutation> = sync_response
-        .mutations
-        .into_iter()
-        .map(ItemMutation::from)
-        .collect();
-
-    Ok((mutations, sync_response.timestamp))
+    Ok((sync_response.mutations, sync_response.timestamp))
 }

@@ -8,14 +8,12 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use futures::{sink::SinkExt, stream::StreamExt};
+use shared::ItemMutation;
 use tracing::{debug, error, info};
 use uuid::Uuid;
 
 use crate::{
-    models::{
-        CreateItemRequest, DbItem, Mutation, SyncRequest, SyncResponse, UpdateItemRequest,
-        WsMessage,
-    },
+    models::{CreateItemRequest, DbItem, SyncRequest, SyncResponse, UpdateItemRequest, WsMessage},
     state::AppState,
 };
 
@@ -24,7 +22,7 @@ use crate::{
 pub enum ApiError {
     Database(anyhow::Error),
     NotFound,
-    // BadRequest(String),
+    BadRequest(String),
 }
 
 impl IntoResponse for ApiError {
@@ -35,7 +33,7 @@ impl IntoResponse for ApiError {
                 (StatusCode::INTERNAL_SERVER_ERROR, "Database error")
             }
             ApiError::NotFound => (StatusCode::NOT_FOUND, "Not found"),
-            // ApiError::BadRequest(msg) => (StatusCode::BAD_REQUEST, msg.leak() as &str),
+            ApiError::BadRequest(msg) => (StatusCode::BAD_REQUEST, msg.leak() as &str),
         };
 
         (status, message).into_response()
@@ -59,11 +57,15 @@ pub async fn create_item(
     State(state): State<AppState>,
     Json(req): Json<CreateItemRequest>,
 ) -> Result<Json<DbItem>, ApiError> {
-    let item = DbItem::new(req.title);
+    // Get the highest position
+    let items = state.db.get_all_items().await?;
+    let max_position = items.iter().map(|i| i.position).fold(0.0, f64::max);
+
+    let item = DbItem::new(req.title, max_position + 1.0);
     state.db.create_item(&item).await?;
 
     // Log mutation and broadcast
-    let mutation = Mutation::Add(item.to_item());
+    let mutation = ItemMutation::Add(item.to_item());
     state.db.log_mutation(&mutation, None).await?;
     state.broadcast_mutation(mutation);
 
@@ -82,13 +84,20 @@ pub async fn update_item(
 
     if let Some(title) = req.title {
         item.title = title.clone();
-        mutations.push(Mutation::UpdateTitle { id, title });
+        mutations.push(ItemMutation::UpdateTitle { id, title });
     }
 
     if let Some(completed) = req.completed {
         if item.completed != completed {
             item.completed = completed;
-            mutations.push(Mutation::ToggleComplete(id));
+            mutations.push(ItemMutation::ToggleComplete(id));
+        }
+    }
+
+    if let Some(position) = req.position {
+        if (item.position - position).abs() > 0.0001 {
+            item.position = position;
+            mutations.push(ItemMutation::UpdatePosition { id, position });
         }
     }
 
@@ -112,7 +121,7 @@ pub async fn delete_item(
     state.db.delete_item(id).await?;
 
     // Log mutation and broadcast
-    let mutation = Mutation::Delete(id);
+    let mutation = ItemMutation::Delete(id);
     state.db.log_mutation(&mutation, None).await?;
     state.broadcast_mutation(mutation);
 
@@ -125,30 +134,37 @@ pub async fn sync_mutations(
     Json(req): Json<SyncRequest>,
 ) -> Result<Json<SyncResponse>, ApiError> {
     // Apply client mutations to server
-    for mutation in req.mutations {
-        match &mutation {
-            Mutation::Add(item) => {
+    for mutation in &req.mutations {
+        match mutation {
+            ItemMutation::Add(item) => {
                 let db_item = DbItem::from_item(item.clone());
                 // Check if item already exists to avoid conflicts
                 if state.db.get_item(item.id).await?.is_none() {
                     state.db.create_item(&db_item).await?;
                 }
             }
-            Mutation::UpdateTitle { id, title } => {
+            ItemMutation::UpdateTitle { id, title } => {
                 if let Some(mut item) = state.db.get_item(*id).await? {
                     item.title = title.clone();
                     item.updated_at = chrono::Utc::now().timestamp_millis();
                     state.db.update_item(&item).await?;
                 }
             }
-            Mutation::ToggleComplete(id) => {
+            ItemMutation::ToggleComplete(id) => {
                 if let Some(mut item) = state.db.get_item(*id).await? {
                     item.completed = !item.completed;
                     item.updated_at = chrono::Utc::now().timestamp_millis();
                     state.db.update_item(&item).await?;
                 }
             }
-            Mutation::Delete(id) => {
+            ItemMutation::UpdatePosition { id, position } => {
+                if let Some(mut item) = state.db.get_item(*id).await? {
+                    item.position = *position;
+                    item.updated_at = chrono::Utc::now().timestamp_millis();
+                    state.db.update_item(&item).await?;
+                }
+            }
+            ItemMutation::Delete(id) => {
                 state.db.delete_item(*id).await?;
             }
         }
@@ -156,16 +172,16 @@ pub async fn sync_mutations(
         // Log and broadcast
         state
             .db
-            .log_mutation(&mutation, req.device_id.clone())
+            .log_mutation(mutation, req.device_id.clone())
             .await?;
-        state.broadcast_mutation(mutation);
+        state.broadcast_mutation(mutation.clone());
     }
 
     // Get mutations from server since client's last sync
     let last_sync = req.last_sync_timestamp.unwrap_or(0);
     let mutation_records = state.db.get_mutations_since(last_sync).await?;
 
-    let mutations: Vec<Mutation> = mutation_records
+    let mutations: Vec<ItemMutation> = mutation_records
         .iter()
         .filter_map(|record| serde_json::from_str(&record.data).ok())
         .collect();
@@ -214,7 +230,7 @@ async fn handle_websocket(socket: WebSocket, state: AppState) {
                             WsMessage::Ping => {
                                 // Send pong response
                                 let pong = WsMessage::Pong;
-                                if let Ok(_) = serde_json::to_string(&pong) {
+                                if let Ok(json) = serde_json::to_string(&pong) {
                                     // Note: can't send here, would need channel back to sender
                                 }
                             }
