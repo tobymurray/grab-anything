@@ -1,3 +1,4 @@
+mod config;
 mod db;
 mod handlers;
 mod models;
@@ -8,7 +9,6 @@ use axum::{
     Router,
     routing::{get, post},
 };
-use std::net::SocketAddr;
 use tower_http::{
     cors::{Any, CorsLayer},
     services::ServeDir,
@@ -17,7 +17,7 @@ use tower_http::{
 use tracing::info;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
-use crate::{db::Database, state::AppState};
+use crate::{config::Config, db::Database, state::AppState};
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -28,26 +28,44 @@ async fn main() -> anyhow::Result<()> {
     tracing_subscriber::registry()
         .with(
             tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "backend=debug,tower_http=debug".into()),
+                .unwrap_or_else(|_| "backend=info,tower_http=info".into()),
         )
         .with(tracing_subscriber::fmt::layer())
         .init();
 
-    // Get database URL from environment
-    let database_url =
-        std::env::var("DATABASE_URL").unwrap_or_else(|_| "sqlite:grocery.db".to_string());
+    info!("🚀 Starting Grab Anything Backend");
 
-    info!("Using database: {}", database_url);
+    // Load and validate configuration
+    let config = Config::from_env().context("Failed to load configuration")?;
+    config
+        .validate()
+        .context("Configuration validation failed")?;
+    config.print_summary();
 
     // Initialize database
-    let db = Database::new(&database_url)
-        .await
-        .context("Failed to initialize database")?;
+    info!("📦 Initializing database...");
+    let db = Database::new(&config.database_url).await.context(format!(
+        "Failed to connect to database at: {}",
+        config.database_url
+    ))?;
+    info!("✅ Database initialized successfully");
 
     // Create app state
     let state = AppState::new(db);
 
-    // Configure CORS
+    // Configure CORS with allowed origins
+    // For production, configure via CORS_ORIGINS environment variable
+    // For now, allow all origins for development
+    if config.cors_origins.iter().any(|o| o == "*") {
+        tracing::warn!("🔓 CORS configured to allow ALL origins (insecure for production!)");
+    } else {
+        tracing::info!("🔒 CORS allowed origins: {:?}", config.cors_origins);
+        tracing::warn!(
+            "⚠️  CORS is configured but currently allowing all origins. \
+            To enable strict CORS, update main.rs to parse origins into HeaderValues"
+        );
+    }
+
     let cors = CorsLayer::new()
         .allow_origin(Any)
         .allow_methods(Any)
@@ -71,16 +89,23 @@ async fn main() -> anyhow::Result<()> {
         .layer(TraceLayer::new_for_http())
         .with_state(state)
         // Serve static files - must be last
-        .fallback_service(ServeDir::new("../frontend/dist").append_index_html_on_directories(true));
+        .fallback_service(
+            ServeDir::new(&config.static_files_path).append_index_html_on_directories(true),
+        );
 
-    let addr = SocketAddr::from(([0, 0, 0, 0], 3000));
-    info!("Starting server on {}", addr);
+    info!("🌐 Starting server on {}", config.bind_address);
 
-    let listener = tokio::net::TcpListener::bind(addr)
+    let listener = tokio::net::TcpListener::bind(config.bind_address)
         .await
-        .context("Failed to bind to address")?;
+        .context(format!(
+            "Failed to bind to address: {}",
+            config.bind_address
+        ))?;
 
-    info!("Server running at http://{}", addr);
+    info!("✅ Server running at http://{}", config.bind_address);
+    info!("📡 WebSocket endpoint: ws://{}/api/ws", config.bind_address);
+    info!("");
+    info!("🎯 Ready to accept connections!");
 
     axum::serve(listener, app).await.context("Server error")?;
 

@@ -1,3 +1,4 @@
+use crate::app_config::FrontendConfig;
 use futures::{StreamExt, SinkExt, channel::mpsc, select, FutureExt};
 use gloo_net::websocket::{Message, futures::WebSocket};
 use leptos::prelude::*;
@@ -76,17 +77,38 @@ impl WebSocketService {
         connected: RwSignal<bool>,
         on_mutation: impl Fn(ItemMutation) + 'static,
         mutation_rx: &mut mpsc::UnboundedReceiver<ItemMutation>,
-        sender: StoredValue<mpsc::UnboundedSender<ItemMutation>>,
+        _sender: StoredValue<mpsc::UnboundedSender<ItemMutation>>,
     ) -> Result<(), String> {
-        // Determine WebSocket URL based on current location
-        let ws_url = Self::get_ws_url();
-        web_sys::console::log_1(&format!("📡 Opening WebSocket: {}", ws_url).into());
+        // Get WebSocket URL from configuration
+        let config = FrontendConfig::get();
+        let ws_url = config.ws_endpoint();
 
-        let ws =
-            WebSocket::open(&ws_url).map_err(|e| format!("Failed to open WebSocket: {:?}", e))?;
+        web_sys::console::log_1(&format!("📡 Connecting to WebSocket: {}", ws_url).into());
+
+        let ws = WebSocket::open(&ws_url).map_err(|e| {
+            let error_msg = format!(
+                "❌ WEBSOCKET CONNECTION FAILED!\n\
+                 URL: {}\n\
+                 Error: {:?}\n\
+                 \n\
+                 Possible causes:\n\
+                 1. Backend is not running\n\
+                 2. Backend is running on a different port\n\
+                 3. CORS is blocking the connection\n\
+                 4. WebSocket endpoint not configured\n\
+                 \n\
+                 Check your configuration:\n\
+                 - Frontend expects: {}\n\
+                 - Make sure backend is running and accessible",
+                ws_url, e, ws_url
+            );
+            web_sys::console::error_1(&error_msg.clone().into());
+            error_msg
+        })?;
+
         let (mut write, mut read) = ws.split();
 
-        web_sys::console::log_1(&"✅ WebSocket connection established!".into());
+        web_sys::console::log_1(&format!("✅ WebSocket connected to: {}", ws_url).into());
         connected.set(true);
 
         loop {
@@ -164,28 +186,6 @@ impl WebSocketService {
         Err("WebSocket connection closed".to_string())
     }
 
-    /// Get WebSocket URL based on current location
-    fn get_ws_url() -> String {
-        // In development, always use port 3000 (backend port)
-        // In production, use the current host
-        if let Some(window) = web_sys::window() {
-            if let Some(location) = window.location().host().ok() {
-                // Check if we're in development (served by Trunk on 8080)
-                if location.contains("localhost:8080") || location.contains("127.0.0.1:8080") {
-                    return "ws://localhost:3000/api/ws".to_string();
-                }
-
-                let protocol = if window.location().protocol().ok() == Some("https:".to_string()) {
-                    "wss:"
-                } else {
-                    "ws:"
-                };
-                return format!("{}//{}/api/ws", protocol, location);
-            }
-        }
-        // Fallback for development
-        "ws://localhost:3000/api/ws".to_string()
-    }
 
     /// Send a mutation to the server
     pub fn send_mutation(&self, mutation: ItemMutation) {

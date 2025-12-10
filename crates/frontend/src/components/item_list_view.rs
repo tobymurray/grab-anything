@@ -1,5 +1,5 @@
 use crate::{
-    ENTER_KEY, AppConfig, components::{item_view::ItemView, drop_zone::DropZone},
+    ENTER_KEY, AppConfig, app_config::FrontendConfig, components::{item_view::ItemView, drop_zone::DropZone},
     db_service::DbService, models::Mode, store::ItemStore, sync_service::SyncService,
 };
 use leptos::prelude::*;
@@ -7,6 +7,9 @@ use shared::Item;
 
 #[component]
 pub fn ItemListView(db: DbService) -> impl IntoView {
+    // Log frontend configuration on startup
+    FrontendConfig::get().log_config();
+
     // Create config with default settings
     let config = AppConfig::default();
 

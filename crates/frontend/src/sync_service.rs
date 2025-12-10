@@ -1,3 +1,4 @@
+use crate::app_config::FrontendConfig;
 use futures::{StreamExt, channel::mpsc};
 use leptos::prelude::*;
 use leptos::task::spawn_local;
@@ -5,9 +6,6 @@ use serde::{Deserialize, Serialize};
 use shared::{Item, ItemMutation};
 use uuid::Uuid;
 use web_sys::console;
-
-/// Backend API base URL
-const API_BASE: &str = "http://localhost:3000/api";
 
 #[derive(Debug, Serialize)]
 struct SyncRequestPayload {
@@ -160,13 +158,26 @@ impl SyncService {
 }
 
 async fn fetch_all_items() -> Result<Vec<Item>, String> {
-    let response = gloo_net::http::Request::get(&format!("{}/items", API_BASE))
+    let config = FrontendConfig::get();
+    let url = config.api_endpoint("items");
+
+    let response = gloo_net::http::Request::get(&url)
         .send()
         .await
-        .map_err(|e| format!("Fetch error: {:?}", e))?;
+        .map_err(|e| {
+            let error = format!(
+                "❌ Failed to fetch items from {}\nError: {:?}\n\
+                Make sure the backend is running at: {}",
+                url, e, config.api_url
+            );
+            console::error_1(&error.clone().into());
+            error
+        })?;
 
     if !response.ok() {
-        return Err(format!("HTTP error: {}", response.status()));
+        let error = format!("HTTP error {}: {}", response.status(), url);
+        console::error_1(&error.clone().into());
+        return Err(error);
     }
 
     let db_items: Vec<DbItem> = response
@@ -181,18 +192,29 @@ async fn sync_mutations(
     mutations: Vec<ItemMutation>,
     last_sync_timestamp: Option<i64>,
 ) -> Result<(Vec<ItemMutation>, i64), String> {
+    let config = FrontendConfig::get();
+    let url = config.api_endpoint("sync");
+
     let request = SyncRequestPayload {
         mutations,
         last_sync_timestamp,
         device_id: None, // TODO: Generate and store device ID
     };
 
-    let response = gloo_net::http::Request::post(&format!("{}/sync", API_BASE))
+    let response = gloo_net::http::Request::post(&url)
         .json(&request)
         .map_err(|e| format!("JSON serialize error: {:?}", e))?
         .send()
         .await
-        .map_err(|e| format!("Fetch error: {:?}", e))?;
+        .map_err(|e| {
+            let error = format!(
+                "❌ Failed to sync with {}\nError: {:?}\n\
+                Make sure the backend is running at: {}",
+                url, e, config.api_url
+            );
+            console::error_1(&error.clone().into());
+            error
+        })?;
 
     if !response.ok() {
         let status = response.status();
