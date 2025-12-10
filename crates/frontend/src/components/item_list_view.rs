@@ -58,7 +58,12 @@ pub fn ItemListView(db: DbService) -> impl IntoView {
                         <button
                             style="padding: 5px 10px; font-size: 12px; cursor: pointer; border-radius: 4px; border: 1px solid #ddd;"
                             on:click=move |_| {
+                                let was_enabled = store.config().enable_server_sync.get();
                                 store.config().toggle_server_sync();
+                                // If we just turned sync ON, trigger an immediate sync
+                                if !was_enabled {
+                                    store.trigger_sync();
+                                }
                             }
                         >
                             {move || if store.config().enable_server_sync.get() {

@@ -280,6 +280,52 @@ impl ItemStore {
         self.config
     }
 
+    /// Trigger an immediate sync with the server
+    pub fn trigger_sync(&self) {
+        if !self.config.enable_server_sync.get_untracked() {
+            web_sys::console::log_1(&"⏸️ Sync disabled, skipping trigger_sync".into());
+            return;
+        }
+
+        web_sys::console::log_1(&"🔄 Triggering immediate sync...".into());
+
+        // Fetch all items from server
+        let items = self.items;
+        self.sync.fetch_all(move |server_items| {
+            web_sys::console::log_1(
+                &format!("📥 Received {} items from server", server_items.len()).into(),
+            );
+            items.update(|local_items| {
+                // Merge strategy: add server items that don't exist locally
+                let mut added = 0;
+                let mut updated = 0;
+
+                for server_item in server_items {
+                    if let Some(local_item) = local_items.iter_mut().find(|i| i.id == server_item.id) {
+                        // Item exists locally - could implement LWW (Last Write Wins) here
+                        // For now, keep local version to avoid overwriting user changes
+                        updated += 1;
+                    } else {
+                        // New item from server
+                        local_items.push(server_item);
+                        added += 1;
+                    }
+                }
+
+                // Re-sort by position after merge
+                local_items.sort_by(|a, b| a.position.partial_cmp(&b.position).unwrap());
+
+                web_sys::console::log_1(
+                    &format!(
+                        "✅ Sync complete: {} new items, {} existing items",
+                        added, updated
+                    )
+                    .into(),
+                );
+            });
+        });
+    }
+
     /// Helper methods for common operations
     pub fn add_item(&self, title: String) {
         // Get the highest position
