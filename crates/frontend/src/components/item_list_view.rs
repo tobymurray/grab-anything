@@ -1,17 +1,20 @@
 use crate::{
-    ENTER_KEY, components::item_view::ItemView, db_service::DbService, models::Mode,
-    store::ItemStore, sync_service::SyncService,
+    ENTER_KEY, AppConfig, components::{item_view::ItemView, drop_zone::DropZone},
+    db_service::DbService, models::Mode, store::ItemStore, sync_service::SyncService,
 };
 use leptos::prelude::*;
 use shared::Item;
 
 #[component]
 pub fn ItemListView(db: DbService) -> impl IntoView {
+    // Create config with default settings
+    let config = AppConfig::default();
+
     // Create sync service
     let sync = SyncService::new();
 
-    // Create centralized store with both db and sync
-    let store = ItemStore::new(db, sync);
+    // Create centralized store with db, sync, and config
+    let store = ItemStore::new(db, sync, config);
     let (mode, set_mode) = signal(Mode::All);
 
     // Input ref
@@ -50,7 +53,21 @@ pub fn ItemListView(db: DbService) -> impl IntoView {
         <main>
             <section class="todoapp">
                 <header class="header">
-                    <h1>"Grocery List"</h1>
+                    <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px;">
+                        <h1 style="margin: 0;">"Grocery List"</h1>
+                        <button
+                            style="padding: 5px 10px; font-size: 12px; cursor: pointer; border-radius: 4px; border: 1px solid #ddd;"
+                            on:click=move |_| {
+                                store.config().toggle_server_sync();
+                            }
+                        >
+                            {move || if store.config().enable_server_sync.get() {
+                                "🔄 Sync: ON"
+                            } else {
+                                "⏸️ Sync: OFF"
+                            }}
+                        </button>
+                    </div>
                     <input
                         placeholder="Grab anything?"
                         node_ref=input_ref
@@ -60,13 +77,32 @@ pub fn ItemListView(db: DbService) -> impl IntoView {
                 </header>
                 <section class="main" class:hidden=move || items_signal.get().is_empty()>
                     <ul class="todo-list">
-                        <For
-                            each=move || filtered_items().into_iter().enumerate()
-                            key=|(_, item)| item.id
-                            children=move |(index, item): (usize, Item)| view! {
-                                <ItemView item=item store=store index=index />
+                        {move || {
+                            let items = filtered_items();
+
+                            // Build a list with drop zones interspersed
+                            let mut elements = vec![];
+
+                            // Drop zone before first item
+                            elements.push(view! {
+                                <DropZone store=store before_id=None after_id=items.first().map(|i| i.id) />
+                            }.into_any());
+
+                            // Items with drop zones after each
+                            for (idx, item) in items.iter().enumerate() {
+                                elements.push(view! {
+                                    <ItemView item=item.clone() store=store />
+                                }.into_any());
+
+                                // Drop zone after this item (before next item)
+                                let after_id = items.get(idx + 1).map(|i| i.id);
+                                elements.push(view! {
+                                    <DropZone store=store before_id=Some(item.id) after_id=after_id />
+                                }.into_any());
                             }
-                        />
+
+                            elements
+                        }}
                     </ul>
                 </section>
                 <footer class="footer" class:hidden=move || items_signal.get().is_empty()>

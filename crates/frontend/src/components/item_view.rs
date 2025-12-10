@@ -7,12 +7,12 @@ use web_sys::wasm_bindgen::JsCast;
 pub fn ItemView(
     item: Item,
     store: ItemStore,
-    #[prop(optional)] index: Option<usize>,
 ) -> impl IntoView {
     let (title, set_title) = signal(item.title.clone());
     let (completed, set_completed) = signal(item.completed);
     let (editing, set_editing) = signal(false);
     let (dragging, set_dragging) = signal(false);
+    let (drag_over, set_drag_over) = signal(false);
     let id = item.id;
 
     let save = move |value: &str| {
@@ -46,20 +46,24 @@ pub fn ItemView(
         if let Some(dt) = ev.data_transfer() {
             dt.set_drop_effect("move");
         }
+        set_drag_over.set(true);
+    };
+
+    let on_dragleave = move |_ev: web_sys::DragEvent| {
+        set_drag_over.set(false);
     };
 
     let on_drop = move |ev: web_sys::DragEvent| {
         ev.prevent_default();
         ev.stop_propagation();
+        set_drag_over.set(false);
 
         if let Some(dt) = ev.data_transfer() {
             if let Ok(dragged_id) = dt.get_data("text/plain") {
                 if let Ok(dragged_uuid) = dragged_id.parse::<uuid::Uuid>() {
                     if dragged_uuid != id {
-                        // Get the index of the item we dropped on
-                        if let Some(target_index) = index {
-                            store.reorder_item(dragged_uuid, target_index);
-                        }
+                        // Drop after this item by finding the position between this item and the next
+                        store.reorder_after(dragged_uuid, id);
                     }
                 }
             }
@@ -72,11 +76,13 @@ pub fn ItemView(
             class:editing=move || editing.get()
             class:completed=move || completed.get()
             class:dragging=move || dragging.get()
+            class:drag-over=move || drag_over.get()
             draggable="true"
             data-id=id.to_string()
             on:dragstart=on_dragstart
             on:dragend=on_dragend
             on:dragover=on_dragover
+            on:dragleave=on_dragleave
             on:drop=on_drop
         >
             <div class="view">
