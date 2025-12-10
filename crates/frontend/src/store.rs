@@ -1,4 +1,4 @@
-use crate::{config::AppConfig, db_service::DbService, sync_service::SyncService};
+use crate::{config::AppConfig, db_service::DbService, sync_service::SyncService, ws_service::WebSocketService};
 use leptos::prelude::*;
 use shared::Item;
 use shared::ItemMutation;
@@ -11,6 +11,7 @@ pub struct ItemStore {
     items: RwSignal<Vec<Item>>,
     db: StoredValue<DbService>,
     sync: SyncService,
+    ws: WebSocketService,
     pending_mutations: RwSignal<Vec<ItemMutation>>,
     initial_load_complete: RwSignal<bool>,
     config: AppConfig,
@@ -23,10 +24,44 @@ impl ItemStore {
         let initial_load_complete = RwSignal::new(false);
         let db_stored = StoredValue::new(db.clone());
 
+        // Create WebSocket service to handle real-time sync
+        let ws = WebSocketService::new({
+            let items = items;
+            let db = db_stored;
+            move |mutation| {
+                web_sys::console::log_1(&"📥 Applying WebSocket mutation".into());
+
+                // Apply mutation to local state
+                items.update(|items| {
+                    mutation.apply(items);
+                });
+
+                // Persist to IndexedDB
+                db.with_value(|db| match &mutation {
+                    ItemMutation::Add(item) => {
+                        db.add(item.clone());
+                    }
+                    ItemMutation::UpdateTitle { id, .. }
+                    | ItemMutation::ToggleComplete(id)
+                    | ItemMutation::UpdatePosition { id, .. } => {
+                        if let Some(item) = items
+                            .with_untracked(|items| items.iter().find(|i| i.id == *id).cloned())
+                        {
+                            db.update(item);
+                        }
+                    }
+                    ItemMutation::Delete(id) => {
+                        db.delete(*id);
+                    }
+                });
+            }
+        });
+
         let store = Self {
             items,
             db: db_stored,
             sync,
+            ws,
             pending_mutations,
             initial_load_complete,
             config,
@@ -141,7 +176,10 @@ impl ItemStore {
             }
         });
 
-        // Add to pending mutations for next sync
+        // Send mutation via WebSocket for real-time sync
+        self.ws.send_mutation(mutation.clone());
+
+        // Also add to pending mutations as backup (in case WebSocket is disconnected)
         self.pending_mutations.update(|pending| {
             pending.push(mutation);
         });
@@ -301,7 +339,7 @@ impl ItemStore {
                 let mut updated = 0;
 
                 for server_item in server_items {
-                    if let Some(local_item) = local_items.iter_mut().find(|i| i.id == server_item.id) {
+                    if let Some(_local_item) = local_items.iter_mut().find(|i| i.id == server_item.id) {
                         // Item exists locally - could implement LWW (Last Write Wins) here
                         // For now, keep local version to avoid overwriting user changes
                         updated += 1;

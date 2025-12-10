@@ -203,22 +203,36 @@ async fn handle_websocket(socket: WebSocket, state: AppState) {
     let (mut sender, mut receiver) = socket.split();
     let mut mutation_rx = state.subscribe_mutations();
 
+    // Create channel for sending messages back from recv task
+    let (response_tx, mut response_rx) = tokio::sync::mpsc::unbounded_channel::<Message>();
+
     info!("WebSocket client connected");
 
-    // Spawn task to forward mutations to client
+    // Spawn task to forward mutations and responses to client
     let mut send_task = tokio::spawn(async move {
-        while let Ok(mutation) = mutation_rx.recv().await {
-            let msg = WsMessage::Mutation { mutation };
-
-            if let Ok(json) = serde_json::to_string(&msg) {
-                if sender.send(Message::Text(json.into())).await.is_err() {
-                    break;
+        loop {
+            tokio::select! {
+                // Forward broadcast mutations to client
+                Ok(mutation) = mutation_rx.recv() => {
+                    let msg = WsMessage::Mutation { mutation };
+                    if let Ok(json) = serde_json::to_string(&msg) {
+                        if sender.send(Message::Text(json.into())).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+                // Send responses (like pong)
+                Some(msg) = response_rx.recv() => {
+                    if sender.send(msg).await.is_err() {
+                        break;
+                    }
                 }
             }
         }
     });
 
     // Handle incoming messages from client
+    let recv_state = state.clone();
     let mut recv_task = tokio::spawn(async move {
         while let Some(Ok(msg)) = receiver.next().await {
             match msg {
@@ -231,12 +245,19 @@ async fn handle_websocket(socket: WebSocket, state: AppState) {
                                 // Send pong response
                                 let pong = WsMessage::Pong;
                                 if let Ok(json) = serde_json::to_string(&pong) {
-                                    // Note: can't send here, would need channel back to sender
+                                    let _ = response_tx.send(Message::Text(json.into()));
                                 }
                             }
-                            WsMessage::Mutation { mutation: _ } => {
-                                // Client sent a mutation, process it
-                                // This would need to be handled similar to sync endpoint
+                            WsMessage::Mutation { mutation } => {
+                                // Process client mutation
+                                if let Err(e) =
+                                    process_client_mutation(&recv_state, &mutation).await
+                                {
+                                    error!("Error processing client mutation: {}", e);
+                                } else {
+                                    // Broadcast to all other clients (sender will receive their own mutation back)
+                                    recv_state.broadcast_mutation(mutation);
+                                }
                             }
                             _ => {}
                         }
@@ -259,4 +280,46 @@ async fn handle_websocket(socket: WebSocket, state: AppState) {
     }
 
     info!("WebSocket client disconnected");
+}
+
+/// Process a mutation received from a WebSocket client
+async fn process_client_mutation(state: &AppState, mutation: &ItemMutation) -> anyhow::Result<()> {
+    match mutation {
+        ItemMutation::Add(item) => {
+            let db_item = DbItem::from_item(item.clone());
+            // Check if item already exists to avoid conflicts
+            if state.db.get_item(item.id).await?.is_none() {
+                state.db.create_item(&db_item).await?;
+            }
+        }
+        ItemMutation::UpdateTitle { id, title } => {
+            if let Some(mut item) = state.db.get_item(*id).await? {
+                item.title = title.clone();
+                item.updated_at = chrono::Utc::now().timestamp_millis();
+                state.db.update_item(&item).await?;
+            }
+        }
+        ItemMutation::ToggleComplete(id) => {
+            if let Some(mut item) = state.db.get_item(*id).await? {
+                item.completed = !item.completed;
+                item.updated_at = chrono::Utc::now().timestamp_millis();
+                state.db.update_item(&item).await?;
+            }
+        }
+        ItemMutation::UpdatePosition { id, position } => {
+            if let Some(mut item) = state.db.get_item(*id).await? {
+                item.position = *position;
+                item.updated_at = chrono::Utc::now().timestamp_millis();
+                state.db.update_item(&item).await?;
+            }
+        }
+        ItemMutation::Delete(id) => {
+            state.db.delete_item(*id).await?;
+        }
+    }
+
+    // Log mutation
+    state.db.log_mutation(mutation, None).await?;
+
+    Ok(())
 }

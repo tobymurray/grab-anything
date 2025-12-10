@@ -2,6 +2,7 @@ mod components;
 mod models;
 mod store;
 mod sync_service;
+mod ws_service;
 pub mod db_service;
 pub mod config;
 
