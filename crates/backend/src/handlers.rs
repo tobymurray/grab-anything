@@ -87,18 +87,18 @@ pub async fn update_item(
         mutations.push(ItemMutation::UpdateTitle { id, title });
     }
 
-    if let Some(completed) = req.completed {
-        if item.completed != completed {
-            item.completed = completed;
-            mutations.push(ItemMutation::SetComplete { id, completed });
-        }
+    if let Some(completed) = req.completed
+        && item.completed != completed
+    {
+        item.completed = completed;
+        mutations.push(ItemMutation::SetComplete { id, completed });
     }
 
-    if let Some(position) = req.position {
-        if (item.position - position).abs() > 0.0001 {
-            item.position = position;
-            mutations.push(ItemMutation::UpdatePosition { id, position });
-        }
+    if let Some(position) = req.position
+        && (item.position - position).abs() > 0.0001
+    {
+        item.position = position;
+        mutations.push(ItemMutation::UpdatePosition { id, position });
     }
 
     item.updated_at = chrono::Utc::now().timestamp_millis();
@@ -215,11 +215,9 @@ async fn handle_websocket(socket: WebSocket, state: AppState) {
                 // Forward broadcast mutations to client
                 Ok(mutation) = mutation_rx.recv() => {
                     let msg = WsMessage::Mutation { mutation };
-                    if let Ok(json) = serde_json::to_string(&msg) {
-                        if sender.send(Message::Text(json.into())).await.is_err() {
+                    if let Ok(json) = serde_json::to_string(&msg) &&  sender.send(Message::Text(json.into())).await.is_err() {
                             break;
                         }
-                    }
                 }
                 // Send responses (like pong)
                 Some(msg) = response_rx.recv() => {

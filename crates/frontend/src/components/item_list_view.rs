@@ -1,6 +1,11 @@
 use crate::{
-    ENTER_KEY, AppConfig, app_config::FrontendConfig, components::{item_view::ItemView, drop_zone::DropZone},
-    db_service::DbService, models::Mode, store::ItemStore, sync_service::SyncService,
+    AppConfig, ENTER_KEY,
+    app_config::FrontendConfig,
+    components::{drop_zone::DropZone, item_view::ItemView},
+    db_service::DbService,
+    models::Mode,
+    store::ItemStore,
+    sync_service::SyncService,
 };
 use leptos::prelude::*;
 use shared::Item;

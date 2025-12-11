@@ -62,7 +62,6 @@ impl SyncService {
         let last_sync_timestamp = RwSignal::new(None);
 
         spawn_local({
-            let last_sync_timestamp = last_sync_timestamp;
             async move {
                 while let Some((req, resp_tx)) = rx.next().await {
                     match req {

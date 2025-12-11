@@ -20,7 +20,9 @@ impl FrontendConfig {
             .map(|s| s.to_string())
             .unwrap_or_else(|| {
                 // Derive WebSocket URL from API URL
-                api_url.replace("http://", "ws://").replace("https://", "wss://")
+                api_url
+                    .replace("http://", "ws://")
+                    .replace("https://", "wss://")
             });
         let environment = option_env!("ENVIRONMENT").unwrap_or("development");
 
@@ -39,11 +41,6 @@ impl FrontendConfig {
     /// Get the full API endpoint URL
     pub fn api_endpoint(&self, path: &str) -> String {
         format!("{}/api/{}", self.api_url, path.trim_start_matches('/'))
-    }
-
-    /// Check if running in development mode
-    pub fn is_development(&self) -> bool {
-        self.environment == "development"
     }
 
     /// Print configuration for debugging

@@ -16,8 +16,11 @@ impl Default for AppConfig {
         let enable_sync = Self::get_sync_preference();
 
         web_sys::console::log_1(
-            &format!("🔧 Config: Server sync is {}", if enable_sync { "ENABLED" } else { "DISABLED" })
-                .into(),
+            &format!(
+                "🔧 Config: Server sync is {}",
+                if enable_sync { "ENABLED" } else { "DISABLED" }
+            )
+            .into(),
         );
 
         Self {
@@ -37,12 +40,11 @@ impl AppConfig {
 
     /// Get sync preference from localStorage or default to true
     fn get_sync_preference() -> bool {
-        if let Some(window) = web_sys::window() {
-            if let Ok(Some(storage)) = window.local_storage() {
-                if let Ok(Some(value)) = storage.get_item("enable_server_sync") {
-                    return value == "true";
-                }
-            }
+        if let Some(window) = web_sys::window()
+            && let Ok(Some(storage)) = window.local_storage()
+            && let Ok(Some(value)) = storage.get_item("enable_server_sync")
+        {
+            return value == "true";
         }
         // Default to true (sync enabled)
         true
@@ -50,13 +52,11 @@ impl AppConfig {
 
     /// Save sync preference to localStorage
     pub fn save_sync_preference(&self, enabled: bool) {
-        if let Some(window) = web_sys::window() {
-            if let Ok(Some(storage)) = window.local_storage() {
-                let _ = storage.set_item("enable_server_sync", if enabled { "true" } else { "false" });
-                web_sys::console::log_1(
-                    &format!("💾 Saved sync preference: {}", enabled).into(),
-                );
-            }
+        if let Some(window) = web_sys::window()
+            && let Ok(Some(storage)) = window.local_storage()
+        {
+            let _ = storage.set_item("enable_server_sync", if enabled { "true" } else { "false" });
+            web_sys::console::log_1(&format!("💾 Saved sync preference: {}", enabled).into());
         }
     }
 
@@ -66,8 +66,11 @@ impl AppConfig {
             *enabled = !*enabled;
             self.save_sync_preference(*enabled);
             web_sys::console::log_1(
-                &format!("🔄 Server sync toggled: {}", if *enabled { "ON" } else { "OFF" })
-                    .into(),
+                &format!(
+                    "🔄 Server sync toggled: {}",
+                    if *enabled { "ON" } else { "OFF" }
+                )
+                .into(),
             );
         });
     }

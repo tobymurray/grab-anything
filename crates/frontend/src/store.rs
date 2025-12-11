@@ -1,4 +1,7 @@
-use crate::{config::AppConfig, db_service::DbService, sync_service::SyncService, ws_service::WebSocketService};
+use crate::{
+    config::AppConfig, db_service::DbService, sync_service::SyncService,
+    ws_service::WebSocketService,
+};
 use leptos::prelude::*;
 use shared::Item;
 use shared::ItemMutation;
@@ -26,7 +29,6 @@ impl ItemStore {
 
         // Create WebSocket service to handle real-time sync
         let ws = WebSocketService::new({
-            let items = items;
             let db = db_stored;
             move |mutation| {
                 web_sys::console::log_1(&"📥 Applying WebSocket mutation".into());
@@ -69,9 +71,6 @@ impl ItemStore {
 
         // Load initial items from IndexedDB first
         db.load_all({
-            let items = items;
-            let sync = sync;
-            let initial_load_complete = initial_load_complete;
             let sync_enabled = config.enable_server_sync;
             move |loaded| {
                 web_sys::console::log_1(
@@ -96,7 +95,8 @@ impl ItemStore {
                         let items = items;
                         move |server_items| {
                             web_sys::console::log_1(
-                                &format!("Received {} items from server", server_items.len()).into(),
+                                &format!("Received {} items from server", server_items.len())
+                                    .into(),
                             );
                             items.update(|local_items| {
                                 // Merge strategy: add server items that don't exist locally
@@ -132,7 +132,9 @@ impl ItemStore {
                         }
                     });
                 } else {
-                    web_sys::console::log_1(&"⏸️  Server sync disabled, skipping initial fetch".into());
+                    web_sys::console::log_1(
+                        &"⏸️  Server sync disabled, skipping initial fetch".into(),
+                    );
                 }
             }
         });
@@ -342,7 +344,9 @@ impl ItemStore {
                 let mut updated = 0;
 
                 for server_item in server_items {
-                    if let Some(_local_item) = local_items.iter_mut().find(|i| i.id == server_item.id) {
+                    if let Some(_local_item) =
+                        local_items.iter_mut().find(|i| i.id == server_item.id)
+                    {
                         // Item exists locally - could implement LWW (Last Write Wins) here
                         // For now, keep local version to avoid overwriting user changes
                         updated += 1;
@@ -444,16 +448,19 @@ impl ItemStore {
 
     /// Reorder an item to appear between two items (or at start/end)
     /// before_id: None means start, after_id: None means end
-    pub fn reorder_between(&self, dragged_id: Uuid, before_id: Option<Uuid>, after_id: Option<Uuid>) {
+    pub fn reorder_between(
+        &self,
+        dragged_id: Uuid,
+        before_id: Option<Uuid>,
+        after_id: Option<Uuid>,
+    ) {
         let new_position = self.items.with_untracked(|items| {
             // Get positions of neighboring items
-            let before_pos = before_id.and_then(|id| {
-                items.iter().find(|i| i.id == id).map(|i| i.position)
-            });
+            let before_pos =
+                before_id.and_then(|id| items.iter().find(|i| i.id == id).map(|i| i.position));
 
-            let after_pos = after_id.and_then(|id| {
-                items.iter().find(|i| i.id == id).map(|i| i.position)
-            });
+            let after_pos =
+                after_id.and_then(|id| items.iter().find(|i| i.id == id).map(|i| i.position));
 
             let new_pos = match (before_pos, after_pos) {
                 (Some(before), Some(after)) => {
@@ -525,105 +532,6 @@ impl ItemStore {
 
         if let Some(position) = new_position {
             self.apply_position_update(dragged_id, position);
-        }
-    }
-
-    pub fn reorder_item(&self, id: Uuid, new_index: usize) {
-        // First, optimistically update the UI immediately and capture the new position
-        let mut new_position: Option<f64> = None;
-
-        self.items.update(|items| {
-            // Find the item being moved
-            let item_index = items.iter().position(|i| i.id == id);
-            if item_index.is_none() {
-                web_sys::console::log_1(&format!("⚠️ Item {} not found for reordering", id).into());
-                return;
-            }
-
-            let item_index = item_index.unwrap();
-
-            // Log current state
-            web_sys::console::log_1(
-                &format!(
-                    "📋 Reordering: item at index {} to index {}, total items: {}",
-                    item_index,
-                    new_index,
-                    items.len()
-                )
-                .into(),
-            );
-
-            // Remove the item from its current position
-            let mut item = items.remove(item_index);
-
-            // Adjust target index if needed (removing shifts indices)
-            let adjusted_index = if new_index > item_index {
-                new_index.saturating_sub(1)
-            } else {
-                new_index
-            };
-
-            // Calculate new position based on neighbors at target location
-            let new_pos = if items.is_empty() {
-                1.0
-            } else if adjusted_index == 0 {
-                // Moving to start: use a position before the first item
-                let first_pos = items[0].position;
-                (first_pos / 2.0).max(0.1) // Ensure minimum position of 0.1
-            } else if adjusted_index >= items.len() {
-                // Moving to end: position after last item
-                items[items.len() - 1].position + 1.0
-            } else {
-                // Moving between items: average of neighbors
-                let prev_pos = items[adjusted_index - 1].position;
-                let next_pos = items[adjusted_index].position;
-                (prev_pos + next_pos) / 2.0
-            };
-
-            web_sys::console::log_1(
-                &format!(
-                    "🎯 New position: {} (adjusted_index: {})",
-                    new_pos, adjusted_index
-                )
-                .into(),
-            );
-
-            // Update item's position
-            item.position = new_pos;
-            new_position = Some(new_pos);
-
-            // Insert at new position
-            items.insert(adjusted_index.min(items.len()), item);
-
-            // CRITICAL: Sort by position to ensure array order matches position values
-            // This prevents index mismatches on subsequent reorders
-            items.sort_by(|a, b| a.position.partial_cmp(&b.position).unwrap());
-
-            // Log final state for debugging
-            web_sys::console::log_1(&"📊 Final order after sort:".into());
-            for (idx, item) in items.iter().enumerate() {
-                web_sys::console::log_1(
-                    &format!("  [{}] {} (pos: {})", idx, item.title, item.position).into(),
-                );
-            }
-        });
-
-        // Then send the mutation to persist and sync
-        if let Some(position) = new_position {
-            // Add to pending mutations but don't re-apply (we already updated)
-            self.pending_mutations.update(|pending| {
-                pending.push(ItemMutation::UpdatePosition { id, position });
-            });
-
-            // Persist to database (use untracked to avoid creating reactive dependency)
-            self.db.with_value(|db| {
-                if let Some(item) = self
-                    .items
-                    .with_untracked(|items| items.iter().find(|i| i.id == id).cloned())
-                {
-                    db.update(item);
-                }
-            });
         }
     }
 

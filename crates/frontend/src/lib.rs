@@ -1,11 +1,11 @@
+mod app_config;
 mod components;
+pub mod config;
+pub mod db_service;
 mod models;
 mod store;
 mod sync_service;
 mod ws_service;
-pub mod db_service;
-pub mod config;
-mod app_config;
 
 const ESCAPE_KEY: u32 = 27;
 const ENTER_KEY: u32 = 13;

@@ -4,10 +4,7 @@ use shared::Item;
 use web_sys::wasm_bindgen::JsCast;
 
 #[component]
-pub fn ItemView(
-    item: Item,
-    store: ItemStore,
-) -> impl IntoView {
+pub fn ItemView(item: Item, store: ItemStore) -> impl IntoView {
     let (title, set_title) = signal(item.title.clone());
     let (completed, set_completed) = signal(item.completed);
     let (editing, set_editing) = signal(false);
@@ -58,15 +55,13 @@ pub fn ItemView(
         ev.stop_propagation();
         set_drag_over.set(false);
 
-        if let Some(dt) = ev.data_transfer() {
-            if let Ok(dragged_id) = dt.get_data("text/plain") {
-                if let Ok(dragged_uuid) = dragged_id.parse::<uuid::Uuid>() {
-                    if dragged_uuid != id {
-                        // Drop after this item by finding the position between this item and the next
-                        store.reorder_after(dragged_uuid, id);
-                    }
-                }
-            }
+        if let Some(dt) = ev.data_transfer()
+            && let Ok(dragged_id) = dt.get_data("text/plain")
+            && let Ok(dragged_uuid) = dragged_id.parse::<uuid::Uuid>()
+            && dragged_uuid != id
+        {
+            // Drop after this item by finding the position between this item and the next
+            store.reorder_after(dragged_uuid, id);
         }
     };
 

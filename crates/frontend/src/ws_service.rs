@@ -1,5 +1,5 @@
 use crate::app_config::FrontendConfig;
-use futures::{StreamExt, SinkExt, channel::mpsc, select, FutureExt};
+use futures::{FutureExt, SinkExt, StreamExt, channel::mpsc, select};
 use gloo_net::websocket::{Message, futures::WebSocket};
 use leptos::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -185,7 +185,6 @@ impl WebSocketService {
         connected.set(false);
         Err("WebSocket connection closed".to_string())
     }
-
 
     /// Send a mutation to the server
     pub fn send_mutation(&self, mutation: ItemMutation) {

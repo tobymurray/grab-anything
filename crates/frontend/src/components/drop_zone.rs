@@ -29,13 +29,12 @@ pub fn DropZone(
         ev.stop_propagation();
         set_is_over.set(false);
 
-        if let Some(dt) = ev.data_transfer() {
-            if let Ok(dragged_id) = dt.get_data("text/plain") {
-                if let Ok(dragged_uuid) = dragged_id.parse::<uuid::Uuid>() {
-                    // Insert between before_id and after_id
-                    store.reorder_between(dragged_uuid, before_id, after_id);
-                }
-            }
+        if let Some(dt) = ev.data_transfer()
+            && let Ok(dragged_id) = dt.get_data("text/plain")
+            && let Ok(dragged_uuid) = dragged_id.parse::<uuid::Uuid>()
+        {
+            // Insert between before_id and after_id
+            store.reorder_between(dragged_uuid, before_id, after_id);
         }
     };
 
