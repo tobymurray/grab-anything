@@ -32,7 +32,7 @@ pub struct LoggedMutation {
 pub enum ItemMutation {
     Add(Item),
     UpdateTitle { id: Uuid, title: String },
-    ToggleComplete(Uuid),
+    SetComplete { id: Uuid, completed: bool },
     UpdatePosition { id: Uuid, position: f64 },
     Delete(Uuid),
 }
@@ -42,18 +42,21 @@ impl ItemMutation {
     pub fn apply(&self, items: &mut Vec<Item>) {
         match self {
             ItemMutation::Add(item) => {
-                items.push(item.clone());
-                // Re-sort by position after adding
-                items.sort_by(|a, b| a.position.partial_cmp(&b.position).unwrap());
+                // Only add if item doesn't already exist (idempotent)
+                if !items.iter().any(|i| i.id == item.id) {
+                    items.push(item.clone());
+                    // Re-sort by position after adding
+                    items.sort_by(|a, b| a.position.partial_cmp(&b.position).unwrap());
+                }
             }
             ItemMutation::UpdateTitle { id, title } => {
                 if let Some(item) = items.iter_mut().find(|i| i.id == *id) {
                     item.title = title.clone();
                 }
             }
-            ItemMutation::ToggleComplete(id) => {
+            ItemMutation::SetComplete { id, completed } => {
                 if let Some(item) = items.iter_mut().find(|i| i.id == *id) {
-                    item.completed = !item.completed;
+                    item.completed = *completed;
                 }
             }
             ItemMutation::UpdatePosition { id, position } => {

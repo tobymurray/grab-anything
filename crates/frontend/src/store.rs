@@ -42,7 +42,7 @@ impl ItemStore {
                         db.add(item.clone());
                     }
                     ItemMutation::UpdateTitle { id, .. }
-                    | ItemMutation::ToggleComplete(id)
+                    | ItemMutation::SetComplete { id, .. }
                     | ItemMutation::UpdatePosition { id, .. } => {
                         if let Some(item) = items
                             .with_untracked(|items| items.iter().find(|i| i.id == *id).cloned())
@@ -159,7 +159,7 @@ impl ItemStore {
                 db.add(item.clone());
             }
             ItemMutation::UpdateTitle { id, .. }
-            | ItemMutation::ToggleComplete(id)
+            | ItemMutation::SetComplete { id, .. }
             | ItemMutation::UpdatePosition { id, .. } => {
                 // Get the full item to persist (already updated in state)
                 if let Some(item) = self
@@ -179,10 +179,13 @@ impl ItemStore {
         // Send mutation via WebSocket for real-time sync
         self.ws.send_mutation(mutation.clone());
 
-        // Also add to pending mutations as backup (in case WebSocket is disconnected)
-        self.pending_mutations.update(|pending| {
-            pending.push(mutation);
-        });
+        // Only use HTTP sync as fallback if WebSocket is disconnected
+        if !self.ws.is_connected() {
+            web_sys::console::log_1(&"⚠️  WebSocket disconnected, queuing for HTTP sync".into());
+            self.pending_mutations.update(|pending| {
+                pending.push(mutation);
+            });
+        }
     }
 
     /// Apply mutations from server (don't add to pending)
@@ -245,7 +248,7 @@ impl ItemStore {
                     db.add(item.clone());
                 }
                 ItemMutation::UpdateTitle { id, .. }
-                | ItemMutation::ToggleComplete(id)
+                | ItemMutation::SetComplete { id, .. }
                 | ItemMutation::UpdatePosition { id, .. } => {
                     if let Some(item) = self
                         .items
@@ -385,7 +388,19 @@ impl ItemStore {
     }
 
     pub fn toggle_complete(&self, id: Uuid) {
-        self.apply_mutation(ItemMutation::ToggleComplete(id));
+        // Get the current state and send the opposite value
+        let new_state = self.items.with_untracked(|items| {
+            items
+                .iter()
+                .find(|i| i.id == id)
+                .map(|item| !item.completed)
+                .unwrap_or(true) // Default to true if item not found
+        });
+
+        self.apply_mutation(ItemMutation::SetComplete {
+            id,
+            completed: new_state,
+        });
     }
 
     /// Helper to apply a position update to an item

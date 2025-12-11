@@ -156,7 +156,7 @@ impl Database {
         let mutation_type = match mutation {
             ItemMutation::Add(_) => "add",
             ItemMutation::UpdateTitle { .. } => "update_title",
-            ItemMutation::ToggleComplete(_) => "toggle_complete",
+            ItemMutation::SetComplete { .. } => "set_complete",
             ItemMutation::UpdatePosition { .. } => "update_position",
             ItemMutation::Delete(_) => "delete",
         };
@@ -164,7 +164,7 @@ impl Database {
         let item_id = match mutation {
             ItemMutation::Add(item) => item.id,
             ItemMutation::UpdateTitle { id, .. } => *id,
-            ItemMutation::ToggleComplete(id) => *id,
+            ItemMutation::SetComplete { id, .. } => *id,
             ItemMutation::UpdatePosition { id, .. } => *id,
             ItemMutation::Delete(id) => *id,
         };

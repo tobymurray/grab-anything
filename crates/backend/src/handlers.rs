@@ -9,7 +9,7 @@ use axum::{
 };
 use futures::{sink::SinkExt, stream::StreamExt};
 use shared::ItemMutation;
-use tracing::{debug, error, info};
+use tracing::{debug, error, info, warn};
 use uuid::Uuid;
 
 use crate::{
@@ -90,7 +90,7 @@ pub async fn update_item(
     if let Some(completed) = req.completed {
         if item.completed != completed {
             item.completed = completed;
-            mutations.push(ItemMutation::ToggleComplete(id));
+            mutations.push(ItemMutation::SetComplete { id, completed });
         }
     }
 
@@ -150,9 +150,9 @@ pub async fn sync_mutations(
                     state.db.update_item(&item).await?;
                 }
             }
-            ItemMutation::ToggleComplete(id) => {
+            ItemMutation::SetComplete { id, completed } => {
                 if let Some(mut item) = state.db.get_item(*id).await? {
-                    item.completed = !item.completed;
+                    item.completed = *completed;
                     item.updated_at = chrono::Utc::now().timestamp_millis();
                     state.db.update_item(&item).await?;
                 }
@@ -249,14 +249,18 @@ async fn handle_websocket(socket: WebSocket, state: AppState) {
                                 }
                             }
                             WsMessage::Mutation { mutation } => {
+                                debug!("Received WebSocket message: {:?}", text);
+
                                 // Process client mutation
-                                if let Err(e) =
-                                    process_client_mutation(&recv_state, &mutation).await
-                                {
-                                    error!("Error processing client mutation: {}", e);
-                                } else {
-                                    // Broadcast to all other clients (sender will receive their own mutation back)
-                                    recv_state.broadcast_mutation(mutation);
+                                match process_client_mutation(&recv_state, &mutation).await {
+                                    Ok(_) => {
+                                        // Only broadcast if mutation was successfully applied
+                                        recv_state.broadcast_mutation(mutation);
+                                    }
+                                    Err(e) => {
+                                        // Don't broadcast mutations that failed to apply
+                                        warn!("Rejected client mutation: {}", e);
+                                    }
                                 }
                             }
                             _ => {}
@@ -284,26 +288,35 @@ async fn handle_websocket(socket: WebSocket, state: AppState) {
 
 /// Process a mutation received from a WebSocket client
 async fn process_client_mutation(state: &AppState, mutation: &ItemMutation) -> anyhow::Result<()> {
-    match mutation {
+    let item_exists = match mutation {
         ItemMutation::Add(item) => {
             let db_item = DbItem::from_item(item.clone());
             // Check if item already exists to avoid conflicts
             if state.db.get_item(item.id).await?.is_none() {
                 state.db.create_item(&db_item).await?;
             }
+            true // Always log Add mutations
         }
         ItemMutation::UpdateTitle { id, title } => {
             if let Some(mut item) = state.db.get_item(*id).await? {
                 item.title = title.clone();
                 item.updated_at = chrono::Utc::now().timestamp_millis();
                 state.db.update_item(&item).await?;
+                true
+            } else {
+                tracing::warn!("Cannot update title for non-existent item: {}", id);
+                false
             }
         }
-        ItemMutation::ToggleComplete(id) => {
+        ItemMutation::SetComplete { id, completed } => {
             if let Some(mut item) = state.db.get_item(*id).await? {
-                item.completed = !item.completed;
+                item.completed = *completed;
                 item.updated_at = chrono::Utc::now().timestamp_millis();
                 state.db.update_item(&item).await?;
+                true
+            } else {
+                tracing::warn!("Cannot set completion for non-existent item: {}", id);
+                false
             }
         }
         ItemMutation::UpdatePosition { id, position } => {
@@ -311,15 +324,23 @@ async fn process_client_mutation(state: &AppState, mutation: &ItemMutation) -> a
                 item.position = *position;
                 item.updated_at = chrono::Utc::now().timestamp_millis();
                 state.db.update_item(&item).await?;
+                true
+            } else {
+                tracing::warn!("Cannot update position for non-existent item: {}", id);
+                false
             }
         }
         ItemMutation::Delete(id) => {
             state.db.delete_item(*id).await?;
+            true // Always log deletes even if item doesn't exist
         }
+    };
+
+    // Only log and broadcast if the mutation was actually applied
+    if item_exists {
+        state.db.log_mutation(mutation, None).await?;
+        Ok(())
+    } else {
+        Err(anyhow::anyhow!("Item does not exist in database"))
     }
-
-    // Log mutation
-    state.db.log_mutation(mutation, None).await?;
-
-    Ok(())
 }
