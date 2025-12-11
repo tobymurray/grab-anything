@@ -379,7 +379,7 @@ impl ItemStore {
             .with(|items| items.iter().map(|i| i.position).fold(0.0, f64::max));
 
         let item = Item {
-            id: Uuid::new_v4(),
+            id: Uuid::now_v7(),
             title,
             completed: false,
             position: max_position + 1.0,
