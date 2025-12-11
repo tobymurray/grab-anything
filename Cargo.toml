@@ -7,5 +7,9 @@ members = [
 ]
 
 [profile.release]
-codegen-units = 1
-lto = true
+codegen-units = 1      # Better optimization (slower compile, smaller binary)
+lto = true             # Link Time Optimization - removes duplicate code
+opt-level = 'z'        # Optimize for size instead of speed
+panic = 'abort'        # Don't include unwinding code
+# strip = true         # Strip debug symbols (breaks wasm-opt)
+# debug = 1
