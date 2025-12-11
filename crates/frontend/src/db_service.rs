@@ -2,7 +2,7 @@ use futures::{StreamExt, channel::mpsc};
 use indexed_db::{Database, Error as DbError, Factory};
 use leptos::{logging::debug_log, task::spawn_local};
 use serde_wasm_bindgen;
-use shared::Item;
+use shared::{Item, ItemMutation};
 use uuid::Uuid;
 use web_sys::wasm_bindgen::JsValue;
 
@@ -13,6 +13,12 @@ pub enum DbRequest {
     Update(Item),
     Delete(Uuid),
     LoadAll(mpsc::UnboundedSender<Vec<Item>>),
+    /// Save pending mutations to survive browser reload
+    SavePendingMutations(Vec<ItemMutation>),
+    /// Load pending mutations on startup
+    LoadPendingMutations(mpsc::UnboundedSender<Vec<ItemMutation>>),
+    /// Clear pending mutations after successful sync
+    ClearPendingMutations,
 }
 
 #[derive(Clone)]
@@ -48,10 +54,16 @@ impl DbService {
                         }
                     }
 
-                    // Create new store
+                    // Create items store
                     debug_log!("✨ Creating new object store with 'id' key path");
                     db.build_object_store("store").key_path("id").create()?;
-                    debug_log!("✅ New store created");
+                    debug_log!("✅ Items store created");
+
+                    // Create pending mutations store (for offline sync)
+                    debug_log!("✨ Creating pending_mutations store");
+                    db.build_object_store("pending_mutations").create()?;
+                    debug_log!("✅ Pending mutations store created");
+
                     Ok::<(), DbError<()>>(())
                 })
                 .await
@@ -145,6 +157,82 @@ impl DbService {
                             })
                             .await;
                     }
+                    DbRequest::SavePendingMutations(mutations) => {
+                        debug_log!(
+                            "💾 Saving {} pending mutations to IndexedDB",
+                            mutations.len()
+                        );
+                        let _ = db
+                            .transaction(&["pending_mutations"])
+                            .rw()
+                            .run(|tx| async move {
+                                let js_val = serde_wasm_bindgen::to_value(&mutations).unwrap();
+                                tx.object_store("pending_mutations")?
+                                    .put_kv(&JsValue::from_str("pending"), &js_val)
+                                    .await?;
+                                debug_log!("✅ Pending mutations saved");
+                                Ok::<(), DbError<()>>(())
+                            })
+                            .await;
+                    }
+                    DbRequest::LoadPendingMutations(resp_tx) => {
+                        let _ = db
+                            .transaction(&["pending_mutations"])
+                            .run(|tx| async move {
+                                debug_log!("📖 Loading pending mutations from IndexedDB...");
+
+                                let result = tx
+                                    .object_store("pending_mutations")?
+                                    .get(&JsValue::from_str("pending"))
+                                    .await;
+
+                                let mutations = match result {
+                                    Ok(Some(js_val)) => {
+                                        match serde_wasm_bindgen::from_value::<Vec<ItemMutation>>(
+                                            js_val,
+                                        ) {
+                                            Ok(m) => {
+                                                debug_log!(
+                                                    "📦 Loaded {} pending mutations",
+                                                    m.len()
+                                                );
+                                                m
+                                            }
+                                            Err(e) => {
+                                                debug_log!("❌ Failed to deserialize pending mutations: {:?}", e);
+                                                Vec::new()
+                                            }
+                                        }
+                                    }
+                                    Ok(None) => {
+                                        debug_log!("ℹ️  No pending mutations found");
+                                        Vec::new()
+                                    }
+                                    Err(e) => {
+                                        debug_log!("❌ Error loading pending mutations: {:?}", e);
+                                        Vec::new()
+                                    }
+                                };
+
+                                let _ = resp_tx.unbounded_send(mutations);
+                                Ok::<(), DbError<()>>(())
+                            })
+                            .await;
+                    }
+                    DbRequest::ClearPendingMutations => {
+                        debug_log!("🗑️  Clearing pending mutations from IndexedDB");
+                        let _ = db
+                            .transaction(&["pending_mutations"])
+                            .rw()
+                            .run(|tx| async move {
+                                tx.object_store("pending_mutations")?
+                                    .delete(&JsValue::from_str("pending"))
+                                    .await?;
+                                debug_log!("✅ Pending mutations cleared");
+                                Ok::<(), DbError<()>>(())
+                            })
+                            .await;
+                    }
                 }
             }
         });
@@ -181,6 +269,34 @@ impl DbService {
             if let Some(items) = resp_rx.next().await {
                 callback(items);
             }
+        });
+    }
+
+    /// Save pending mutations to IndexedDB (for offline persistence)
+    pub fn save_pending_mutations(&self, mutations: Vec<ItemMutation>) {
+        let tx = self.sender.clone();
+        spawn_local(async move {
+            let _ = tx.unbounded_send(DbRequest::SavePendingMutations(mutations));
+        });
+    }
+
+    /// Load pending mutations from IndexedDB on startup
+    pub fn load_pending_mutations(&self, callback: impl FnOnce(Vec<ItemMutation>) + 'static) {
+        let tx = self.sender.clone();
+        spawn_local(async move {
+            let (resp_tx, mut resp_rx) = mpsc::unbounded();
+            let _ = tx.unbounded_send(DbRequest::LoadPendingMutations(resp_tx));
+            if let Some(mutations) = resp_rx.next().await {
+                callback(mutations);
+            }
+        });
+    }
+
+    /// Clear pending mutations from IndexedDB after successful sync
+    pub fn clear_pending_mutations(&self) {
+        let tx = self.sender.clone();
+        spawn_local(async move {
+            let _ = tx.unbounded_send(DbRequest::ClearPendingMutations);
         });
     }
 }

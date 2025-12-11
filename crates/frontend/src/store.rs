@@ -31,12 +31,30 @@ impl ItemStore {
         // Create WebSocket service to handle real-time sync
         let ws = WebSocketService::new({
             let db = db_stored;
+            let pending_mutations = pending_mutations;
             move |mutation| {
                 debug_log!("📥 Applying WebSocket mutation");
 
                 // Apply mutation to local state
                 items.update(|items| {
                     mutation.apply(items);
+                });
+
+                // Remove from pending queue (mutation confirmed by server)
+                pending_mutations.update(|pending| {
+                    let original_len = pending.len();
+                    pending.retain(|m| !Self::mutations_equal(m, &mutation));
+                    let removed = original_len - pending.len();
+                    if removed > 0 {
+                        debug_log!(
+                            "✅ Removed {} mutation(s) from pending queue (confirmed by server)",
+                            removed
+                        );
+                        // Persist updated queue
+                        db.with_value(|db| {
+                            db.save_pending_mutations(pending.clone());
+                        });
+                    }
                 });
 
                 // Persist to IndexedDB
@@ -131,6 +149,26 @@ impl ItemStore {
             }
         });
 
+        // Load pending mutations from previous session
+        db.load_pending_mutations({
+            let pending_mutations = pending_mutations;
+            let _db = db_stored;
+            move |mutations| {
+                if !mutations.is_empty() {
+                    debug_log!(
+                        "📦 Restored {} pending mutations from previous session",
+                        mutations.len()
+                    );
+                    pending_mutations.set(mutations);
+                } else {
+                    debug_log!("ℹ️  No pending mutations to restore");
+                }
+            }
+        });
+
+        // Set up network online/offline monitoring
+        store.setup_network_monitoring();
+
         // Start periodic sync every 5 seconds (only if enabled)
         store.start_periodic_sync();
 
@@ -170,15 +208,21 @@ impl ItemStore {
             }
         });
 
-        // Send mutation via WebSocket for real-time sync
-        self.ws.send_mutation(mutation.clone());
-
-        // Only use HTTP sync as fallback if WebSocket is disconnected
-        if !self.ws.is_connected() {
-            debug_log!("⚠️  WebSocket disconnected, queuing for HTTP sync");
-            self.pending_mutations.update(|pending| {
-                pending.push(mutation);
+        // ALWAYS queue mutation (will be removed when server confirms)
+        self.pending_mutations.update(|pending| {
+            pending.push(mutation.clone());
+            debug_log!("📝 Queued mutation (pending: {})", pending.len());
+            // Persist queue to survive browser reload
+            self.db.with_value(|db| {
+                db.save_pending_mutations(pending.clone());
             });
+        });
+
+        // Send via WebSocket if connected
+        if self.ws.is_connected() {
+            self.ws.send_mutation(mutation);
+        } else {
+            debug_log!("⚠️  WebSocket disconnected, will retry via HTTP sync");
         }
     }
 
@@ -254,12 +298,92 @@ impl ItemStore {
         debug_log!("✅ Server mutations applied");
     }
 
+    /// Set up network online/offline event listeners
+    fn setup_network_monitoring(&self) {
+        use wasm_bindgen::JsCast;
+        use wasm_bindgen::closure::Closure;
+
+        let window = match web_sys::window() {
+            Some(w) => w,
+            None => {
+                debug_log!("⚠️  No window object available for network monitoring");
+                return;
+            }
+        };
+
+        // Check initial online status
+        let online = window.navigator().on_line();
+        debug_log!(
+            "🌐 Initial network status: {}",
+            if online { "ONLINE" } else { "OFFLINE" }
+        );
+
+        // Set up online event listener
+        let store_for_online = *self;
+        let online_callback =
+            Closure::<dyn FnMut(web_sys::Event)>::new(move |_event: web_sys::Event| {
+                debug_log!("🌐 Network: ONLINE - triggering immediate sync");
+                store_for_online.trigger_immediate_sync();
+            });
+
+        let _ = window
+            .add_event_listener_with_callback("online", online_callback.as_ref().unchecked_ref());
+        online_callback.forget(); // Keep alive for lifetime of app
+
+        // Set up offline event listener
+        let offline_callback =
+            Closure::<dyn FnMut(web_sys::Event)>::new(move |_event: web_sys::Event| {
+                debug_log!("🌐 Network: OFFLINE - mutations will be queued");
+            });
+
+        let _ = window
+            .add_event_listener_with_callback("offline", offline_callback.as_ref().unchecked_ref());
+        offline_callback.forget(); // Keep alive for lifetime of app
+    }
+
+    /// Trigger immediate sync (called when network comes back online)
+    fn trigger_immediate_sync(&self) {
+        if !self.config.enable_server_sync.get_untracked() {
+            return;
+        }
+
+        let pending = self.pending_mutations.get_untracked();
+        if !pending.is_empty() {
+            debug_log!("🔄 Immediate sync: {} pending mutations", pending.len());
+
+            let sync = self.sync;
+            let store_copy = *self;
+            let pending_mutations = self.pending_mutations;
+            let db = self.db;
+
+            sync.sync(pending, move |server_mutations| {
+                // HTTP sync successful - clear pending queue
+                pending_mutations.set(Vec::new());
+                debug_log!("✅ Immediate sync complete, cleared pending queue");
+
+                // Persist cleared queue to IndexedDB
+                db.with_value(|db| {
+                    db.clear_pending_mutations();
+                });
+
+                if !server_mutations.is_empty() {
+                    debug_log!(
+                        "📥 Applying {} mutations from server",
+                        server_mutations.len()
+                    );
+                    store_copy.apply_server_mutations(server_mutations);
+                }
+            });
+        }
+    }
+
     fn start_periodic_sync(&self) {
         let sync = self.sync;
         let pending_mutations = self.pending_mutations;
         let store_copy = *self;
         let sync_enabled = self.config.enable_server_sync;
         let sync_interval = self.config.sync_interval_ms;
+        let db = self.db;
 
         leptos::task::spawn_local(async move {
             loop {
@@ -271,16 +395,26 @@ impl ItemStore {
                     continue;
                 }
 
-                // Get and clear pending mutations
+                // Get pending mutations (don't clear yet - wait for confirmation)
                 let mutations = pending_mutations.with_untracked(|p| p.clone());
 
                 if !mutations.is_empty() {
-                    pending_mutations.set(Vec::new());
-
-                    debug_log!("📤 Syncing {} mutations to server", mutations.len(),);
+                    debug_log!(
+                        "📤 Syncing {} mutations to server via HTTP",
+                        mutations.len()
+                    );
 
                     // Sync with server
                     sync.sync(mutations, move |server_mutations| {
+                        // HTTP sync successful - clear pending queue
+                        pending_mutations.set(Vec::new());
+                        debug_log!("✅ HTTP sync complete, cleared pending queue");
+
+                        // Persist cleared queue to IndexedDB
+                        db.with_value(|db| {
+                            db.clear_pending_mutations();
+                        });
+
                         if !server_mutations.is_empty() {
                             debug_log!(
                                 "📥 Applying {} mutations from server",
@@ -392,39 +526,11 @@ impl ItemStore {
 
     /// Helper to apply a position update to an item
     fn apply_position_update(&self, item_id: Uuid, position: f64) {
-        // Update the item's position
-        self.items.update(|items| {
-            if let Some(item) = items.iter_mut().find(|i| i.id == item_id) {
-                item.position = position;
-            }
-
-            // Sort to reflect new order
-            items.sort_by(|a, b| a.position.partial_cmp(&b.position).unwrap());
-
-            // Log final state
-            debug_log!("📊 Final order:");
-            for (idx, item) in items.iter().enumerate() {
-                debug_log!("  [{}] {} (pos: {})", idx, item.title, item.position);
-            }
-        });
-
-        // Persist to database
-        self.db.with_value(|db| {
-            if let Some(item) = self
-                .items
-                .with_untracked(|items| items.iter().find(|i| i.id == item_id).cloned())
-            {
-                db.update(item);
-            }
-        });
-
-        // Add to pending mutations for sync
-        self.pending_mutations.update(|pending| {
-            pending.push(ItemMutation::UpdatePosition {
-                id: item_id,
-                position,
-                updated_at: shared::current_timestamp_ms(),
-            });
+        // Use apply_mutation for consistency (handles queueing, persistence, WebSocket)
+        self.apply_mutation(ItemMutation::UpdatePosition {
+            id: item_id,
+            position,
+            updated_at: shared::current_timestamp_ms(),
         });
     }
 
@@ -526,6 +632,19 @@ impl ItemStore {
 
         for id in completed_ids {
             self.delete_item(id);
+        }
+    }
+
+    /// Compare two mutations for equality (used for deduplication)
+    fn mutations_equal(a: &ItemMutation, b: &ItemMutation) -> bool {
+        use ItemMutation::*;
+        match (a, b) {
+            (Add(item_a), Add(item_b)) => item_a.id == item_b.id,
+            (UpdateTitle { id: id_a, .. }, UpdateTitle { id: id_b, .. }) => id_a == id_b,
+            (SetComplete { id: id_a, .. }, SetComplete { id: id_b, .. }) => id_a == id_b,
+            (UpdatePosition { id: id_a, .. }, UpdatePosition { id: id_b, .. }) => id_a == id_b,
+            (Delete(id_a), Delete(id_b)) => id_a == id_b,
+            _ => false,
         }
     }
 }
