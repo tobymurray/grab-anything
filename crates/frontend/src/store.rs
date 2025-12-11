@@ -360,12 +360,17 @@ impl ItemStore {
             title,
             completed: false,
             position: max_position + 1.0,
+            updated_at: shared::current_timestamp_ms(),
         };
         self.apply_mutation(ItemMutation::Add(item));
     }
 
     pub fn update_title(&self, id: Uuid, title: String) {
-        self.apply_mutation(ItemMutation::UpdateTitle { id, title });
+        self.apply_mutation(ItemMutation::UpdateTitle {
+            id,
+            title,
+            updated_at: shared::current_timestamp_ms(),
+        });
     }
 
     pub fn toggle_complete(&self, id: Uuid) {
@@ -381,6 +386,7 @@ impl ItemStore {
         self.apply_mutation(ItemMutation::SetComplete {
             id,
             completed: new_state,
+            updated_at: shared::current_timestamp_ms(),
         });
     }
 
@@ -417,6 +423,7 @@ impl ItemStore {
             pending.push(ItemMutation::UpdatePosition {
                 id: item_id,
                 position,
+                updated_at: shared::current_timestamp_ms(),
             });
         });
     }

@@ -81,27 +81,42 @@ pub async fn update_item(
     let mut item = state.db.get_item(id).await?.ok_or(ApiError::NotFound)?;
 
     let mut mutations = Vec::new();
+    let now = chrono::Utc::now().timestamp_millis();
 
     if let Some(title) = req.title {
         item.title = title.clone();
-        mutations.push(ItemMutation::UpdateTitle { id, title });
+        item.updated_at = now;
+        mutations.push(ItemMutation::UpdateTitle {
+            id,
+            title,
+            updated_at: now,
+        });
     }
 
     if let Some(completed) = req.completed
         && item.completed != completed
     {
         item.completed = completed;
-        mutations.push(ItemMutation::SetComplete { id, completed });
+        item.updated_at = now;
+        mutations.push(ItemMutation::SetComplete {
+            id,
+            completed,
+            updated_at: now,
+        });
     }
 
     if let Some(position) = req.position
         && (item.position - position).abs() > 0.0001
     {
         item.position = position;
-        mutations.push(ItemMutation::UpdatePosition { id, position });
+        item.updated_at = now;
+        mutations.push(ItemMutation::UpdatePosition {
+            id,
+            position,
+            updated_at: now,
+        });
     }
 
-    item.updated_at = chrono::Utc::now().timestamp_millis();
     state.db.update_item(&item).await?;
 
     // Log and broadcast mutations
@@ -133,48 +148,167 @@ pub async fn sync_mutations(
     State(state): State<AppState>,
     Json(req): Json<SyncRequest>,
 ) -> Result<Json<SyncResponse>, ApiError> {
-    // Apply client mutations to server
+    // Apply client mutations to server with Last-Write-Wins conflict resolution
     for mutation in &req.mutations {
-        match mutation {
+        let applied = match mutation {
             ItemMutation::Add(item) => {
                 let db_item = DbItem::from_item(item.clone());
                 // Check if item already exists to avoid conflicts
                 if state.db.get_item(item.id).await?.is_none() {
                     state.db.create_item(&db_item).await?;
+                    tracing::info!(
+                        item_id = %item.id,
+                        title = %item.title,
+                        updated_at = item.updated_at,
+                        "✅ Applied Add mutation"
+                    );
+                    true
+                } else {
+                    tracing::debug!(
+                        item_id = %item.id,
+                        "⏭️  Skipped Add mutation - item already exists"
+                    );
+                    false
                 }
             }
-            ItemMutation::UpdateTitle { id, title } => {
+            ItemMutation::UpdateTitle {
+                id,
+                title,
+                updated_at,
+            } => {
                 if let Some(mut item) = state.db.get_item(*id).await? {
-                    item.title = title.clone();
-                    item.updated_at = chrono::Utc::now().timestamp_millis();
-                    state.db.update_item(&item).await?;
+                    // Last-Write-Wins: only apply if mutation is newer
+                    if *updated_at > item.updated_at {
+                        let old_title = item.title.clone();
+                        item.title = title.clone();
+                        item.updated_at = *updated_at;
+                        state.db.update_item(&item).await?;
+                        tracing::info!(
+                            item_id = %id,
+                            old_title = %old_title,
+                            new_title = %title,
+                            mutation_ts = updated_at,
+                            item_ts = item.updated_at,
+                            "✅ Applied UpdateTitle mutation (LWW)"
+                        );
+                        true
+                    } else {
+                        tracing::warn!(
+                            item_id = %id,
+                            mutation_ts = updated_at,
+                            item_ts = item.updated_at,
+                            "⏭️  Rejected UpdateTitle mutation - older than current state (LWW)"
+                        );
+                        false
+                    }
+                } else {
+                    tracing::warn!(
+                        item_id = %id,
+                        "⚠️  UpdateTitle mutation for non-existent item"
+                    );
+                    false
                 }
             }
-            ItemMutation::SetComplete { id, completed } => {
+            ItemMutation::SetComplete {
+                id,
+                completed,
+                updated_at,
+            } => {
                 if let Some(mut item) = state.db.get_item(*id).await? {
-                    item.completed = *completed;
-                    item.updated_at = chrono::Utc::now().timestamp_millis();
-                    state.db.update_item(&item).await?;
+                    // Last-Write-Wins: only apply if mutation is newer
+                    if *updated_at > item.updated_at {
+                        item.completed = *completed;
+                        item.updated_at = *updated_at;
+                        state.db.update_item(&item).await?;
+                        tracing::info!(
+                            item_id = %id,
+                            completed = completed,
+                            mutation_ts = updated_at,
+                            item_ts = item.updated_at,
+                            "✅ Applied SetComplete mutation (LWW)"
+                        );
+                        true
+                    } else {
+                        tracing::warn!(
+                            item_id = %id,
+                            mutation_ts = updated_at,
+                            item_ts = item.updated_at,
+                            "⏭️  Rejected SetComplete mutation - older than current state (LWW)"
+                        );
+                        false
+                    }
+                } else {
+                    tracing::warn!(
+                        item_id = %id,
+                        "⚠️  SetComplete mutation for non-existent item"
+                    );
+                    false
                 }
             }
-            ItemMutation::UpdatePosition { id, position } => {
+            ItemMutation::UpdatePosition {
+                id,
+                position,
+                updated_at,
+            } => {
                 if let Some(mut item) = state.db.get_item(*id).await? {
-                    item.position = *position;
-                    item.updated_at = chrono::Utc::now().timestamp_millis();
-                    state.db.update_item(&item).await?;
+                    // Last-Write-Wins: only apply if mutation is newer
+                    if *updated_at > item.updated_at {
+                        let old_position = item.position;
+                        item.position = *position;
+                        item.updated_at = *updated_at;
+                        state.db.update_item(&item).await?;
+                        tracing::info!(
+                            item_id = %id,
+                            old_position = old_position,
+                            new_position = position,
+                            mutation_ts = updated_at,
+                            item_ts = item.updated_at,
+                            "✅ Applied UpdatePosition mutation (LWW)"
+                        );
+                        true
+                    } else {
+                        tracing::warn!(
+                            item_id = %id,
+                            mutation_ts = updated_at,
+                            item_ts = item.updated_at,
+                            "⏭️  Rejected UpdatePosition mutation - older than current state (LWW)"
+                        );
+                        false
+                    }
+                } else {
+                    tracing::warn!(
+                        item_id = %id,
+                        "⚠️  UpdatePosition mutation for non-existent item"
+                    );
+                    false
                 }
             }
             ItemMutation::Delete(id) => {
-                state.db.delete_item(*id).await?;
+                if state.db.get_item(*id).await?.is_some() {
+                    state.db.delete_item(*id).await?;
+                    tracing::info!(
+                        item_id = %id,
+                        "✅ Applied Delete mutation"
+                    );
+                    true
+                } else {
+                    tracing::debug!(
+                        item_id = %id,
+                        "⏭️  Skipped Delete mutation - item doesn't exist"
+                    );
+                    false
+                }
             }
-        }
+        };
 
-        // Log and broadcast
-        state
-            .db
-            .log_mutation(mutation, req.device_id.clone())
-            .await?;
-        state.broadcast_mutation(mutation.clone());
+        // Only log and broadcast mutations that were actually applied
+        if applied {
+            state
+                .db
+                .log_mutation(mutation, req.device_id.clone())
+                .await?;
+            state.broadcast_mutation(mutation.clone());
+        }
     }
 
     // Get mutations from server since client's last sync
@@ -286,59 +420,177 @@ async fn handle_websocket(socket: WebSocket, state: AppState) {
 
 /// Process a mutation received from a WebSocket client
 async fn process_client_mutation(state: &AppState, mutation: &ItemMutation) -> anyhow::Result<()> {
-    let item_exists = match mutation {
+    let applied = match mutation {
         ItemMutation::Add(item) => {
             let db_item = DbItem::from_item(item.clone());
             // Check if item already exists to avoid conflicts
             if state.db.get_item(item.id).await?.is_none() {
                 state.db.create_item(&db_item).await?;
-            }
-            true // Always log Add mutations
-        }
-        ItemMutation::UpdateTitle { id, title } => {
-            if let Some(mut item) = state.db.get_item(*id).await? {
-                item.title = title.clone();
-                item.updated_at = chrono::Utc::now().timestamp_millis();
-                state.db.update_item(&item).await?;
+                tracing::info!(
+                    item_id = %item.id,
+                    title = %item.title,
+                    updated_at = item.updated_at,
+                    source = "websocket",
+                    "✅ Applied Add mutation"
+                );
                 true
             } else {
-                tracing::warn!("Cannot update title for non-existent item: {}", id);
+                tracing::debug!(
+                    item_id = %item.id,
+                    source = "websocket",
+                    "⏭️  Skipped Add mutation - item already exists"
+                );
                 false
             }
         }
-        ItemMutation::SetComplete { id, completed } => {
+        ItemMutation::UpdateTitle {
+            id,
+            title,
+            updated_at,
+        } => {
             if let Some(mut item) = state.db.get_item(*id).await? {
-                item.completed = *completed;
-                item.updated_at = chrono::Utc::now().timestamp_millis();
-                state.db.update_item(&item).await?;
-                true
+                // Last-Write-Wins: only apply if mutation is newer
+                if *updated_at > item.updated_at {
+                    let old_title = item.title.clone();
+                    item.title = title.clone();
+                    item.updated_at = *updated_at;
+                    state.db.update_item(&item).await?;
+                    tracing::info!(
+                        item_id = %id,
+                        old_title = %old_title,
+                        new_title = %title,
+                        mutation_ts = updated_at,
+                        item_ts = item.updated_at,
+                        source = "websocket",
+                        "✅ Applied UpdateTitle mutation (LWW)"
+                    );
+                    true
+                } else {
+                    tracing::warn!(
+                        item_id = %id,
+                        mutation_ts = updated_at,
+                        item_ts = item.updated_at,
+                        source = "websocket",
+                        "⏭️  Rejected UpdateTitle mutation - older than current state (LWW)"
+                    );
+                    false
+                }
             } else {
-                tracing::warn!("Cannot set completion for non-existent item: {}", id);
+                tracing::warn!(
+                    item_id = %id,
+                    source = "websocket",
+                    "⚠️  UpdateTitle mutation for non-existent item"
+                );
                 false
             }
         }
-        ItemMutation::UpdatePosition { id, position } => {
+        ItemMutation::SetComplete {
+            id,
+            completed,
+            updated_at,
+        } => {
             if let Some(mut item) = state.db.get_item(*id).await? {
-                item.position = *position;
-                item.updated_at = chrono::Utc::now().timestamp_millis();
-                state.db.update_item(&item).await?;
-                true
+                // Last-Write-Wins: only apply if mutation is newer
+                if *updated_at > item.updated_at {
+                    item.completed = *completed;
+                    item.updated_at = *updated_at;
+                    state.db.update_item(&item).await?;
+                    tracing::info!(
+                        item_id = %id,
+                        completed = completed,
+                        mutation_ts = updated_at,
+                        item_ts = item.updated_at,
+                        source = "websocket",
+                        "✅ Applied SetComplete mutation (LWW)"
+                    );
+                    true
+                } else {
+                    tracing::warn!(
+                        item_id = %id,
+                        mutation_ts = updated_at,
+                        item_ts = item.updated_at,
+                        source = "websocket",
+                        "⏭️  Rejected SetComplete mutation - older than current state (LWW)"
+                    );
+                    false
+                }
             } else {
-                tracing::warn!("Cannot update position for non-existent item: {}", id);
+                tracing::warn!(
+                    item_id = %id,
+                    source = "websocket",
+                    "⚠️  SetComplete mutation for non-existent item"
+                );
+                false
+            }
+        }
+        ItemMutation::UpdatePosition {
+            id,
+            position,
+            updated_at,
+        } => {
+            if let Some(mut item) = state.db.get_item(*id).await? {
+                // Last-Write-Wins: only apply if mutation is newer
+                if *updated_at > item.updated_at {
+                    let old_position = item.position;
+                    item.position = *position;
+                    item.updated_at = *updated_at;
+                    state.db.update_item(&item).await?;
+                    tracing::info!(
+                        item_id = %id,
+                        old_position = old_position,
+                        new_position = position,
+                        mutation_ts = updated_at,
+                        item_ts = item.updated_at,
+                        source = "websocket",
+                        "✅ Applied UpdatePosition mutation (LWW)"
+                    );
+                    true
+                } else {
+                    tracing::warn!(
+                        item_id = %id,
+                        mutation_ts = updated_at,
+                        item_ts = item.updated_at,
+                        source = "websocket",
+                        "⏭️  Rejected UpdatePosition mutation - older than current state (LWW)"
+                    );
+                    false
+                }
+            } else {
+                tracing::warn!(
+                    item_id = %id,
+                    source = "websocket",
+                    "⚠️  UpdatePosition mutation for non-existent item"
+                );
                 false
             }
         }
         ItemMutation::Delete(id) => {
-            state.db.delete_item(*id).await?;
-            true // Always log deletes even if item doesn't exist
+            if state.db.get_item(*id).await?.is_some() {
+                state.db.delete_item(*id).await?;
+                tracing::info!(
+                    item_id = %id,
+                    source = "websocket",
+                    "✅ Applied Delete mutation"
+                );
+                true
+            } else {
+                tracing::debug!(
+                    item_id = %id,
+                    source = "websocket",
+                    "⏭️  Skipped Delete mutation - item doesn't exist"
+                );
+                false
+            }
         }
     };
 
     // Only log and broadcast if the mutation was actually applied
-    if item_exists {
+    if applied {
         state.db.log_mutation(mutation, None).await?;
         Ok(())
     } else {
-        Err(anyhow::anyhow!("Item does not exist in database"))
+        Err(anyhow::anyhow!(
+            "Mutation was rejected or item does not exist"
+        ))
     }
 }

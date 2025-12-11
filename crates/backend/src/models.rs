@@ -53,6 +53,7 @@ impl DbItem {
             title: self.title.clone(),
             completed: self.completed,
             position: self.position,
+            updated_at: self.updated_at,
         }
     }
 
@@ -64,7 +65,7 @@ impl DbItem {
             completed: item.completed,
             position: item.position,
             created_at: now,
-            updated_at: now,
+            updated_at: item.updated_at, // Use the timestamp from the item
         }
     }
 }

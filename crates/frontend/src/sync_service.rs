@@ -26,6 +26,7 @@ struct DbItem {
     title: String,
     completed: bool,
     position: f64,
+    updated_at: i64,
 }
 
 impl From<DbItem> for Item {
@@ -35,6 +36,7 @@ impl From<DbItem> for Item {
             title: item.title,
             completed: item.completed,
             position: item.position,
+            updated_at: item.updated_at,
         }
     }
 }
@@ -52,6 +54,9 @@ pub enum SyncResponse {
 #[derive(Clone, Copy)]
 pub struct SyncService {
     sender: StoredValue<mpsc::UnboundedSender<(SyncRequest, mpsc::UnboundedSender<SyncResponse>)>>,
+    /// Tracks the last successful sync with server to enable incremental sync
+    /// (only fetch mutations since this timestamp). Updated via RwSignal methods.
+    #[allow(dead_code)] // False positive: accessed via get_untracked() and set()
     last_sync_timestamp: RwSignal<Option<i64>>,
 }
 
@@ -74,6 +79,12 @@ impl SyncService {
                                         "Successfully received {} items from server",
                                         items.len()
                                     );
+                                    // Update last_sync_timestamp to now so subsequent syncs
+                                    // only fetch new mutations
+                                    let now = shared::current_timestamp_ms();
+                                    last_sync_timestamp.set(Some(now));
+                                    debug_log!("Updated last_sync_timestamp to {}", now);
+
                                     let _ = resp_tx.unbounded_send(SyncResponse::AllItems(items));
                                 }
                                 Err(e) => {
