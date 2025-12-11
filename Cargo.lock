@@ -642,7 +642,6 @@ dependencies = [
  "serde-wasm-bindgen",
  "serde_json",
  "shared",
- "tokio",
  "uuid",
  "wasm-bindgen-futures",
  "wasm-bindgen-test",
