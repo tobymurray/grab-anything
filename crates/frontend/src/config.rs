@@ -1,4 +1,4 @@
-use leptos::prelude::*;
+use leptos::{logging::debug_log, prelude::*};
 
 /// Application configuration
 /// Can be toggled at runtime or set via environment variables
@@ -15,12 +15,9 @@ impl Default for AppConfig {
         // Check environment variable or localStorage for default
         let enable_sync = Self::get_sync_preference();
 
-        web_sys::console::log_1(
-            &format!(
-                "🔧 Config: Server sync is {}",
-                if enable_sync { "ENABLED" } else { "DISABLED" }
-            )
-            .into(),
+        debug_log!(
+            "🔧 Config: Server sync is {}",
+            if enable_sync { "ENABLED" } else { "DISABLED" },
         );
 
         Self {
@@ -56,7 +53,7 @@ impl AppConfig {
             && let Ok(Some(storage)) = window.local_storage()
         {
             let _ = storage.set_item("enable_server_sync", if enabled { "true" } else { "false" });
-            web_sys::console::log_1(&format!("💾 Saved sync preference: {}", enabled).into());
+            debug_log!("💾 Saved sync preference: {}", enabled);
         }
     }
 
@@ -65,12 +62,9 @@ impl AppConfig {
         self.enable_server_sync.update(|enabled| {
             *enabled = !*enabled;
             self.save_sync_preference(*enabled);
-            web_sys::console::log_1(
-                &format!(
-                    "🔄 Server sync toggled: {}",
-                    if *enabled { "ON" } else { "OFF" }
-                )
-                .into(),
+            debug_log!(
+                "🔄 Server sync toggled: {}",
+                if *enabled { "ON" } else { "OFF" },
             );
         });
     }

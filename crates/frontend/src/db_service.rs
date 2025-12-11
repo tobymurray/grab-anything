@@ -1,10 +1,10 @@
 use futures::{StreamExt, channel::mpsc};
 use indexed_db::{Database, Error as DbError, Factory};
-use leptos::task::spawn_local;
+use leptos::{logging::debug_log, task::spawn_local};
 use serde_wasm_bindgen;
 use shared::Item;
 use uuid::Uuid;
-use web_sys::{console, wasm_bindgen::JsValue};
+use web_sys::wasm_bindgen::JsValue;
 
 /// Requests for the DB task
 #[derive(Clone)]
@@ -26,77 +26,70 @@ impl DbService {
         let (tx, mut rx) = mpsc::unbounded::<DbRequest>();
 
         spawn_local(async move {
-            console::log_1(&"🔧 Opening IndexedDB...".into());
+            debug_log!("🔧 Opening IndexedDB...");
 
             let factory = Factory::<()>::get().unwrap();
 
             // Bump version to 3 to ensure schema is fresh with position field
             let db: Database<()> = factory
                 .open("database", 3, |evt| async move {
-                    console::log_1(
-                        &format!(
-                            "🔨 Database upgrade triggered (old version: {})",
-                            evt.old_version()
-                        )
-                        .into(),
+                    debug_log!(
+                        "🔨 Database upgrade triggered (old version: {})",
+                        evt.old_version()
                     );
                     let db = evt.database();
 
                     // Delete old store if it exists
                     if evt.old_version() > 0 {
-                        console::log_1(&"🗑️  Deleting old object store".into());
+                        debug_log!("🗑️  Deleting old object store");
                         if db.object_store_names().iter().any(|name| name == "store") {
                             let _ = db.delete_object_store("store");
-                            console::log_1(&"✅ Old store deleted".into());
+                            debug_log!("✅ Old store deleted");
                         }
                     }
 
                     // Create new store
-                    console::log_1(&"✨ Creating new object store with 'id' key path".into());
+                    debug_log!("✨ Creating new object store with 'id' key path");
                     db.build_object_store("store").key_path("id").create()?;
-                    console::log_1(&"✅ New store created".into());
+                    debug_log!("✅ New store created");
                     Ok::<(), DbError<()>>(())
                 })
                 .await
                 .unwrap();
 
-            console::log_1(&"✅ DB opened successfully".into());
+            debug_log!("✅ DB opened successfully");
 
             while let Some(req) = rx.next().await {
                 match req {
                     DbRequest::Add(item) => {
-                        console::log_1(
-                            &format!("💾 Adding item: {:?} ({})", item.id, item.title).into(),
-                        );
+                        debug_log!("💾 Adding item: {:?} ({})", item.id, item.title);
                         let _ = db
                             .transaction(&["store"])
                             .rw()
                             .run(|tx| async move {
                                 let js_val = serde_wasm_bindgen::to_value(&item).unwrap();
-                                console::log_1(&"📝 Serialized item for storage".into());
+                                debug_log!("📝 Serialized item for storage");
                                 tx.object_store("store")?.add(&js_val).await?;
-                                console::log_1(&"✅ Item added to IndexedDB".into());
+                                debug_log!("✅ Item added to IndexedDB");
                                 Ok::<(), DbError<()>>(())
                             })
                             .await;
                     }
                     DbRequest::Update(item) => {
-                        console::log_1(
-                            &format!("📝 Updating item: {:?} ({})", item.id, item.title).into(),
-                        );
+                        debug_log!("📝 Updating item: {:?} ({})", item.id, item.title);
                         let _ = db
                             .transaction(&["store"])
                             .rw()
                             .run(|tx| async move {
                                 let js_val = serde_wasm_bindgen::to_value(&item).unwrap();
                                 tx.object_store("store")?.put(&js_val).await?;
-                                console::log_1(&"✅ Item updated in IndexedDB".into());
+                                debug_log!("✅ Item updated in IndexedDB");
                                 Ok::<(), DbError<()>>(())
                             })
                             .await;
                     }
                     DbRequest::Delete(id) => {
-                        console::log_1(&format!("🗑️  Deleting item: {:?}", id).into());
+                        debug_log!("🗑️  Deleting item: {:?}", id);
                         let _ = db
                             .transaction(&["store"])
                             .rw()
@@ -104,7 +97,7 @@ impl DbService {
                                 tx.object_store("store")?
                                     .delete(&JsValue::from_str(&id.to_string()))
                                     .await?;
-                                console::log_1(&"✅ Item deleted from IndexedDB".into());
+                                debug_log!("✅ Item deleted from IndexedDB");
                                 Ok::<(), DbError<()>>(())
                             })
                             .await;
@@ -113,7 +106,7 @@ impl DbService {
                         let _ = db
                             .transaction(&["store"])
                             .run(|tx| async move {
-                                console::log_1(&"📖 Loading all items from IndexedDB...".into());
+                                debug_log!("📖 Loading all items from IndexedDB...");
 
                                 let entries = tx
                                     .object_store("store")?
@@ -121,41 +114,31 @@ impl DbService {
                                     .await
                                     .unwrap_or_default();
 
-                                console::log_1(
-                                    &format!("📦 Raw entries count: {}", entries.len()).into(),
-                                );
+                                debug_log!("📦 Raw entries count: {}", entries.len());
 
                                 let items: Vec<Item> = entries
                                     .into_iter()
                                     .filter_map(|v| {
                                         match serde_wasm_bindgen::from_value::<Item>(v.clone()) {
                                             Ok(item) => {
-                                                console::log_1(
-                                                    &format!(
-                                                        "✅ Loaded: {} (pos: {})",
-                                                        item.title, item.position
-                                                    )
-                                                    .into(),
+                                                debug_log!(
+                                                    "✅ Loaded: {} (pos: {})",
+                                                    item.title,
+                                                    item.position
                                                 );
                                                 Some(item)
                                             }
                                             Err(e) => {
-                                                console::log_1(
-                                                    &format!("❌ Failed to deserialize: {:?}", e)
-                                                        .into(),
-                                                );
-                                                console::log_1(&"Failed value:".into());
-                                                console::log_1(&v);
+                                                debug_log!("❌ Failed to deserialize: {:?}", e);
+                                                debug_log!("Failed value:");
+                                                debug_log!("{:?}", v);
                                                 None
                                             }
                                         }
                                     })
                                     .collect();
 
-                                console::log_1(
-                                    &format!("📊 Total items successfully loaded: {}", items.len())
-                                        .into(),
-                                );
+                                debug_log!("📊 Total items successfully loaded: {}", items.len());
 
                                 let _ = resp_tx.unbounded_send(items);
                                 Ok::<(), DbError<()>>(())

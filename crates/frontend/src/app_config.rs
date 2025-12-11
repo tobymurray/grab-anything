@@ -1,3 +1,5 @@
+use leptos::logging::debug_log;
+
 /// Frontend application configuration
 /// These values are set at compile time via environment variables
 pub struct FrontendConfig {
@@ -45,9 +47,9 @@ impl FrontendConfig {
 
     /// Print configuration for debugging
     pub fn log_config(&self) {
-        web_sys::console::log_1(&"📋 Frontend Configuration:".into());
-        web_sys::console::log_1(&format!("   Environment: {}", self.environment).into());
-        web_sys::console::log_1(&format!("   API URL: {}", self.api_url).into());
-        web_sys::console::log_1(&format!("   WebSocket URL: {}", self.ws_endpoint()).into());
+        debug_log!("📋 Frontend Configuration:");
+        debug_log!("   Environment: {}", self.environment);
+        debug_log!("   API URL: {}", self.api_url);
+        debug_log!("   WebSocket URL: {}", self.ws_endpoint());
     }
 }

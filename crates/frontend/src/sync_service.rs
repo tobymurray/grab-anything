@@ -1,7 +1,7 @@
 use crate::app_config::FrontendConfig;
 use futures::{StreamExt, channel::mpsc};
-use leptos::prelude::*;
 use leptos::task::spawn_local;
+use leptos::{logging::debug_log, prelude::*};
 use serde::{Deserialize, Serialize};
 use shared::{Item, ItemMutation};
 use uuid::Uuid;
@@ -66,49 +66,38 @@ impl SyncService {
                 while let Some((req, resp_tx)) = rx.next().await {
                     match req {
                         SyncRequest::GetAll => {
-                            console::log_1(&"Fetching all items from server...".into());
+                            debug_log!("Fetching all items from server...");
 
                             match fetch_all_items().await {
                                 Ok(items) => {
-                                    console::log_1(
-                                        &format!(
-                                            "Successfully received {} items from server",
-                                            items.len()
-                                        )
-                                        .into(),
+                                    debug_log!(
+                                        "Successfully received {} items from server",
+                                        items.len()
                                     );
                                     let _ = resp_tx.unbounded_send(SyncResponse::AllItems(items));
                                 }
                                 Err(e) => {
-                                    console::log_1(
-                                        &format!("ERROR fetching items from server: {}", e).into(),
-                                    );
+                                    debug_log!("ERROR fetching items from server: {}", e);
                                 }
                             }
                         }
                         SyncRequest::Sync(mutations) => {
-                            console::log_1(
-                                &format!("Syncing {} mutations to server...", mutations.len())
-                                    .into(),
-                            );
+                            debug_log!("Syncing {} mutations to server...", mutations.len());
 
                             let last_sync = last_sync_timestamp.get_untracked();
 
                             match sync_mutations(mutations, last_sync).await {
                                 Ok((server_mutations, new_timestamp)) => {
-                                    console::log_1(
-                                        &format!(
-                                            "Received {} mutations from server",
-                                            server_mutations.len()
-                                        )
-                                        .into(),
+                                    debug_log!(
+                                        "Received {} mutations from server",
+                                        server_mutations.len()
                                     );
                                     last_sync_timestamp.set(Some(new_timestamp));
                                     let _ = resp_tx
                                         .unbounded_send(SyncResponse::Mutations(server_mutations));
                                 }
                                 Err(e) => {
-                                    console::log_1(&format!("Sync failed: {}", e).into());
+                                    debug_log!("Sync failed: {}", e);
                                 }
                             }
                         }
@@ -218,7 +207,7 @@ async fn sync_mutations(
     if !response.ok() {
         let status = response.status();
         let body = response.text().await.unwrap_or_default();
-        console::log_1(&format!("❌ HTTP {} error: {}", status, body).into());
+        debug_log!("❌ HTTP {} error: {}", status, body);
         return Err(format!("HTTP error: {} - {}", status, body));
     }
 

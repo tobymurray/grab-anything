@@ -2,6 +2,7 @@ use crate::{
     config::AppConfig, db_service::DbService, sync_service::SyncService,
     ws_service::WebSocketService,
 };
+use leptos::logging::debug_log;
 use leptos::prelude::*;
 use shared::Item;
 use shared::ItemMutation;
@@ -31,7 +32,7 @@ impl ItemStore {
         let ws = WebSocketService::new({
             let db = db_stored;
             move |mutation| {
-                web_sys::console::log_1(&"📥 Applying WebSocket mutation".into());
+                debug_log!("📥 Applying WebSocket mutation");
 
                 // Apply mutation to local state
                 items.update(|items| {
@@ -73,15 +74,13 @@ impl ItemStore {
         db.load_all({
             let sync_enabled = config.enable_server_sync;
             move |loaded| {
-                web_sys::console::log_1(
-                    &format!("📦 Loaded {} items from IndexedDB", loaded.len()).into(),
-                );
+                debug_log!("📦 Loaded {} items from IndexedDB", loaded.len());
 
                 // Only set items if we actually loaded something, or if this is truly the first load
                 if !loaded.is_empty() {
                     items.set(loaded);
                 } else {
-                    web_sys::console::log_1(&"ℹ️  No items in IndexedDB, starting fresh".into());
+                    debug_log!("ℹ️  No items in IndexedDB, starting fresh");
                 }
 
                 initial_load_complete.set(true);
@@ -90,14 +89,11 @@ impl ItemStore {
                 // This happens asynchronously without blocking the UI
                 // Only if sync is enabled
                 if sync_enabled.get_untracked() {
-                    web_sys::console::log_1(&"🔄 Fetching from server (sync enabled)".into());
+                    debug_log!("🔄 Fetching from server (sync enabled)");
                     sync.fetch_all({
                         let items = items;
                         move |server_items| {
-                            web_sys::console::log_1(
-                                &format!("Received {} items from server", server_items.len())
-                                    .into(),
-                            );
+                            debug_log!("Received {} items from server", server_items.len());
                             items.update(|local_items| {
                                 // Merge strategy: add server items that don't exist locally
                                 // and update items that exist but may have been modified on server
@@ -121,20 +117,16 @@ impl ItemStore {
                                 local_items
                                     .sort_by(|a, b| a.position.partial_cmp(&b.position).unwrap());
 
-                                web_sys::console::log_1(
-                                    &format!(
-                                        "Merged server data: {} new items, {} existing items",
-                                        added, updated
-                                    )
-                                    .into(),
+                                debug_log!(
+                                    "Merged server data: {} new items, {} existing items",
+                                    added,
+                                    updated
                                 );
                             });
                         }
                     });
                 } else {
-                    web_sys::console::log_1(
-                        &"⏸️  Server sync disabled, skipping initial fetch".into(),
-                    );
+                    debug_log!("⏸️  Server sync disabled, skipping initial fetch");
                 }
             }
         });
@@ -147,7 +139,7 @@ impl ItemStore {
 
     /// Apply a mutation - this is the ONLY way to modify items
     pub fn apply_mutation(&self, mutation: ItemMutation) {
-        web_sys::console::log_1(&format!("🔧 Applying local mutation: {:?}", mutation).into());
+        debug_log!("🔧 Applying local mutation: {:?}", mutation);
 
         // Apply to local state (use tracked update to notify UI)
         self.items.update(|items| {
@@ -157,7 +149,7 @@ impl ItemStore {
         // Persist to database
         self.db.with_value(|db| match &mutation {
             ItemMutation::Add(item) => {
-                web_sys::console::log_1(&format!("💾 Adding to DB: {}", item.title).into());
+                debug_log!("💾 Adding to DB: {}", item.title);
                 db.add(item.clone());
             }
             ItemMutation::UpdateTitle { id, .. }
@@ -168,12 +160,12 @@ impl ItemStore {
                     .items
                     .with_untracked(|items| items.iter().find(|i| i.id == *id).cloned())
                 {
-                    web_sys::console::log_1(&format!("📝 Updating in DB: {}", item.title).into());
+                    debug_log!("📝 Updating in DB: {}", item.title);
                     db.update(item);
                 }
             }
             ItemMutation::Delete(id) => {
-                web_sys::console::log_1(&format!("🗑️  Deleting from DB: {:?}", id).into());
+                debug_log!("🗑️  Deleting from DB: {:?}", id);
                 db.delete(*id);
             }
         });
@@ -183,7 +175,7 @@ impl ItemStore {
 
         // Only use HTTP sync as fallback if WebSocket is disconnected
         if !self.ws.is_connected() {
-            web_sys::console::log_1(&"⚠️  WebSocket disconnected, queuing for HTTP sync".into());
+            debug_log!("⚠️  WebSocket disconnected, queuing for HTTP sync");
             self.pending_mutations.update(|pending| {
                 pending.push(mutation);
             });
@@ -196,9 +188,7 @@ impl ItemStore {
             return;
         }
 
-        web_sys::console::log_1(
-            &format!("🔄 Received {} mutations from server", mutations.len()).into(),
-        );
+        debug_log!("🔄 Received {} mutations from server", mutations.len());
 
         // Group mutations by item ID to keep only the latest position update per item
         let mut latest_mutations: std::collections::HashMap<Option<uuid::Uuid>, ItemMutation> =
@@ -213,12 +203,10 @@ impl ItemStore {
                         .with_untracked(|items| items.iter().any(|i| i.id == item.id));
 
                     if !exists {
-                        web_sys::console::log_1(&format!("  ✅ Will add: {}", item.title).into());
+                        debug_log!("  ✅ Will add: {}", item.title);
                         latest_mutations.insert(Some(item.id), mutation);
                     } else {
-                        web_sys::console::log_1(
-                            &format!("  ⏭️  Item already exists: {}", item.title).into(),
-                        );
+                        debug_log!("  ⏭️  Item already exists: {}", item.title);
                     }
                 }
                 ItemMutation::UpdatePosition { id, .. } => {
@@ -231,13 +219,11 @@ impl ItemStore {
             }
         }
 
-        web_sys::console::log_1(
-            &format!("  Applying {} unique mutations", latest_mutations.len()).into(),
-        );
+        debug_log!("  Applying {} unique mutations", latest_mutations.len());
 
         // Apply the deduplicated mutations
         for (_key, mutation) in latest_mutations {
-            web_sys::console::log_1(&format!("  Applying: {:?}", mutation).into());
+            debug_log!("  Applying: {:?}", mutation);
 
             // Apply to local state (use tracked update to notify UI)
             self.items.update(|items| {
@@ -265,7 +251,7 @@ impl ItemStore {
             });
         }
 
-        web_sys::console::log_1(&"✅ Server mutations applied".into());
+        debug_log!("✅ Server mutations applied");
     }
 
     fn start_periodic_sync(&self) {
@@ -291,19 +277,14 @@ impl ItemStore {
                 if !mutations.is_empty() {
                     pending_mutations.set(Vec::new());
 
-                    web_sys::console::log_1(
-                        &format!("📤 Syncing {} mutations to server", mutations.len()).into(),
-                    );
+                    debug_log!("📤 Syncing {} mutations to server", mutations.len(),);
 
                     // Sync with server
                     sync.sync(mutations, move |server_mutations| {
                         if !server_mutations.is_empty() {
-                            web_sys::console::log_1(
-                                &format!(
-                                    "📥 Applying {} mutations from server",
-                                    server_mutations.len()
-                                )
-                                .into(),
+                            debug_log!(
+                                "📥 Applying {} mutations from server",
+                                server_mutations.len()
                             );
                             store_copy.apply_server_mutations(server_mutations);
                         }
@@ -326,18 +307,16 @@ impl ItemStore {
     /// Trigger an immediate sync with the server
     pub fn trigger_sync(&self) {
         if !self.config.enable_server_sync.get_untracked() {
-            web_sys::console::log_1(&"⏸️ Sync disabled, skipping trigger_sync".into());
+            debug_log!("⏸️ Sync disabled, skipping trigger_sync");
             return;
         }
 
-        web_sys::console::log_1(&"🔄 Triggering immediate sync...".into());
+        debug_log!("🔄 Triggering immediate sync...");
 
         // Fetch all items from server
         let items = self.items;
         self.sync.fetch_all(move |server_items| {
-            web_sys::console::log_1(
-                &format!("📥 Received {} items from server", server_items.len()).into(),
-            );
+            debug_log!("📥 Received {} items from server", server_items.len());
             items.update(|local_items| {
                 // Merge strategy: add server items that don't exist locally
                 let mut added = 0;
@@ -360,12 +339,10 @@ impl ItemStore {
                 // Re-sort by position after merge
                 local_items.sort_by(|a, b| a.position.partial_cmp(&b.position).unwrap());
 
-                web_sys::console::log_1(
-                    &format!(
-                        "✅ Sync complete: {} new items, {} existing items",
-                        added, updated
-                    )
-                    .into(),
+                debug_log!(
+                    "✅ Sync complete: {} new items, {} existing items",
+                    added,
+                    updated
                 );
             });
         });
@@ -419,11 +396,9 @@ impl ItemStore {
             items.sort_by(|a, b| a.position.partial_cmp(&b.position).unwrap());
 
             // Log final state
-            web_sys::console::log_1(&"📊 Final order:".into());
+            debug_log!("📊 Final order:");
             for (idx, item) in items.iter().enumerate() {
-                web_sys::console::log_1(
-                    &format!("  [{}] {} (pos: {})", idx, item.title, item.position).into(),
-                );
+                debug_log!("  [{}] {} (pos: {})", idx, item.title, item.position);
             }
         });
 
@@ -481,12 +456,11 @@ impl ItemStore {
                 }
             };
 
-            web_sys::console::log_1(
-                &format!(
-                    "🎯 Reordering between: before_pos={:?}, after_pos={:?}, new_pos={}",
-                    before_pos, after_pos, new_pos
-                )
-                .into(),
+            debug_log!(
+                "🎯 Reordering between: before_pos={:?}, after_pos={:?}, new_pos={}",
+                before_pos,
+                after_pos,
+                new_pos
             );
 
             Some(new_pos)
@@ -519,12 +493,11 @@ impl ItemStore {
                 target_pos + 1.0
             };
 
-            web_sys::console::log_1(
-                &format!(
-                    "🎯 Reordering after target: target_pos={}, next_pos={:?}, new_pos={}",
-                    target_pos, next_pos, new_pos
-                )
-                .into(),
+            debug_log!(
+                "🎯 Reordering after target: target_pos={}, next_pos={:?}, new_pos={}",
+                target_pos,
+                next_pos,
+                new_pos
             );
 
             Some(new_pos)
