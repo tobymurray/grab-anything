@@ -19,6 +19,7 @@ pub struct ItemStore {
     pending_mutations: RwSignal<Vec<ItemMutation>>,
     initial_load_complete: RwSignal<bool>,
     config: AppConfig,
+    network_online: RwSignal<bool>,
 }
 
 impl ItemStore {
@@ -27,6 +28,13 @@ impl ItemStore {
         let pending_mutations = RwSignal::new(Vec::new());
         let initial_load_complete = RwSignal::new(false);
         let db_stored = StoredValue::new(db.clone());
+
+        // Initialize network status signal
+        let network_online = RwSignal::new(true);
+        if let Some(window) = web_sys::window() {
+            let online = window.navigator().on_line();
+            network_online.set(online);
+        }
 
         // Create WebSocket service to handle real-time sync
         let ws = WebSocketService::new({
@@ -86,6 +94,7 @@ impl ItemStore {
             pending_mutations,
             initial_load_complete,
             config,
+            network_online,
         };
 
         // Load initial items from IndexedDB first
@@ -313,6 +322,7 @@ impl ItemStore {
 
         // Check initial online status
         let online = window.navigator().on_line();
+        self.network_online.set(online);
         debug_log!(
             "🌐 Initial network status: {}",
             if online { "ONLINE" } else { "OFFLINE" }
@@ -320,9 +330,11 @@ impl ItemStore {
 
         // Set up online event listener
         let store_for_online = *self;
+        let network_signal = self.network_online;
         let online_callback =
             Closure::<dyn FnMut(web_sys::Event)>::new(move |_event: web_sys::Event| {
                 debug_log!("🌐 Network: ONLINE - triggering immediate sync");
+                network_signal.set(true);
                 store_for_online.trigger_immediate_sync();
             });
 
@@ -331,9 +343,11 @@ impl ItemStore {
         online_callback.forget(); // Keep alive for lifetime of app
 
         // Set up offline event listener
+        let network_signal_offline = self.network_online;
         let offline_callback =
             Closure::<dyn FnMut(web_sys::Event)>::new(move |_event: web_sys::Event| {
                 debug_log!("🌐 Network: OFFLINE - mutations will be queued");
+                network_signal_offline.set(false);
             });
 
         let _ = window
@@ -436,6 +450,11 @@ impl ItemStore {
     /// Get the app config
     pub fn config(&self) -> AppConfig {
         self.config
+    }
+
+    /// Get the network online status signal
+    pub fn is_online(&self) -> RwSignal<bool> {
+        self.network_online
     }
 
     /// Trigger an immediate sync with the server

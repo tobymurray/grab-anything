@@ -60,6 +60,17 @@ pub fn ItemListView(db: DbService) -> impl IntoView {
     view! {
         <main>
             <section class="todoapp">
+                // Offline indicator banner
+                <div
+                    class="offline-banner"
+                    class:visible=move || !store.is_online().get()
+                >
+                    <span class="offline-icon">"📡"</span>
+                    <span class="offline-text">
+                        "Offline - changes will sync when reconnected"
+                    </span>
+                </div>
+
                 <header class="header">
                     <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px;">
                         <h1 style="margin: 0;">"Grocery List"</h1>

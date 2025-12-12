@@ -337,3 +337,38 @@ label {
     border-bottom-color: #667eea;
     border-bottom-width: 2px;
 }
+
+/* Offline Indicator Banner */
+.offline-banner {
+    display: none;
+    background: linear-gradient(135deg, #ff6b6b 0%, #ff8e53 100%);
+    color: white;
+    padding: 12px 20px;
+    text-align: center;
+    font-size: 14px;
+    font-weight: 500;
+    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.15);
+    transition: all 0.3s ease;
+}
+
+.offline-banner.visible {
+    display: flex;
+    justify-content: center;
+    align-items: center;
+    gap: 10px;
+    animation: pulse 2s ease-in-out infinite;
+}
+
+.offline-icon {
+    font-size: 18px;
+}
+
+.offline-text {
+    line-height: 1.4;
+}
+
+/* Subtle pulse animation for offline banner */
+@keyframes pulse {
+    0%, 100% { opacity: 1; }
+    50% { opacity: 0.8; }
+}
