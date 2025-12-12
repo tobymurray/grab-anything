@@ -644,16 +644,6 @@ impl ItemStore {
         self.apply_mutation(ItemMutation::Delete(id));
     }
 
-    pub fn delete_completed(&self) {
-        let completed_ids: Vec<Uuid> = self
-            .items
-            .with(|items| items.iter().filter(|i| i.completed).map(|i| i.id).collect());
-
-        for id in completed_ids {
-            self.delete_item(id);
-        }
-    }
-
     /// Compare two mutations for equality (used for deduplication)
     fn mutations_equal(a: &ItemMutation, b: &ItemMutation) -> bool {
         use ItemMutation::*;

@@ -23,7 +23,7 @@ pub fn ItemListView(db: DbService) -> impl IntoView {
 
     // Create centralized store with db, sync, and config
     let store = ItemStore::new(db, sync, config);
-    let (mode, set_mode) = signal(Mode::All);
+    let (mode, set_mode) = signal(Mode::Active);
 
     // Input ref
     let input_ref = NodeRef::<leptos::html::Input>::new();
@@ -163,13 +163,6 @@ pub fn ItemListView(db: DbService) -> impl IntoView {
                             </a>
                         </li>
                     </ul>
-                    <button
-                        class="clear-completed"
-                        class:hidden=move || items_signal.get().iter().all(|i| !i.completed)
-                        on:click=move |_| store.delete_completed()
-                    >
-                        "Clear completed"
-                    </button>
                 </footer>
             </section>
         </main>
