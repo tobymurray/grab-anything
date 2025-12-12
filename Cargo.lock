@@ -637,6 +637,7 @@ dependencies = [
  "gloo-net",
  "gloo-timers",
  "indexed-db",
+ "js-sys",
  "leptos",
  "serde",
  "serde-wasm-bindgen",

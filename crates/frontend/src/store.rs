@@ -17,7 +17,6 @@ pub struct ItemStore {
     sync: SyncService,
     ws: WebSocketService,
     pending_mutations: RwSignal<Vec<ItemMutation>>,
-    initial_load_complete: RwSignal<bool>,
     config: AppConfig,
     network_online: RwSignal<bool>,
 }
@@ -26,7 +25,6 @@ impl ItemStore {
     pub fn new(db: DbService, sync: SyncService, config: AppConfig) -> Self {
         let items = RwSignal::new(Vec::new());
         let pending_mutations = RwSignal::new(Vec::new());
-        let initial_load_complete = RwSignal::new(false);
         let db_stored = StoredValue::new(db.clone());
 
         // Initialize network status signal
@@ -39,7 +37,6 @@ impl ItemStore {
         // Create WebSocket service to handle real-time sync
         let ws = WebSocketService::new({
             let db = db_stored;
-            let pending_mutations = pending_mutations;
             move |mutation| {
                 debug_log!("📥 Applying WebSocket mutation");
 
@@ -92,7 +89,6 @@ impl ItemStore {
             sync,
             ws,
             pending_mutations,
-            initial_load_complete,
             config,
             network_online,
         };
@@ -109,8 +105,6 @@ impl ItemStore {
                 } else {
                     debug_log!("ℹ️  No items in IndexedDB, starting fresh");
                 }
-
-                initial_load_complete.set(true);
 
                 // After loading from IndexedDB, fetch from server in background and merge
                 // This happens asynchronously without blocking the UI
@@ -160,7 +154,6 @@ impl ItemStore {
 
         // Load pending mutations from previous session
         db.load_pending_mutations({
-            let pending_mutations = pending_mutations;
             let _db = db_stored;
             move |mutations| {
                 if !mutations.is_empty() {
@@ -553,91 +546,9 @@ impl ItemStore {
         });
     }
 
-    /// Reorder an item to appear between two items (or at start/end)
-    /// before_id: None means start, after_id: None means end
-    pub fn reorder_between(
-        &self,
-        dragged_id: Uuid,
-        before_id: Option<Uuid>,
-        after_id: Option<Uuid>,
-    ) {
-        let new_position = self.items.with_untracked(|items| {
-            // Get positions of neighboring items
-            let before_pos =
-                before_id.and_then(|id| items.iter().find(|i| i.id == id).map(|i| i.position));
-
-            let after_pos =
-                after_id.and_then(|id| items.iter().find(|i| i.id == id).map(|i| i.position));
-
-            let new_pos = match (before_pos, after_pos) {
-                (Some(before), Some(after)) => {
-                    // Between two items
-                    (before + after) / 2.0
-                }
-                (Some(before), None) => {
-                    // After last item
-                    before + 1.0
-                }
-                (None, Some(after)) => {
-                    // Before first item
-                    (after / 2.0).max(0.1)
-                }
-                (None, None) => {
-                    // Only item
-                    1.0
-                }
-            };
-
-            debug_log!(
-                "🎯 Reordering between: before_pos={:?}, after_pos={:?}, new_pos={}",
-                before_pos,
-                after_pos,
-                new_pos
-            );
-
-            Some(new_pos)
-        });
-
-        if let Some(position) = new_position {
-            self.apply_position_update(dragged_id, position);
-        }
-    }
-
-    /// Reorder an item to appear after a target item
-    /// Uses position values instead of indices for robustness
-    pub fn reorder_after(&self, dragged_id: Uuid, target_id: Uuid) {
-        let new_position = self.items.with_untracked(|items| {
-            // Find the target item's position
-            let target_pos = items.iter().find(|i| i.id == target_id)?.position;
-
-            // Find the next item after target
-            let next_pos = items
-                .iter()
-                .filter(|i| i.position > target_pos && i.id != dragged_id)
-                .min_by(|a, b| a.position.partial_cmp(&b.position).unwrap())
-                .map(|i| i.position);
-
-            // Calculate new position between target and next
-            let new_pos = if let Some(next) = next_pos {
-                (target_pos + next) / 2.0
-            } else {
-                // No item after target, place at end
-                target_pos + 1.0
-            };
-
-            debug_log!(
-                "🎯 Reordering after target: target_pos={}, next_pos={:?}, new_pos={}",
-                target_pos,
-                next_pos,
-                new_pos
-            );
-
-            Some(new_pos)
-        });
-
-        if let Some(position) = new_position {
-            self.apply_position_update(dragged_id, position);
-        }
+    /// Public method to update an item's position
+    pub fn update_position(&self, item_id: Uuid, position: f64) {
+        self.apply_position_update(item_id, position);
     }
 
     pub fn delete_item(&self, id: Uuid) {

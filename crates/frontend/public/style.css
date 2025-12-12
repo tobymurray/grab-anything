@@ -283,6 +283,7 @@ label {
     user-select: none;
     padding: 0 4px;
     transition: color 0.15s;
+    touch-action: none;
 }
 
 .drag-handle:hover {
@@ -293,50 +294,21 @@ label {
     cursor: grabbing;
 }
 
-.item.dragging {
-    opacity: 0.5;
+/* SortableJS ghost (element being dragged) */
+.sortable-ghost {
+    opacity: 0.4;
     background: #f3f4f6;
 }
 
-/* Drop zone styles */
-.drop-zone {
-    height: 8px;
-    margin: 0;
-    background: transparent;
-    transition: all 0.2s ease;
-    position: relative;
+/* SortableJS drag (dragging state) */
+.sortable-drag {
+    opacity: 1;
+    background: white;
+    transform: rotate(5deg);
+    box-shadow: 0 8px 16px rgba(0, 0, 0, 0.2);
+    cursor: grabbing;
 }
 
-.drop-zone::before {
-    content: '';
-    position: absolute;
-    top: 50%;
-    left: 30px;
-    right: 30px;
-    height: 2px;
-    background: transparent;
-    transform: translateY(-50%);
-    transition: all 0.2s ease;
-    border-radius: 2px;
-}
-
-.drop-zone-hover {
-    height: 16px;
-    background: linear-gradient(135deg, rgba(102, 126, 234, 0.05) 0%, rgba(118, 75, 162, 0.05) 100%);
-}
-
-.drop-zone-hover::before {
-    background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
-    height: 3px;
-    box-shadow: 0 0 8px rgba(102, 126, 234, 0.5);
-}
-
-/* Item drag-over state (when hovering over an item to drop after it) */
-.item.drag-over {
-    background: linear-gradient(135deg, rgba(102, 126, 234, 0.08) 0%, rgba(118, 75, 162, 0.08) 100%);
-    border-bottom-color: #667eea;
-    border-bottom-width: 2px;
-}
 
 /* Offline Indicator Banner */
 .offline-banner {
@@ -371,4 +343,28 @@ label {
 @keyframes pulse {
     0%, 100% { opacity: 1; }
     50% { opacity: 0.8; }
+}
+
+/* Mobile touch improvements for SortableJS */
+@media (max-width: 768px) {
+    /* Make drag handle more prominent on mobile */
+    .drag-handle {
+        font-size: 24px;
+        padding: 10px;
+        -webkit-tap-highlight-color: transparent;
+    }
+
+    /* Enhanced ghost effect on mobile */
+    .sortable-ghost {
+        opacity: 0.5;
+        transform: scale(1.02);
+    }
+
+    /* Enhanced drag effect on mobile */
+    .sortable-drag {
+        opacity: 1;
+        transform: rotate(3deg) scale(1.05);
+        box-shadow: 0 8px 24px rgba(0, 0, 0, 0.3);
+        z-index: 1000;
+    }
 }
