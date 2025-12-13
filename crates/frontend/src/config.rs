@@ -1,7 +1,7 @@
 use leptos::{logging::debug_log, prelude::*};
 
 /// Application configuration
-/// Can be toggled at runtime or set via environment variables
+/// Can be toggled at runtime in development, always enabled in production
 #[derive(Clone, Copy, Debug)]
 pub struct AppConfig {
     /// Enable/disable server sync (fetch and push)
@@ -12,7 +12,7 @@ pub struct AppConfig {
 
 impl Default for AppConfig {
     fn default() -> Self {
-        // Check environment variable or localStorage for default
+        // In production, always enable sync. In development, check user preference
         let enable_sync = Self::get_sync_preference();
 
         debug_log!(
@@ -36,7 +36,15 @@ impl AppConfig {
     }
 
     /// Get sync preference from localStorage or default to true
+    /// In production, always returns true (sync cannot be disabled)
     fn get_sync_preference() -> bool {
+        // In production, always enable sync
+        let environment = option_env!("ENVIRONMENT").unwrap_or("development");
+        if environment == "production" {
+            return true;
+        }
+
+        // In development, check localStorage preference
         if let Some(window) = web_sys::window()
             && let Ok(Some(storage)) = window.local_storage()
             && let Ok(Some(value)) = storage.get_item("enable_server_sync")
@@ -57,8 +65,14 @@ impl AppConfig {
         }
     }
 
-    /// Toggle server sync on/off
+    /// Toggle server sync on/off (only works in development)
     pub fn toggle_server_sync(&self) {
+        let environment = option_env!("ENVIRONMENT").unwrap_or("development");
+        if environment == "production" {
+            debug_log!("⚠️ Cannot toggle sync in production - always enabled");
+            return;
+        }
+
         self.enable_server_sync.update(|enabled| {
             *enabled = !*enabled;
             self.save_sync_preference(*enabled);
@@ -69,8 +83,14 @@ impl AppConfig {
         });
     }
 
-    /// Set server sync explicitly
+    /// Set server sync explicitly (only works in development)
     pub fn set_server_sync(&self, enabled: bool) {
+        let environment = option_env!("ENVIRONMENT").unwrap_or("development");
+        if environment == "production" && !enabled {
+            debug_log!("⚠️ Cannot disable sync in production");
+            return;
+        }
+
         self.enable_server_sync.set(enabled);
         self.save_sync_preference(enabled);
     }
