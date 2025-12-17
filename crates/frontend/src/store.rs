@@ -85,9 +85,8 @@ impl ItemStore {
             }
         });
 
-        // TODO: Fetch default list ID from backend and cache in localStorage
-        // For now, using a placeholder that will be replaced when backend is running
-        let current_list_id = RwSignal::new(Uuid::nil());
+        // Initialize current_list_id from localStorage or fetch from backend
+        let current_list_id = RwSignal::new(Self::get_cached_default_list_id());
 
         let store = Self {
             items,
@@ -99,6 +98,20 @@ impl ItemStore {
             network_online,
             current_list_id,
         };
+
+        // Fetch default list ID from backend and update cache
+        if config.enable_server_sync.get_untracked() {
+            use leptos::task::spawn_local;
+            let current_list_id = current_list_id;
+            let api_url = crate::app_config::FrontendConfig::get().api_url;
+            spawn_local(async move {
+                if let Ok(list_id) = Self::fetch_default_list_id(api_url).await {
+                    debug_log!("📋 Fetched default list ID: {}", list_id);
+                    current_list_id.set(list_id);
+                    Self::cache_default_list_id(list_id);
+                }
+            });
+        }
 
         // Load initial items from IndexedDB first
         db.load_all({
@@ -574,5 +587,60 @@ impl ItemStore {
             (Delete(id_a), Delete(id_b)) => id_a == id_b,
             _ => false,
         }
+    }
+
+    /// Fetch the default list ID from the backend
+    async fn fetch_default_list_id(api_url: &str) -> Result<Uuid, String> {
+        use gloo_net::http::Request;
+        use serde::Deserialize;
+
+        #[derive(Deserialize)]
+        struct List {
+            id: String,
+            is_default: bool,
+        }
+
+        let url = format!("{}/api/lists", api_url);
+        let response = Request::get(&url)
+            .send()
+            .await
+            .map_err(|e| format!("Failed to fetch lists: {}", e))?;
+
+        let lists: Vec<List> = response
+            .json()
+            .await
+            .map_err(|e| format!("Failed to parse lists: {}", e))?;
+
+        let default_list = lists
+            .into_iter()
+            .find(|l| l.is_default)
+            .ok_or_else(|| "No default list found".to_string())?;
+
+        Uuid::parse_str(&default_list.id).map_err(|e| format!("Invalid UUID: {}", e))
+    }
+
+    /// Cache the default list ID in localStorage
+    fn cache_default_list_id(list_id: Uuid) {
+        if let Some(window) = web_sys::window() {
+            if let Ok(Some(storage)) = window.local_storage() {
+                let _ = storage.set_item("default_list_id", &list_id.to_string());
+            }
+        }
+    }
+
+    /// Get the cached default list ID from localStorage, or return nil UUID if not found
+    fn get_cached_default_list_id() -> Uuid {
+        if let Some(window) = web_sys::window() {
+            if let Ok(Some(storage)) = window.local_storage() {
+                if let Ok(Some(id_str)) = storage.get_item("default_list_id") {
+                    if let Ok(uuid) = Uuid::parse_str(&id_str) {
+                        debug_log!("📋 Using cached default list ID: {}", uuid);
+                        return uuid;
+                    }
+                }
+            }
+        }
+        debug_log!("⚠️  No cached default list ID, using nil (will fetch from backend)");
+        Uuid::nil()
     }
 }

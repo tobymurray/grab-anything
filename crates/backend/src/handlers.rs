@@ -13,7 +13,9 @@ use tracing::{debug, error, info, warn};
 use uuid::Uuid;
 
 use crate::{
-    models::{CreateItemRequest, DbItem, SyncRequest, SyncResponse, UpdateItemRequest, WsMessage},
+    models::{
+        CreateItemRequest, DbItem, DbList, SyncRequest, SyncResponse, UpdateItemRequest, WsMessage,
+    },
     state::AppState,
 };
 
@@ -50,6 +52,12 @@ impl From<anyhow::Error> for ApiError {
 pub async fn get_items(State(state): State<AppState>) -> Result<Json<Vec<DbItem>>, ApiError> {
     let items = state.db.get_all_items().await?;
     Ok(Json(items))
+}
+
+/// GET /api/lists - Get all lists
+pub async fn get_lists(State(state): State<AppState>) -> Result<Json<Vec<DbList>>, ApiError> {
+    let lists = state.db.get_all_lists().await?;
+    Ok(Json(lists))
 }
 
 /// POST /api/items - Create a new item

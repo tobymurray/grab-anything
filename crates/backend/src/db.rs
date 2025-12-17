@@ -1,6 +1,6 @@
 use anyhow::Result;
-use shared::ItemMutation;
-use sqlx::{SqlitePool, sqlite::SqlitePoolOptions};
+use shared::{ItemMutation, Mutation};
+use sqlx::{Row, SqlitePool, sqlite::SqlitePoolOptions};
 use uuid::Uuid;
 
 use crate::models::{DbItem, MutationRecord};
@@ -249,21 +249,21 @@ impl Database {
         Ok(())
     }
 
-    // Mutation log for CRDT sync
+    // Mutation log for CRDT sync (legacy ItemMutation - uses new schema)
     pub async fn log_mutation(
         &self,
         mutation: &ItemMutation,
         device_id: Option<String>,
     ) -> Result<()> {
         let mutation_type = match mutation {
-            ItemMutation::Add(_) => "add",
-            ItemMutation::UpdateTitle { .. } => "update_title",
-            ItemMutation::SetComplete { .. } => "set_complete",
-            ItemMutation::UpdatePosition { .. } => "update_position",
-            ItemMutation::Delete(_) => "delete",
+            ItemMutation::Add(_) => "ItemAdd",
+            ItemMutation::UpdateTitle { .. } => "ItemUpdateTitle",
+            ItemMutation::SetComplete { .. } => "ItemSetComplete",
+            ItemMutation::UpdatePosition { .. } => "ItemUpdatePosition",
+            ItemMutation::Delete(_) => "ItemDelete",
         };
 
-        let item_id = match mutation {
+        let target_id = match mutation {
             ItemMutation::Add(item) => item.id,
             ItemMutation::UpdateTitle { id, .. } => *id,
             ItemMutation::SetComplete { id, .. } => *id,
@@ -271,20 +271,29 @@ impl Database {
             ItemMutation::Delete(id) => *id,
         };
 
+        let list_id = match mutation {
+            ItemMutation::Add(item) => Some(item.list_id),
+            _ => None,
+        };
+
         let data = serde_json::to_string(mutation)?;
         let timestamp = chrono::Utc::now().timestamp_millis();
+        let device_id = device_id.unwrap_or_else(|| "unknown".to_string());
+        let sequence_number = 0; // Legacy mutations don't have sequence numbers
 
         sqlx::query(
             r#"
-            INSERT INTO mutations (mutation_type, item_id, data, timestamp, device_id)
-            VALUES (?, ?, ?, ?, ?)
+            INSERT INTO mutations (mutation_type, target_id, list_id, data, timestamp, device_id, sequence_number)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
             "#,
         )
         .bind(mutation_type)
-        .bind(item_id.to_string())
+        .bind(target_id.to_string())
+        .bind(list_id.map(|id| id.to_string()))
         .bind(data)
         .bind(timestamp)
         .bind(device_id)
+        .bind(sequence_number)
         .execute(&self.pool)
         .await?;
 
@@ -294,10 +303,10 @@ impl Database {
     pub async fn get_mutations_since(&self, timestamp: i64) -> Result<Vec<MutationRecord>> {
         let records = sqlx::query_as::<_, MutationRecord>(
             r#"
-            SELECT id, mutation_type, item_id, data, timestamp, device_id
+            SELECT id, mutation_type, target_id, list_id, data, timestamp, device_id, sequence_number
             FROM mutations
             WHERE timestamp > ?
-            ORDER BY timestamp ASC
+            ORDER BY timestamp ASC, device_id ASC, sequence_number ASC
             "#,
         )
         .bind(timestamp)
@@ -443,5 +452,282 @@ impl Database {
         .await?;
 
         Ok(items)
+    }
+
+    /// Apply a unified mutation with proper logging, cascade deletes, and tombstone checking
+    pub async fn apply_mutation(
+        &self,
+        mutation: &Mutation,
+        timestamp: i64,
+        device_id: &str,
+        sequence_number: i64,
+    ) -> Result<()> {
+        let mut tx = self.pool.begin().await?;
+
+        // Log mutation first (audit trail)
+        self.log_unified_mutation(&mut tx, mutation, timestamp, device_id, sequence_number)
+            .await?;
+
+        // Apply mutation to appropriate table
+        match mutation {
+            Mutation::ListAdd(list) => {
+                sqlx::query(
+                    r#"
+                    INSERT OR IGNORE INTO lists (id, name, created_at, updated_at, position, is_default)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    "#,
+                )
+                .bind(list.id.to_string())
+                .bind(&list.name)
+                .bind(list.created_at)
+                .bind(list.updated_at)
+                .bind(list.position)
+                .bind(list.is_default as i64)
+                .execute(&mut *tx)
+                .await?;
+            }
+
+            Mutation::ListUpdateName { id, name } => {
+                sqlx::query(
+                    r#"
+                    UPDATE lists
+                    SET name = ?, updated_at = ?
+                    WHERE id = ?
+                    "#,
+                )
+                .bind(name)
+                .bind(timestamp)
+                .bind(id.to_string())
+                .execute(&mut *tx)
+                .await?;
+            }
+
+            Mutation::ListUpdatePosition { id, position } => {
+                sqlx::query(
+                    r#"
+                    UPDATE lists
+                    SET position = ?, updated_at = ?
+                    WHERE id = ?
+                    "#,
+                )
+                .bind(position)
+                .bind(timestamp)
+                .bind(id.to_string())
+                .execute(&mut *tx)
+                .await?;
+            }
+
+            Mutation::ListDelete(list_id) => {
+                // Check if it's the default list
+                let is_default: Option<(i64,)> =
+                    sqlx::query_as("SELECT is_default FROM lists WHERE id = ? AND is_default = 1")
+                        .bind(list_id.to_string())
+                        .fetch_optional(&mut *tx)
+                        .await?;
+
+                if is_default.is_some() {
+                    return Err(anyhow::anyhow!("Cannot delete default list"));
+                }
+
+                // Check if already deleted (idempotency via tombstone)
+                let tombstone: Option<(i64,)> =
+                    sqlx::query_as("SELECT deleted_at FROM deleted_lists WHERE list_id = ?")
+                        .bind(list_id.to_string())
+                        .fetch_optional(&mut *tx)
+                        .await?;
+
+                if tombstone.is_some() {
+                    // Already deleted, idempotent no-op
+                    tx.commit().await?;
+                    return Ok(());
+                }
+
+                // Delete the list (CASCADE handles items via FK constraint)
+                sqlx::query("DELETE FROM lists WHERE id = ?")
+                    .bind(list_id.to_string())
+                    .execute(&mut *tx)
+                    .await?;
+
+                // Create tombstone to prevent resurrection
+                sqlx::query(
+                    r#"
+                    INSERT INTO deleted_lists (list_id, deleted_at)
+                    VALUES (?, ?)
+                    "#,
+                )
+                .bind(list_id.to_string())
+                .bind(timestamp)
+                .execute(&mut *tx)
+                .await?;
+
+                tracing::info!(
+                    "🗑️  Deleted list {} with CASCADE (tombstone created)",
+                    list_id
+                );
+            }
+
+            Mutation::ItemAdd(item) => {
+                // Check tombstone: reject items for deleted lists
+                let is_deleted: Option<(i64,)> =
+                    sqlx::query_as("SELECT deleted_at FROM deleted_lists WHERE list_id = ?")
+                        .bind(item.list_id.to_string())
+                        .fetch_optional(&mut *tx)
+                        .await?;
+
+                if is_deleted.is_some() {
+                    return Err(anyhow::anyhow!(
+                        "Cannot add item to deleted list {}",
+                        item.list_id
+                    ));
+                }
+
+                // Verify list exists
+                let list_exists: Option<(String,)> =
+                    sqlx::query_as("SELECT id FROM lists WHERE id = ?")
+                        .bind(item.list_id.to_string())
+                        .fetch_optional(&mut *tx)
+                        .await?;
+
+                if list_exists.is_none() {
+                    return Err(anyhow::anyhow!("List {} does not exist", item.list_id));
+                }
+
+                // Insert item (idempotent: OR IGNORE on duplicate ID)
+                sqlx::query(
+                    r#"
+                    INSERT OR IGNORE INTO items (id, list_id, title, completed, position, created_at, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    "#,
+                )
+                .bind(item.id.to_string())
+                .bind(item.list_id.to_string())
+                .bind(&item.title)
+                .bind(item.completed as i64)
+                .bind(item.position)
+                .bind(shared::current_timestamp_ms())
+                .bind(item.updated_at)
+                .execute(&mut *tx)
+                .await?;
+            }
+
+            Mutation::ItemUpdateTitle { id, title } => {
+                sqlx::query(
+                    r#"
+                    UPDATE items
+                    SET title = ?, updated_at = ?
+                    WHERE id = ?
+                    "#,
+                )
+                .bind(title)
+                .bind(timestamp)
+                .bind(id.to_string())
+                .execute(&mut *tx)
+                .await?;
+            }
+
+            Mutation::ItemSetComplete { id, completed } => {
+                sqlx::query(
+                    r#"
+                    UPDATE items
+                    SET completed = ?, updated_at = ?
+                    WHERE id = ?
+                    "#,
+                )
+                .bind(*completed as i64)
+                .bind(timestamp)
+                .bind(id.to_string())
+                .execute(&mut *tx)
+                .await?;
+            }
+
+            Mutation::ItemUpdatePosition { id, position } => {
+                sqlx::query(
+                    r#"
+                    UPDATE items
+                    SET position = ?, updated_at = ?
+                    WHERE id = ?
+                    "#,
+                )
+                .bind(position)
+                .bind(timestamp)
+                .bind(id.to_string())
+                .execute(&mut *tx)
+                .await?;
+            }
+
+            Mutation::ItemDelete(id) => {
+                sqlx::query("DELETE FROM items WHERE id = ?")
+                    .bind(id.to_string())
+                    .execute(&mut *tx)
+                    .await?;
+            }
+        }
+
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Log a unified mutation to the mutations table
+    async fn log_unified_mutation(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        mutation: &Mutation,
+        timestamp: i64,
+        device_id: &str,
+        sequence_number: i64,
+    ) -> Result<()> {
+        let mutation_type = mutation.mutation_type();
+        let target_id = mutation.target_id();
+        let list_id = mutation.list_id();
+        let data = serde_json::to_string(mutation)?;
+
+        sqlx::query(
+            r#"
+            INSERT INTO mutations (mutation_type, target_id, list_id, data, timestamp, device_id, sequence_number)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            "#,
+        )
+        .bind(mutation_type)
+        .bind(target_id.to_string())
+        .bind(list_id.map(|id| id.to_string()))
+        .bind(data)
+        .bind(timestamp)
+        .bind(device_id)
+        .bind(sequence_number)
+        .execute(&mut **tx)
+        .await?;
+
+        Ok(())
+    }
+
+    /// Get mutations since a given timestamp, ordered by (timestamp, device_id, sequence_number)
+    pub async fn get_mutations_since_unified(
+        &self,
+        timestamp: i64,
+    ) -> Result<Vec<(Mutation, i64, String, i64)>> {
+        let records = sqlx::query(
+            r#"
+            SELECT data, timestamp, device_id, sequence_number
+            FROM mutations
+            WHERE timestamp > ?
+            ORDER BY timestamp ASC, device_id ASC, sequence_number ASC
+            "#,
+        )
+        .bind(timestamp)
+        .fetch_all(&self.pool)
+        .await?;
+
+        let mut mutations = Vec::new();
+        for record in records {
+            let data: String = record.try_get("data")?;
+            let timestamp: i64 = record.try_get("timestamp")?;
+            let device_id: String = record.try_get("device_id")?;
+            let sequence_number: i64 = record.try_get("sequence_number")?;
+
+            let mutation: Mutation = serde_json::from_str(&data)?;
+            mutations.push((mutation, timestamp, device_id, sequence_number));
+        }
+
+        Ok(mutations)
     }
 }
