@@ -35,6 +35,31 @@ impl Item {
     }
 }
 
+/// List represents a collection of items
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct List {
+    pub id: Uuid,
+    pub name: String,
+    pub created_at: i64,
+    pub updated_at: i64,
+    pub position: f64,
+    pub is_default: bool,
+}
+
+impl List {
+    pub fn new(name: impl Into<String>, position: f64, is_default: bool) -> Self {
+        let now = current_timestamp_ms();
+        Self {
+            id: Uuid::now_v7(),
+            name: name.into(),
+            created_at: now,
+            updated_at: now,
+            position,
+            is_default,
+        }
+    }
+}
+
 /// Get current timestamp in milliseconds since Unix epoch
 /// This is portable across WASM and native Rust
 #[cfg(target_arch = "wasm32")]
@@ -166,6 +191,134 @@ impl ItemMutation {
                 // Return true if we actually deleted something
                 items.len() < before_len
             }
+        }
+    }
+}
+
+/// Unified mutation enum for both lists and items
+/// All mutations are idempotent - applying multiple times has the same effect as applying once
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub enum Mutation {
+    // List mutations
+    ListAdd(List),
+    ListUpdateName { id: Uuid, name: String },
+    ListUpdatePosition { id: Uuid, position: f64 },
+    ListDelete(Uuid),
+
+    // Item mutations
+    ItemAdd(Item),
+    ItemUpdateTitle { id: Uuid, title: String },
+    ItemSetComplete { id: Uuid, completed: bool },
+    ItemUpdatePosition { id: Uuid, position: f64 },
+    ItemDelete(Uuid),
+}
+
+impl Mutation {
+    /// Apply mutation to in-memory list state (idempotent)
+    pub fn apply_to_lists(&self, lists: &mut Vec<List>) {
+        match self {
+            Mutation::ListAdd(list) => {
+                // Only add if list doesn't already exist (idempotent)
+                if !lists.iter().any(|l| l.id == list.id) {
+                    lists.push(list.clone());
+                    // Re-sort by position
+                    lists.sort_by(|a, b| a.position.partial_cmp(&b.position).unwrap());
+                }
+            }
+            Mutation::ListUpdateName { id, name } => {
+                if let Some(list) = lists.iter_mut().find(|l| l.id == *id) {
+                    list.name = name.clone();
+                    list.updated_at = current_timestamp_ms();
+                }
+            }
+            Mutation::ListUpdatePosition { id, position } => {
+                if let Some(list) = lists.iter_mut().find(|l| l.id == *id) {
+                    list.position = *position;
+                    list.updated_at = current_timestamp_ms();
+                    // Re-sort by position
+                    lists.sort_by(|a, b| a.position.partial_cmp(&b.position).unwrap());
+                }
+            }
+            Mutation::ListDelete(id) => {
+                lists.retain(|l| l.id != *id);
+            }
+            _ => {} // Item mutations don't affect lists
+        }
+    }
+
+    /// Apply mutation to in-memory item state (idempotent)
+    pub fn apply_to_items(&self, items: &mut Vec<Item>) {
+        match self {
+            Mutation::ItemAdd(item) => {
+                // Only add if item doesn't already exist (idempotent)
+                if !items.iter().any(|i| i.id == item.id) {
+                    items.push(item.clone());
+                    // Re-sort by position
+                    items.sort_by(|a, b| a.position.partial_cmp(&b.position).unwrap());
+                }
+            }
+            Mutation::ItemUpdateTitle { id, title } => {
+                if let Some(item) = items.iter_mut().find(|i| i.id == *id) {
+                    item.title = title.clone();
+                    item.updated_at = current_timestamp_ms();
+                }
+            }
+            Mutation::ItemSetComplete { id, completed } => {
+                if let Some(item) = items.iter_mut().find(|i| i.id == *id) {
+                    item.completed = *completed;
+                    item.updated_at = current_timestamp_ms();
+                }
+            }
+            Mutation::ItemUpdatePosition { id, position } => {
+                if let Some(item) = items.iter_mut().find(|i| i.id == *id) {
+                    item.position = *position;
+                    item.updated_at = current_timestamp_ms();
+                    // Re-sort by position
+                    items.sort_by(|a, b| a.position.partial_cmp(&b.position).unwrap());
+                }
+            }
+            Mutation::ItemDelete(id) => {
+                items.retain(|i| i.id != *id);
+            }
+            _ => {} // List mutations don't affect items
+        }
+    }
+
+    /// Get the target ID of this mutation (either list or item)
+    pub fn target_id(&self) -> Uuid {
+        match self {
+            Mutation::ListAdd(list) => list.id,
+            Mutation::ListUpdateName { id, .. } => *id,
+            Mutation::ListUpdatePosition { id, .. } => *id,
+            Mutation::ListDelete(id) => *id,
+            Mutation::ItemAdd(item) => item.id,
+            Mutation::ItemUpdateTitle { id, .. } => *id,
+            Mutation::ItemSetComplete { id, .. } => *id,
+            Mutation::ItemUpdatePosition { id, .. } => *id,
+            Mutation::ItemDelete(id) => *id,
+        }
+    }
+
+    /// Get the list_id if this mutation affects an item
+    pub fn list_id(&self) -> Option<Uuid> {
+        match self {
+            Mutation::ItemAdd(item) => Some(item.list_id),
+            _ => None,
+        }
+    }
+
+    /// Get the mutation type as a string for logging
+    pub fn mutation_type(&self) -> &'static str {
+        match self {
+            Mutation::ListAdd(_) => "ListAdd",
+            Mutation::ListUpdateName { .. } => "ListUpdateName",
+            Mutation::ListUpdatePosition { .. } => "ListUpdatePosition",
+            Mutation::ListDelete(_) => "ListDelete",
+            Mutation::ItemAdd(_) => "ItemAdd",
+            Mutation::ItemUpdateTitle { .. } => "ItemUpdateTitle",
+            Mutation::ItemSetComplete { .. } => "ItemSetComplete",
+            Mutation::ItemUpdatePosition { .. } => "ItemUpdatePosition",
+            Mutation::ItemDelete(_) => "ItemDelete",
         }
     }
 }
