@@ -57,11 +57,14 @@ pub async fn create_item(
     State(state): State<AppState>,
     Json(req): Json<CreateItemRequest>,
 ) -> Result<Json<DbItem>, ApiError> {
-    // Get the highest position
-    let items = state.db.get_all_items().await?;
+    // Get the default list
+    let default_list = state.db.get_default_list().await?;
+
+    // Get the highest position for items in the default list
+    let items = state.db.get_items_for_list(default_list.id).await?;
     let max_position = items.iter().map(|i| i.position).fold(0.0, f64::max);
 
-    let item = DbItem::new(req.title, max_position + 1.0);
+    let item = DbItem::new(default_list.id, req.title, max_position + 1.0);
     state.db.create_item(&item).await?;
 
     // Log mutation and broadcast

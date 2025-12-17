@@ -19,6 +19,8 @@ pub struct ItemStore {
     pending_mutations: RwSignal<Vec<ItemMutation>>,
     config: AppConfig,
     network_online: RwSignal<bool>,
+    // TODO: Fetch from backend on startup and cache in localStorage
+    current_list_id: RwSignal<Uuid>,
 }
 
 impl ItemStore {
@@ -83,6 +85,10 @@ impl ItemStore {
             }
         });
 
+        // TODO: Fetch default list ID from backend and cache in localStorage
+        // For now, using a placeholder that will be replaced when backend is running
+        let current_list_id = RwSignal::new(Uuid::nil());
+
         let store = Self {
             items,
             db: db_stored,
@@ -91,6 +97,7 @@ impl ItemStore {
             pending_mutations,
             config,
             network_online,
+            current_list_id,
         };
 
         // Load initial items from IndexedDB first
@@ -503,6 +510,7 @@ impl ItemStore {
 
         let item = Item {
             id: Uuid::now_v7(),
+            list_id: self.current_list_id.get(),
             title,
             completed: false,
             position: max_position + 1.0,

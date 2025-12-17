@@ -4,6 +4,7 @@ use uuid::Uuid;
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Item {
     pub id: Uuid,
+    pub list_id: Uuid, // Required, non-null
     pub title: String,
     pub completed: bool,
     pub position: f64,
@@ -13,13 +14,19 @@ pub struct Item {
 }
 
 impl Item {
-    pub fn new(title: impl Into<String>, position: f64) -> Self {
-        Self::new_with_timestamp(title, position, current_timestamp_ms())
+    pub fn new(list_id: Uuid, title: impl Into<String>, position: f64) -> Self {
+        Self::new_with_timestamp(list_id, title, position, current_timestamp_ms())
     }
 
-    pub fn new_with_timestamp(title: impl Into<String>, position: f64, updated_at: i64) -> Self {
+    pub fn new_with_timestamp(
+        list_id: Uuid,
+        title: impl Into<String>,
+        position: f64,
+        updated_at: i64,
+    ) -> Self {
         Self {
             id: Uuid::now_v7(),
+            list_id,
             title: title.into(),
             completed: false,
             position,

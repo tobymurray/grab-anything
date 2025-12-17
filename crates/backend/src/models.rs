@@ -2,10 +2,43 @@ use serde::{Deserialize, Serialize};
 use shared::{Item, ItemMutation};
 use uuid::Uuid;
 
+/// Database representation of a list
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DbList {
+    pub id: Uuid,
+    pub name: String,
+    pub created_at: i64,
+    pub updated_at: i64,
+    pub position: f64,
+    pub is_default: bool,
+}
+
+// Manual FromRow implementation for DbList
+impl<'r> sqlx::FromRow<'r, sqlx::sqlite::SqliteRow> for DbList {
+    fn from_row(row: &'r sqlx::sqlite::SqliteRow) -> Result<Self, sqlx::Error> {
+        use sqlx::Row;
+
+        let id_str: String = row.try_get("id")?;
+        let id = Uuid::parse_str(&id_str).map_err(|e| sqlx::Error::Decode(Box::new(e)))?;
+
+        let is_default_int: i64 = row.try_get("is_default")?;
+
+        Ok(DbList {
+            id,
+            name: row.try_get("name")?,
+            created_at: row.try_get("created_at")?,
+            updated_at: row.try_get("updated_at")?,
+            position: row.try_get("position")?,
+            is_default: is_default_int != 0,
+        })
+    }
+}
+
 /// Database representation of an item with timestamps
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DbItem {
     pub id: Uuid,
+    pub list_id: Uuid,
     pub title: String,
     pub completed: bool,
     pub position: f64,
@@ -21,10 +54,15 @@ impl<'r> sqlx::FromRow<'r, sqlx::sqlite::SqliteRow> for DbItem {
         let id_str: String = row.try_get("id")?;
         let id = Uuid::parse_str(&id_str).map_err(|e| sqlx::Error::Decode(Box::new(e)))?;
 
+        let list_id_str: String = row.try_get("list_id")?;
+        let list_id =
+            Uuid::parse_str(&list_id_str).map_err(|e| sqlx::Error::Decode(Box::new(e)))?;
+
         let completed_int: i64 = row.try_get("completed")?;
 
         Ok(DbItem {
             id,
+            list_id,
             title: row.try_get("title")?,
             completed: completed_int != 0,
             position: row.try_get("position")?,
@@ -35,10 +73,11 @@ impl<'r> sqlx::FromRow<'r, sqlx::sqlite::SqliteRow> for DbItem {
 }
 
 impl DbItem {
-    pub fn new(title: String, position: f64) -> Self {
+    pub fn new(list_id: Uuid, title: String, position: f64) -> Self {
         let now = chrono::Utc::now().timestamp_millis();
         Self {
             id: Uuid::new_v4(),
+            list_id,
             title,
             completed: false,
             position,
@@ -50,6 +89,7 @@ impl DbItem {
     pub fn to_item(&self) -> Item {
         Item {
             id: self.id,
+            list_id: self.list_id,
             title: self.title.clone(),
             completed: self.completed,
             position: self.position,
@@ -61,11 +101,26 @@ impl DbItem {
         let now = chrono::Utc::now().timestamp_millis();
         Self {
             id: item.id,
+            list_id: item.list_id,
             title: item.title,
             completed: item.completed,
             position: item.position,
             created_at: now,
             updated_at: item.updated_at, // Use the timestamp from the item
+        }
+    }
+}
+
+impl DbList {
+    pub fn new(name: String, position: f64, is_default: bool) -> Self {
+        let now = chrono::Utc::now().timestamp_millis();
+        Self {
+            id: Uuid::new_v4(),
+            name,
+            created_at: now,
+            updated_at: now,
+            position,
+            is_default,
         }
     }
 }

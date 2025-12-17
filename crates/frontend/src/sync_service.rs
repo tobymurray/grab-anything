@@ -23,6 +23,7 @@ struct SyncResponsePayload {
 #[derive(Debug, Deserialize)]
 struct DbItem {
     id: Uuid,
+    list_id: Uuid,
     title: String,
     completed: bool,
     position: f64,
@@ -33,6 +34,7 @@ impl From<DbItem> for Item {
     fn from(item: DbItem) -> Self {
         Item {
             id: item.id,
+            list_id: item.list_id,
             title: item.title,
             completed: item.completed,
             position: item.position,
