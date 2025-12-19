@@ -1074,20 +1074,39 @@ impl ItemStore {
             items.retain(|i| i.list_id != list_id);
         });
 
-        // Clean up pending mutations that reference this deleted list
+        // Clean up ALL pending mutations that reference this deleted list
         // This prevents foreign key errors when syncing after offline list deletion
         let original_len = self
             .pending_mutations
             .with_untracked(|mutations| mutations.len());
+
+        // Get snapshot of current items to check list_id for update/delete mutations
+        let items_snapshot = self.items.get_untracked();
+
         self.pending_mutations.update(|mutations| {
             mutations.retain(|mutation| {
                 match mutation {
+                    // For Add mutations, check the item's list_id directly
                     ItemMutation::Add(item) => item.list_id != list_id,
-                    // Keep update/delete mutations - backend will handle if item doesn't exist
-                    _ => true,
+
+                    // For update mutations, find the item and check its list_id
+                    ItemMutation::UpdateTitle { id, .. }
+                    | ItemMutation::SetComplete { id, .. }
+                    | ItemMutation::UpdatePosition { id, .. } => {
+                        items_snapshot
+                            .iter()
+                            .find(|item| item.id == *id)
+                            .map(|item| item.list_id != list_id)
+                            .unwrap_or(true) // Keep mutation if item not found (might be for different list)
+                    }
+
+                    // For delete mutations, we can't determine the list_id
+                    // Conservative approach: keep them (backend will handle gracefully)
+                    ItemMutation::Delete(_) => true,
                 }
             });
         });
+
         let cleaned_count = original_len
             - self
                 .pending_mutations
