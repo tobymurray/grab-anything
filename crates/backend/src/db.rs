@@ -379,6 +379,8 @@ impl Database {
         Ok(())
     }
 
+    /// Update an existing list (used by unified mutation system)
+    #[allow(dead_code)]
     pub async fn update_list(&self, list: &crate::models::DbList) -> Result<()> {
         sqlx::query(
             r#"
@@ -397,13 +399,15 @@ impl Database {
         Ok(())
     }
 
+    /// Delete a list with tombstone (used by unified mutation system)
+    #[allow(dead_code)]
     pub async fn delete_list(&self, id: Uuid) -> Result<()> {
         // Check if it's the default list
         let list = self.get_list(id).await?;
-        if let Some(l) = list {
-            if l.is_default {
-                return Err(anyhow::anyhow!("Cannot delete default list"));
-            }
+        if let Some(l) = list
+            && l.is_default
+        {
+            return Err(anyhow::anyhow!("Cannot delete default list"));
         }
 
         // Delete the list (CASCADE will handle items)
@@ -455,6 +459,8 @@ impl Database {
     }
 
     /// Apply a unified mutation with proper logging, cascade deletes, and tombstone checking
+    /// Part of the multi-list migration plan - not yet wired to handlers
+    #[allow(dead_code)]
     pub async fn apply_mutation(
         &self,
         mutation: &Mutation,
@@ -668,6 +674,8 @@ impl Database {
     }
 
     /// Log a unified mutation to the mutations table
+    /// Part of the multi-list migration plan - not yet wired to handlers
+    #[allow(dead_code)]
     async fn log_unified_mutation(
         &self,
         tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
@@ -701,6 +709,8 @@ impl Database {
     }
 
     /// Get mutations since a given timestamp, ordered by (timestamp, device_id, sequence_number)
+    /// Part of the multi-list migration plan - not yet wired to handlers
+    #[allow(dead_code)]
     pub async fn get_mutations_since_unified(
         &self,
         timestamp: i64,

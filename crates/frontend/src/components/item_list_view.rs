@@ -1,24 +1,26 @@
 use crate::{
-    AppConfig, ENTER_KEY, app_config::FrontendConfig, components::item_view::ItemView,
-    db_service::DbService, models::Mode, store::ItemStore, sync_service::SyncService,
+    ENTER_KEY, app_config::FrontendConfig, components::item_view::ItemView, models::Mode,
+    store::ItemStore,
 };
 use leptos::prelude::*;
+use leptos_router::hooks::{use_navigate, use_params_map};
 use shared::Item;
+use uuid::Uuid;
 
 #[component]
-pub fn ItemListView(db: DbService) -> impl IntoView {
-    // Log frontend configuration on startup
-    FrontendConfig::get().log_config();
+pub fn ItemListView(store: ItemStore) -> impl IntoView {
+    // Get list_id from route params
+    let params = use_params_map();
+    let list_id = move || {
+        params.with(|p| {
+            p.get("id")
+                .and_then(|id| Uuid::parse_str(id.as_str()).ok())
+                .unwrap_or_else(|| store.get_current_list_id())
+        })
+    };
 
-    // Create config with default settings
-    let config = AppConfig::default();
-
-    // Create sync service
-    let sync = SyncService::new();
-
-    // Create centralized store with db, sync, and config
-    let store = ItemStore::new(db, sync, config);
     let (mode, set_mode) = signal(Mode::Active);
+    let navigate = use_navigate();
 
     // Input ref
     let input_ref = NodeRef::<leptos::html::Input>::new();
@@ -61,11 +63,13 @@ pub fn ItemListView(db: DbService) -> impl IntoView {
         }
     };
 
-    // Filtered items
+    // Filtered items for the current list
     let filtered_items = move || {
         let all_items = store.items().get();
+        let current_list_id = list_id();
         all_items
             .iter()
+            .filter(|item| item.list_id == current_list_id)
             .filter(|item| match mode.get() {
                 Mode::All => true,
                 Mode::Active => !item.completed,
@@ -73,6 +77,18 @@ pub fn ItemListView(db: DbService) -> impl IntoView {
             })
             .cloned()
             .collect::<Vec<Item>>()
+    };
+
+    // Get current list name
+    let list_name = move || {
+        let current_list_id = list_id();
+        store.lists.with(|lists| {
+            lists
+                .iter()
+                .find(|l| l.id == current_list_id)
+                .map(|l| l.name.clone())
+                .unwrap_or_else(|| "List".to_string())
+        })
     };
 
     let items_signal = store.items();
@@ -178,7 +194,17 @@ pub fn ItemListView(db: DbService) -> impl IntoView {
 
                 <header class="header">
                     <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px;">
-                        <h1 style="margin: 0;">"Grocery List"</h1>
+                        <div style="display: flex; align-items: center; gap: 10px;">
+                            <button
+                                style="padding: 5px 10px; font-size: 14px; cursor: pointer; border-radius: 4px; border: 1px solid #ddd;"
+                                on:click=move |_| {
+                                    navigate("/", Default::default());
+                                }
+                            >
+                                "← Back"
+                            </button>
+                            <h1 style="margin: 0;">{list_name}</h1>
+                        </div>
                         {move || {
                             let frontend_config = FrontendConfig::get();
                             if frontend_config.environment == "development" {
@@ -202,7 +228,7 @@ pub fn ItemListView(db: DbService) -> impl IntoView {
                                     </button>
                                 }.into_any()
                             } else {
-                                view! { <></> }.into_any()
+                                ().into_any()
                             }
                         }}
                     </div>

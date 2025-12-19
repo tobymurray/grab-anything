@@ -112,6 +112,8 @@ impl DbItem {
 }
 
 impl DbList {
+    /// Create a new list (used by unified mutation system)
+    #[allow(dead_code)]
     pub fn new(name: String, position: f64, is_default: bool) -> Self {
         let now = chrono::Utc::now().timestamp_millis();
         Self {
@@ -196,12 +198,33 @@ pub struct UpdateItemRequest {
     pub position: Option<f64>,
 }
 
+/// Request to create a new list
+#[derive(Debug, Deserialize)]
+pub struct CreateListRequest {
+    pub id: Uuid,
+    pub name: String,
+    pub position: f64,
+    pub is_default: bool,
+}
+
 /// WebSocket message types
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type")]
 pub enum WsMessage {
-    Mutation { mutation: ItemMutation },
-    Sync { timestamp: i64 },
+    /// Legacy ItemMutation for backward compatibility
+    Mutation {
+        mutation: ItemMutation,
+    },
+    /// Unified mutation with metadata (timestamp, device_id, sequence_number)
+    UnifiedMutation {
+        mutation: shared::Mutation,
+        timestamp: i64,
+        device_id: String,
+        sequence_number: i64,
+    },
+    Sync {
+        timestamp: i64,
+    },
     Ping,
     Pong,
 }

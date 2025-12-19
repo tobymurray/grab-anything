@@ -1,0 +1,38 @@
+use leptos::prelude::*;
+use leptos_router::{
+    components::{Route, Router, Routes},
+    path,
+};
+
+use crate::{
+    components::{dashboard::Dashboard, item_list_view::ItemListView},
+    config::AppConfig,
+    db_service::DbService,
+    store::ItemStore,
+    sync_service::SyncService,
+};
+
+#[component]
+pub fn App() -> impl IntoView {
+    // Initialize services and store
+    let db = DbService::new();
+    let config = AppConfig::default();
+    let sync = SyncService::new();
+    let store = ItemStore::new(db, sync, config);
+
+    view! {
+        <Router>
+            <Routes fallback=|| "Page not found.">
+                <Route path=path!("/") view=move || view! { <Dashboard store=store /> } />
+                <Route path=path!("/list/:id") view=move || view! { <ListViewRoute store=store /> } />
+            </Routes>
+        </Router>
+    }
+}
+
+#[component]
+fn ListViewRoute(store: ItemStore) -> impl IntoView {
+    view! {
+        <ItemListView store=store />
+    }
+}

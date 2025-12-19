@@ -82,6 +82,7 @@ async fn main() -> anyhow::Result<()> {
             axum::routing::delete(handlers::delete_item),
         )
         .route("/api/lists", get(handlers::get_lists))
+        .route("/api/lists", post(handlers::create_list))
         .route("/api/sync", post(handlers::sync_mutations))
         .route("/api/ws", get(handlers::websocket_handler))
         // Health check

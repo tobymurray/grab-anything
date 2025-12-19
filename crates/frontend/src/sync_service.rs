@@ -7,6 +7,115 @@ use shared::{Item, ItemMutation};
 use uuid::Uuid;
 use web_sys::console;
 
+/// Categorized sync errors for proper handling and retry logic
+#[derive(Debug, Clone)]
+pub enum SyncError {
+    /// Network-level errors (no connection, timeout, DNS failure)
+    /// These are temporary and should be retried with backoff
+    Network(String),
+
+    /// HTTP 4xx errors indicating client mistakes
+    /// These are often permanent and need different handling
+    ClientError {
+        status: u16,
+        message: String,
+        /// Whether this error is retriable (e.g., 429 rate limit vs 400 bad request)
+        retriable: bool,
+    },
+
+    /// HTTP 5xx errors indicating server problems
+    /// These are temporary and should be retried
+    ServerError { status: u16, message: String },
+
+    /// JSON serialization/deserialization errors
+    /// Usually indicates version mismatch or corruption
+    SerializationError(String),
+
+    /// Foreign key constraint violations
+    /// Special case of ClientError that needs auto-fix logic
+    ForeignKeyViolation {
+        message: String,
+        missing_list_id: Option<Uuid>,
+    },
+}
+
+impl SyncError {
+    /// Returns true if this error should be retried
+    pub fn is_retriable(&self) -> bool {
+        match self {
+            SyncError::Network(_) => true,
+            SyncError::ClientError { retriable, .. } => *retriable,
+            SyncError::ServerError { .. } => true,
+            SyncError::SerializationError(_) => false,
+            // Foreign key violations are NOT retriable until we implement auto-fix (Step 6)
+            // They need manual intervention or the auto-fix logic to inject missing list mutations
+            SyncError::ForeignKeyViolation { .. } => false,
+        }
+    }
+
+    /// Returns a user-friendly error message
+    pub fn user_message(&self) -> String {
+        match self {
+            SyncError::Network(msg) => format!("Network error: {}", msg),
+            SyncError::ClientError { message, .. } => format!("Sync error: {}", message),
+            SyncError::ServerError { status, .. } => {
+                format!("Server error ({}). Please try again later.", status)
+            }
+            SyncError::SerializationError(msg) => {
+                format!("Data format error: {}. App may need updating.", msg)
+            }
+            SyncError::ForeignKeyViolation { message, .. } => {
+                format!("Sync conflict: {}", message)
+            }
+        }
+    }
+
+    /// Parse HTTP status and body into appropriate error type
+    fn from_http_error(status: u16, body: String) -> Self {
+        // Check for foreign key violation (list doesn't exist)
+        if status == 400 && body.contains("list") && body.contains("does not exist") {
+            // Try to extract list ID from error message
+            let missing_list_id = body
+                .split("list ")
+                .nth(1)
+                .and_then(|s| s.split_whitespace().next())
+                .and_then(|id_str| Uuid::parse_str(id_str).ok());
+
+            return SyncError::ForeignKeyViolation {
+                message: body,
+                missing_list_id,
+            };
+        }
+
+        match status {
+            400..=499 => {
+                // Most 4xx errors are not retriable
+                let retriable = matches!(status, 408 | 429); // Request Timeout, Too Many Requests
+                SyncError::ClientError {
+                    status,
+                    message: body,
+                    retriable,
+                }
+            }
+            500..=599 => SyncError::ServerError {
+                status,
+                message: body,
+            },
+            _ => SyncError::ClientError {
+                status,
+                message: body,
+                retriable: false,
+            },
+        }
+    }
+}
+
+impl std::fmt::Display for SyncError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.user_message())
+    }
+}
+
 #[derive(Debug, Serialize)]
 struct SyncRequestPayload {
     mutations: Vec<ItemMutation>,
@@ -49,8 +158,8 @@ pub enum SyncRequest {
 }
 
 pub enum SyncResponse {
-    Mutations(Vec<ItemMutation>),
-    AllItems(Vec<Item>),
+    Mutations(Result<Vec<ItemMutation>, SyncError>),
+    AllItems(Result<Vec<Item>, SyncError>),
 }
 
 #[derive(Clone, Copy)]
@@ -75,10 +184,12 @@ impl SyncService {
                         SyncRequest::GetAll => {
                             debug_log!("Fetching all items from server...");
 
-                            match fetch_all_items().await {
+                            let result = fetch_all_items().await;
+
+                            match &result {
                                 Ok(items) => {
                                     debug_log!(
-                                        "Successfully received {} items from server",
+                                        "✅ Successfully received {} items from server",
                                         items.len()
                                     );
                                     // Update last_sync_timestamp to now so subsequent syncs
@@ -86,33 +197,44 @@ impl SyncService {
                                     let now = shared::current_timestamp_ms();
                                     last_sync_timestamp.set(Some(now));
                                     debug_log!("Updated last_sync_timestamp to {}", now);
-
-                                    let _ = resp_tx.unbounded_send(SyncResponse::AllItems(items));
                                 }
                                 Err(e) => {
-                                    debug_log!("ERROR fetching items from server: {}", e);
+                                    debug_log!(
+                                        "❌ ERROR fetching items: {} (retriable: {})",
+                                        e,
+                                        e.is_retriable()
+                                    );
                                 }
                             }
+
+                            let _ = resp_tx.unbounded_send(SyncResponse::AllItems(result));
                         }
                         SyncRequest::Sync(mutations) => {
                             debug_log!("Syncing {} mutations to server...", mutations.len());
 
                             let last_sync = last_sync_timestamp.get_untracked();
+                            let result = sync_mutations(mutations, last_sync).await;
 
-                            match sync_mutations(mutations, last_sync).await {
+                            match &result {
                                 Ok((server_mutations, new_timestamp)) => {
                                     debug_log!(
-                                        "Received {} mutations from server",
+                                        "✅ Sync successful: received {} mutations from server",
                                         server_mutations.len()
                                     );
-                                    last_sync_timestamp.set(Some(new_timestamp));
-                                    let _ = resp_tx
-                                        .unbounded_send(SyncResponse::Mutations(server_mutations));
+                                    last_sync_timestamp.set(Some(*new_timestamp));
                                 }
                                 Err(e) => {
-                                    debug_log!("Sync failed: {}", e);
+                                    debug_log!(
+                                        "❌ Sync failed: {} (retriable: {})",
+                                        e,
+                                        e.is_retriable()
+                                    );
                                 }
                             }
+
+                            let _ = resp_tx.unbounded_send(SyncResponse::Mutations(
+                                result.map(|(mutations, _)| mutations),
+                            ));
                         }
                     }
                 }
@@ -125,15 +247,15 @@ impl SyncService {
         }
     }
 
-    pub fn fetch_all(&self, callback: impl FnOnce(Vec<Item>) + 'static) {
+    pub fn fetch_all(&self, callback: impl FnOnce(Result<Vec<Item>, SyncError>) + 'static) {
         self.sender.with_value(|tx| {
             let tx = tx.clone();
             spawn_local(async move {
                 let (resp_tx, mut resp_rx) = mpsc::unbounded();
                 let _ = tx.unbounded_send((SyncRequest::GetAll, resp_tx));
 
-                if let Some(SyncResponse::AllItems(items)) = resp_rx.next().await {
-                    callback(items);
+                if let Some(SyncResponse::AllItems(result)) = resp_rx.next().await {
+                    callback(result);
                 }
             });
         });
@@ -142,7 +264,7 @@ impl SyncService {
     pub fn sync(
         &self,
         mutations: Vec<ItemMutation>,
-        callback: impl FnOnce(Vec<ItemMutation>) + 'static,
+        callback: impl FnOnce(Result<Vec<ItemMutation>, SyncError>) + 'static,
     ) {
         self.sender.with_value(|tx| {
             let tx = tx.clone();
@@ -150,15 +272,15 @@ impl SyncService {
                 let (resp_tx, mut resp_rx) = mpsc::unbounded();
                 let _ = tx.unbounded_send((SyncRequest::Sync(mutations), resp_tx));
 
-                if let Some(SyncResponse::Mutations(mutations)) = resp_rx.next().await {
-                    callback(mutations);
+                if let Some(SyncResponse::Mutations(result)) = resp_rx.next().await {
+                    callback(result);
                 }
             });
         });
     }
 }
 
-async fn fetch_all_items() -> Result<Vec<Item>, String> {
+async fn fetch_all_items() -> Result<Vec<Item>, SyncError> {
     let config = FrontendConfig::get();
     let url = config.api_endpoint("items");
 
@@ -167,24 +289,27 @@ async fn fetch_all_items() -> Result<Vec<Item>, String> {
         .await
         .map_err(|e| {
             let error = format!(
-                "❌ Failed to fetch items from {}\nError: {:?}\n\
-                Make sure the backend is running at: {}",
+                "Failed to fetch items from {}: {:?}. Make sure the backend is running at: {}",
                 url, e, config.api_url
             );
             console::error_1(&error.clone().into());
-            error
+            SyncError::Network(error)
         })?;
 
     if !response.ok() {
-        let error = format!("HTTP error {}: {}", response.status(), url);
-        console::error_1(&error.clone().into());
-        return Err(error);
+        let status = response.status();
+        let body = response
+            .text()
+            .await
+            .unwrap_or_else(|_| format!("HTTP {}", status));
+        console::error_1(&format!("❌ HTTP error: {}", body).into());
+        return Err(SyncError::from_http_error(status, body));
     }
 
     let db_items: Vec<DbItem> = response
         .json()
         .await
-        .map_err(|e| format!("JSON parse error: {:?}", e))?;
+        .map_err(|e| SyncError::SerializationError(format!("JSON parse error: {:?}", e)))?;
 
     Ok(db_items.into_iter().map(Item::from).collect())
 }
@@ -192,7 +317,7 @@ async fn fetch_all_items() -> Result<Vec<Item>, String> {
 async fn sync_mutations(
     mutations: Vec<ItemMutation>,
     last_sync_timestamp: Option<i64>,
-) -> Result<(Vec<ItemMutation>, i64), String> {
+) -> Result<(Vec<ItemMutation>, i64), SyncError> {
     let config = FrontendConfig::get();
     let url = config.api_endpoint("sync");
 
@@ -204,30 +329,29 @@ async fn sync_mutations(
 
     let response = gloo_net::http::Request::post(&url)
         .json(&request)
-        .map_err(|e| format!("JSON serialize error: {:?}", e))?
+        .map_err(|e| SyncError::SerializationError(format!("JSON serialize error: {:?}", e)))?
         .send()
         .await
         .map_err(|e| {
             let error = format!(
-                "❌ Failed to sync with {}\nError: {:?}\n\
-                Make sure the backend is running at: {}",
+                "Failed to sync with {}: {:?}. Make sure the backend is running at: {}",
                 url, e, config.api_url
             );
             console::error_1(&error.clone().into());
-            error
+            SyncError::Network(error)
         })?;
 
     if !response.ok() {
         let status = response.status();
         let body = response.text().await.unwrap_or_default();
         debug_log!("❌ HTTP {} error: {}", status, body);
-        return Err(format!("HTTP error: {} - {}", status, body));
+        return Err(SyncError::from_http_error(status, body));
     }
 
     let sync_response: SyncResponsePayload = response
         .json()
         .await
-        .map_err(|e| format!("JSON parse error: {:?}", e))?;
+        .map_err(|e| SyncError::SerializationError(format!("JSON parse error: {:?}", e)))?;
 
     Ok((sync_response.mutations, sync_response.timestamp))
 }

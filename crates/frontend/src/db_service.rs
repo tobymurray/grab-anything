@@ -2,7 +2,7 @@ use futures::{StreamExt, channel::mpsc};
 use indexed_db::{Database, Error as DbError, Factory};
 use leptos::{logging::debug_log, task::spawn_local};
 use serde_wasm_bindgen;
-use shared::{Item, ItemMutation};
+use shared::{Item, ItemMutation, List};
 use uuid::Uuid;
 use web_sys::wasm_bindgen::JsValue;
 
@@ -19,6 +19,10 @@ pub enum DbRequest {
     LoadPendingMutations(mpsc::UnboundedSender<Vec<ItemMutation>>),
     /// Clear pending mutations after successful sync
     ClearPendingMutations,
+    /// Save lists to IndexedDB
+    SaveLists(Vec<List>),
+    /// Load lists from IndexedDB
+    LoadLists(mpsc::UnboundedSender<Vec<List>>),
 }
 
 #[derive(Clone)]
@@ -36,9 +40,9 @@ impl DbService {
 
             let factory = Factory::<()>::get().unwrap();
 
-            // Bump version to 3 to ensure schema is fresh with position field
+            // Bump version to 4 to add lists object store
             let db: Database<()> = factory
-                .open("database", 3, |evt| async move {
+                .open("database", 4, |evt| async move {
                     debug_log!(
                         "🔨 Database upgrade triggered (old version: {})",
                         evt.old_version()
@@ -46,7 +50,7 @@ impl DbService {
                     let db = evt.database();
 
                     // Delete old store if it exists
-                    if evt.old_version() > 0 {
+                    if evt.old_version() > 0 && evt.old_version() < 3 {
                         debug_log!("🗑️  Deleting old object store");
                         if db.object_store_names().iter().any(|name| name == "store") {
                             let _ = db.delete_object_store("store");
@@ -54,15 +58,30 @@ impl DbService {
                         }
                     }
 
-                    // Create items store
-                    debug_log!("✨ Creating new object store with 'id' key path");
-                    db.build_object_store("store").key_path("id").create()?;
-                    debug_log!("✅ Items store created");
+                    // Create items store if it doesn't exist
+                    if !db.object_store_names().iter().any(|name| name == "store") {
+                        debug_log!("✨ Creating items store with 'id' key path");
+                        db.build_object_store("store").key_path("id").create()?;
+                        debug_log!("✅ Items store created");
+                    }
 
-                    // Create pending mutations store (for offline sync)
-                    debug_log!("✨ Creating pending_mutations store");
-                    db.build_object_store("pending_mutations").create()?;
-                    debug_log!("✅ Pending mutations store created");
+                    // Create pending mutations store if it doesn't exist
+                    if !db
+                        .object_store_names()
+                        .iter()
+                        .any(|name| name == "pending_mutations")
+                    {
+                        debug_log!("✨ Creating pending_mutations store");
+                        db.build_object_store("pending_mutations").create()?;
+                        debug_log!("✅ Pending mutations store created");
+                    }
+
+                    // Create lists store if it doesn't exist
+                    if !db.object_store_names().iter().any(|name| name == "lists") {
+                        debug_log!("✨ Creating lists store with 'id' key path");
+                        db.build_object_store("lists").key_path("id").create()?;
+                        debug_log!("✅ Lists store created");
+                    }
 
                     Ok::<(), DbError<()>>(())
                 })
@@ -233,6 +252,79 @@ impl DbService {
                             })
                             .await;
                     }
+                    DbRequest::SaveLists(lists) => {
+                        debug_log!("💾 Saving {} lists to IndexedDB", lists.len());
+                        let _ = db
+                            .transaction(&["lists"])
+                            .rw()
+                            .run(|tx| async move {
+                                // Clear existing lists
+                                tx.object_store("lists")?.clear().await?;
+
+                                // Add all lists
+                                for list in lists {
+                                    let js_val = serde_wasm_bindgen::to_value(&list).unwrap();
+                                    tx.object_store("lists")?.add(&js_val).await?;
+                                }
+                                debug_log!("✅ Lists saved to IndexedDB");
+                                Ok::<(), DbError<()>>(())
+                            })
+                            .await;
+                    }
+                    DbRequest::LoadLists(resp_tx) => {
+                        debug_log!("🔍 LoadLists request received");
+                        match db
+                            .transaction(&["lists"])
+                            .run(|tx| async move {
+                                debug_log!("📖 Loading lists from IndexedDB...");
+
+                                let entries = tx
+                                    .object_store("lists")?
+                                    .get_all(None)
+                                    .await
+                                    .unwrap_or_default();
+
+                                debug_log!("📦 Raw list entries count: {}", entries.len());
+
+                                let lists: Vec<List> = entries
+                                    .into_iter()
+                                    .filter_map(|v| {
+                                        match serde_wasm_bindgen::from_value::<List>(v.clone()) {
+                                            Ok(list) => {
+                                                debug_log!(
+                                                    "✅ Loaded list: {} (pos: {})",
+                                                    list.name,
+                                                    list.position
+                                                );
+                                                Some(list)
+                                            }
+                                            Err(e) => {
+                                                debug_log!(
+                                                    "❌ Failed to deserialize list: {:?}",
+                                                    e
+                                                );
+                                                None
+                                            }
+                                        }
+                                    })
+                                    .collect();
+
+                                debug_log!("📊 Total lists successfully loaded: {}", lists.len());
+                                Ok::<Vec<List>, DbError<()>>(lists)
+                            })
+                            .await
+                        {
+                            Ok(lists) => {
+                                debug_log!("✅ Sending {} lists to callback", lists.len());
+                                let _ = resp_tx.unbounded_send(lists);
+                            }
+                            Err(e) => {
+                                debug_log!("❌ ERROR loading lists from IndexedDB: {:?}", e);
+                                // Send empty list so callback still fires
+                                let _ = resp_tx.unbounded_send(Vec::new());
+                            }
+                        }
+                    }
                 }
             }
         });
@@ -297,6 +389,26 @@ impl DbService {
         let tx = self.sender.clone();
         spawn_local(async move {
             let _ = tx.unbounded_send(DbRequest::ClearPendingMutations);
+        });
+    }
+
+    /// Save lists to IndexedDB
+    pub fn save_lists(&self, lists: Vec<List>) {
+        let tx = self.sender.clone();
+        spawn_local(async move {
+            let _ = tx.unbounded_send(DbRequest::SaveLists(lists));
+        });
+    }
+
+    /// Load lists from IndexedDB
+    pub fn load_lists(&self, callback: impl FnOnce(Vec<List>) + 'static) {
+        let tx = self.sender.clone();
+        spawn_local(async move {
+            let (resp_tx, mut resp_rx) = mpsc::unbounded();
+            let _ = tx.unbounded_send(DbRequest::LoadLists(resp_tx));
+            if let Some(lists) = resp_rx.next().await {
+                callback(lists);
+            }
         });
     }
 }

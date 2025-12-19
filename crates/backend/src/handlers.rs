@@ -8,13 +8,14 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use futures::{sink::SinkExt, stream::StreamExt};
-use shared::ItemMutation;
+use shared::{ItemMutation, Mutation};
 use tracing::{debug, error, info, warn};
 use uuid::Uuid;
 
 use crate::{
     models::{
-        CreateItemRequest, DbItem, DbList, SyncRequest, SyncResponse, UpdateItemRequest, WsMessage,
+        CreateItemRequest, CreateListRequest, DbItem, DbList, SyncRequest, SyncResponse,
+        UpdateItemRequest, WsMessage,
     },
     state::AppState,
 };
@@ -60,6 +61,32 @@ pub async fn get_lists(State(state): State<AppState>) -> Result<Json<Vec<DbList>
     Ok(Json(lists))
 }
 
+/// POST /api/lists - Create a new list
+pub async fn create_list(
+    State(state): State<AppState>,
+    Json(req): Json<CreateListRequest>,
+) -> Result<Json<DbList>, ApiError> {
+    // Check if list already exists (idempotency)
+    if let Some(existing) = state.db.get_list(req.id).await? {
+        tracing::debug!(list_id = %req.id, "List already exists, returning existing");
+        return Ok(Json(existing));
+    }
+
+    let list = DbList {
+        id: req.id,
+        name: req.name,
+        created_at: chrono::Utc::now().timestamp_millis(),
+        updated_at: chrono::Utc::now().timestamp_millis(),
+        position: req.position,
+        is_default: req.is_default,
+    };
+
+    state.db.create_list(&list).await?;
+    tracing::info!(list_id = %list.id, name = %list.name, "Created list");
+
+    Ok(Json(list))
+}
+
 /// POST /api/items - Create a new item
 pub async fn create_item(
     State(state): State<AppState>,
@@ -78,7 +105,7 @@ pub async fn create_item(
     // Log mutation and broadcast
     let mutation = ItemMutation::Add(item.to_item());
     state.db.log_mutation(&mutation, None).await?;
-    state.broadcast_mutation(mutation);
+    state.broadcast_legacy_mutation(mutation);
 
     Ok(Json(item))
 }
@@ -133,7 +160,7 @@ pub async fn update_item(
     // Log and broadcast mutations
     for mutation in mutations {
         state.db.log_mutation(&mutation, None).await?;
-        state.broadcast_mutation(mutation);
+        state.broadcast_legacy_mutation(mutation);
     }
 
     Ok(Json(item))
@@ -149,7 +176,7 @@ pub async fn delete_item(
     // Log mutation and broadcast
     let mutation = ItemMutation::Delete(id);
     state.db.log_mutation(&mutation, None).await?;
-    state.broadcast_mutation(mutation);
+    state.broadcast_legacy_mutation(mutation);
 
     Ok(StatusCode::NO_CONTENT)
 }
@@ -159,14 +186,51 @@ pub async fn sync_mutations(
     State(state): State<AppState>,
     Json(req): Json<SyncRequest>,
 ) -> Result<Json<SyncResponse>, ApiError> {
+    tracing::info!("📥 Sync request with {} mutations", req.mutations.len());
+
     // Apply client mutations to server with Last-Write-Wins conflict resolution
-    for mutation in &req.mutations {
+    for (idx, mutation) in req.mutations.iter().enumerate() {
+        tracing::debug!(
+            "Processing mutation {}/{}: {:?}",
+            idx + 1,
+            req.mutations.len(),
+            mutation
+        );
+
         let applied = match mutation {
             ItemMutation::Add(item) => {
+                tracing::info!(
+                    "Attempting to add item: id={}, list_id={}, title={}",
+                    item.id,
+                    item.list_id,
+                    item.title
+                );
+
                 let db_item = DbItem::from_item(item.clone());
                 // Check if item already exists to avoid conflicts
                 if state.db.get_item(item.id).await?.is_none() {
-                    state.db.create_item(&db_item).await?;
+                    // Check if the list exists
+                    match state.db.get_list(item.list_id).await {
+                        Ok(Some(_)) => {
+                            // List exists, proceed
+                            state.db.create_item(&db_item).await?;
+                        }
+                        Ok(None) => {
+                            tracing::error!(
+                                "❌ FOREIGN KEY ERROR: Item {} references non-existent list {}",
+                                item.id,
+                                item.list_id
+                            );
+                            return Err(ApiError::BadRequest(format!(
+                                "Cannot add item: list {} does not exist. Lists must be synced before items.",
+                                item.list_id
+                            )));
+                        }
+                        Err(e) => {
+                            tracing::error!("❌ Database error checking list existence: {}", e);
+                            return Err(ApiError::from(e));
+                        }
+                    }
                     tracing::info!(
                         item_id = %item.id,
                         title = %item.title,
@@ -318,7 +382,7 @@ pub async fn sync_mutations(
                 .db
                 .log_mutation(mutation, req.device_id.clone())
                 .await?;
-            state.broadcast_mutation(mutation.clone());
+            state.broadcast_legacy_mutation(mutation.clone());
         }
     }
 
@@ -347,6 +411,7 @@ pub async fn websocket_handler(ws: WebSocketUpgrade, State(state): State<AppStat
 async fn handle_websocket(socket: WebSocket, state: AppState) {
     let (mut sender, mut receiver) = socket.split();
     let mut mutation_rx = state.subscribe_mutations();
+    let mut legacy_mutation_rx = state.subscribe_legacy_mutations();
 
     // Create channel for sending messages back from recv task
     let (response_tx, mut response_rx) = tokio::sync::mpsc::unbounded_channel::<Message>();
@@ -357,12 +422,30 @@ async fn handle_websocket(socket: WebSocket, state: AppState) {
     let mut send_task = tokio::spawn(async move {
         loop {
             tokio::select! {
-                // Forward broadcast mutations to client
+                // Forward unified mutations to client
                 Ok(mutation) = mutation_rx.recv() => {
+                    // For now, broadcast with dummy metadata
+                    // TODO: Store actual metadata when mutations are created
+                    let msg = WsMessage::UnifiedMutation {
+                        mutation,
+                        timestamp: shared::current_timestamp_ms(),
+                        device_id: "server".to_string(),
+                        sequence_number: 0,
+                    };
+                    if let Ok(json) = serde_json::to_string(&msg)
+                        && sender.send(Message::Text(json.into())).await.is_err()
+                    {
+                        break;
+                    }
+                }
+                // Forward legacy mutations to client (backward compatibility)
+                Ok(mutation) = legacy_mutation_rx.recv() => {
                     let msg = WsMessage::Mutation { mutation };
-                    if let Ok(json) = serde_json::to_string(&msg) &&  sender.send(Message::Text(json.into())).await.is_err() {
-                            break;
-                        }
+                    if let Ok(json) = serde_json::to_string(&msg)
+                        && sender.send(Message::Text(json.into())).await.is_err()
+                    {
+                        break;
+                    }
                 }
                 // Send responses (like pong)
                 Some(msg) = response_rx.recv() => {
@@ -391,18 +474,46 @@ async fn handle_websocket(socket: WebSocket, state: AppState) {
                                     let _ = response_tx.send(Message::Text(json.into()));
                                 }
                             }
-                            WsMessage::Mutation { mutation } => {
-                                debug!("Received WebSocket message: {:?}", text);
+                            WsMessage::UnifiedMutation {
+                                mutation,
+                                timestamp,
+                                device_id,
+                                sequence_number,
+                            } => {
+                                debug!("Received unified mutation: {:?}", mutation.mutation_type());
 
-                                // Process client mutation
-                                match process_client_mutation(&recv_state, &mutation).await {
+                                // Process unified mutation
+                                match process_unified_mutation(
+                                    &recv_state,
+                                    &mutation,
+                                    timestamp,
+                                    &device_id,
+                                    sequence_number,
+                                )
+                                .await
+                                {
                                     Ok(_) => {
-                                        // Only broadcast if mutation was successfully applied
+                                        // Broadcast to other clients
                                         recv_state.broadcast_mutation(mutation);
                                     }
                                     Err(e) => {
                                         // Don't broadcast mutations that failed to apply
-                                        warn!("Rejected client mutation: {}", e);
+                                        warn!("Rejected unified mutation: {}", e);
+                                    }
+                                }
+                            }
+                            WsMessage::Mutation { mutation } => {
+                                debug!("Received legacy mutation: {:?}", mutation);
+
+                                // Process legacy client mutation
+                                match process_client_mutation(&recv_state, &mutation).await {
+                                    Ok(_) => {
+                                        // Only broadcast if mutation was successfully applied
+                                        recv_state.broadcast_legacy_mutation(mutation);
+                                    }
+                                    Err(e) => {
+                                        // Don't broadcast mutations that failed to apply
+                                        warn!("Rejected legacy client mutation: {}", e);
                                     }
                                 }
                             }
@@ -429,7 +540,46 @@ async fn handle_websocket(socket: WebSocket, state: AppState) {
     info!("WebSocket client disconnected");
 }
 
-/// Process a mutation received from a WebSocket client
+/// Process a unified mutation received from a WebSocket client
+/// Uses the unified mutation system with proper logging, tombstone checking, and cascade deletes
+async fn process_unified_mutation(
+    state: &AppState,
+    mutation: &Mutation,
+    timestamp: i64,
+    device_id: &str,
+    sequence_number: i64,
+) -> anyhow::Result<()> {
+    tracing::info!(
+        mutation_type = mutation.mutation_type(),
+        target_id = %mutation.target_id(),
+        timestamp,
+        device_id,
+        sequence_number,
+        source = "websocket",
+        "Processing unified mutation"
+    );
+
+    // Use the unified apply_mutation method which handles:
+    // - Tombstone checking (prevents resurrection of deleted lists)
+    // - Cascade deletes (via ON DELETE CASCADE)
+    // - Idempotent application (INSERT OR IGNORE, duplicate checks)
+    // - Mutation logging (audit trail)
+    state
+        .db
+        .apply_mutation(mutation, timestamp, device_id, sequence_number)
+        .await?;
+
+    tracing::info!(
+        mutation_type = mutation.mutation_type(),
+        target_id = %mutation.target_id(),
+        source = "websocket",
+        "✅ Applied unified mutation"
+    );
+
+    Ok(())
+}
+
+/// Process a mutation received from a WebSocket client (legacy ItemMutation)
 async fn process_client_mutation(state: &AppState, mutation: &ItemMutation) -> anyhow::Result<()> {
     let applied = match mutation {
         ItemMutation::Add(item) => {

@@ -3,14 +3,35 @@ use futures::{FutureExt, SinkExt, StreamExt, channel::mpsc, select};
 use gloo_net::websocket::{Message, futures::WebSocket};
 use leptos::{logging::debug_log, prelude::*};
 use serde::{Deserialize, Serialize};
-use shared::ItemMutation;
+use shared::{ItemMutation, Mutation};
+
+/// Mutation with metadata for sending over WebSocket
+#[derive(Debug, Clone)]
+pub struct MutationWithMetadata {
+    pub mutation: Mutation,
+    pub timestamp: i64,
+    pub device_id: String,
+    pub sequence_number: i64,
+}
 
 /// WebSocket message types (must match backend)
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type")]
 pub enum WsMessage {
-    Mutation { mutation: ItemMutation },
-    Sync { timestamp: i64 },
+    /// Legacy ItemMutation (for backward compatibility)
+    Mutation {
+        mutation: ItemMutation,
+    },
+    /// Unified mutation with metadata
+    UnifiedMutation {
+        mutation: Mutation,
+        timestamp: i64,
+        device_id: String,
+        sequence_number: i64,
+    },
+    Sync {
+        timestamp: i64,
+    },
     Ping,
     Pong,
 }
@@ -19,19 +40,25 @@ pub enum WsMessage {
 #[derive(Clone, Copy)]
 pub struct WebSocketService {
     connected: RwSignal<bool>,
-    sender: StoredValue<mpsc::UnboundedSender<ItemMutation>>,
+    sender: StoredValue<mpsc::UnboundedSender<MutationWithMetadata>>,
 }
 
 impl WebSocketService {
-    pub fn new(on_mutation: impl Fn(ItemMutation) + 'static + Clone) -> Self {
+    /// Create a new WebSocket service
+    /// on_mutation: callback for when a mutation is received from the server
+    /// on_unified_mutation: callback for when a unified mutation is received from the server
+    pub fn new(
+        on_mutation: impl Fn(ItemMutation) + 'static + Clone,
+        on_unified_mutation: impl Fn(Mutation) + 'static + Clone,
+    ) -> Self {
         let connected = RwSignal::new(false);
-        let (tx, rx) = mpsc::unbounded::<ItemMutation>();
+        let (tx, rx) = mpsc::unbounded::<MutationWithMetadata>();
         let sender = StoredValue::new(tx);
 
         let service = Self { connected, sender };
 
         // Start connection in background
-        service.connect(on_mutation, rx);
+        service.connect(on_mutation, on_unified_mutation, rx);
 
         service
     }
@@ -45,7 +72,8 @@ impl WebSocketService {
     fn connect(
         &self,
         on_mutation: impl Fn(ItemMutation) + 'static + Clone,
-        mutation_rx: mpsc::UnboundedReceiver<ItemMutation>,
+        on_unified_mutation: impl Fn(Mutation) + 'static + Clone,
+        mutation_rx: mpsc::UnboundedReceiver<MutationWithMetadata>,
     ) {
         let connected = self.connected;
         let sender = self.sender;
@@ -56,7 +84,15 @@ impl WebSocketService {
             loop {
                 debug_log!("🔌 Attempting WebSocket connection...");
 
-                match Self::connect_impl(connected, on_mutation.clone(), &mut rx, sender).await {
+                match Self::connect_impl(
+                    connected,
+                    on_mutation.clone(),
+                    on_unified_mutation.clone(),
+                    &mut rx,
+                    sender,
+                )
+                .await
+                {
                     Ok(_) => {
                         debug_log!("✅ WebSocket session completed");
                     }
@@ -76,8 +112,9 @@ impl WebSocketService {
     async fn connect_impl(
         connected: RwSignal<bool>,
         on_mutation: impl Fn(ItemMutation) + 'static,
-        mutation_rx: &mut mpsc::UnboundedReceiver<ItemMutation>,
-        _sender: StoredValue<mpsc::UnboundedSender<ItemMutation>>,
+        on_unified_mutation: impl Fn(Mutation) + 'static,
+        mutation_rx: &mut mpsc::UnboundedReceiver<MutationWithMetadata>,
+        _sender: StoredValue<mpsc::UnboundedSender<MutationWithMetadata>>,
     ) -> Result<(), String> {
         // Get WebSocket URL from configuration
         let config = FrontendConfig::get();
@@ -120,9 +157,16 @@ impl WebSocketService {
                             debug_log!("📥 WS received: {}", text);
                             if let Ok(ws_msg) = serde_json::from_str::<WsMessage>(&text) {
                                 match ws_msg {
+                                    WsMessage::UnifiedMutation { mutation, .. } => {
+                                        debug_log!(
+                                            "📥 Applying unified mutation from WebSocket: {:?}",
+                                            mutation.mutation_type()
+                                        );
+                                        on_unified_mutation(mutation);
+                                    }
                                     WsMessage::Mutation { mutation } => {
                                         debug_log!(
-                                            "📥 Applying mutation from WebSocket: {:?}", mutation
+                                            "📥 Applying legacy mutation from WebSocket: {:?}", mutation
                                         );
                                         on_mutation(mutation);
                                     }
@@ -149,17 +193,32 @@ impl WebSocketService {
                     }
                 }
                 // Send outgoing mutations to server
-                mutation = mutation_rx.next().fuse() => {
-                    if let Some(mutation) = mutation {
-                        debug_log!("📤 Got mutation from channel: {:?}", mutation);
-                        let msg = WsMessage::Mutation { mutation };
+                mutation_with_metadata = mutation_rx.next().fuse() => {
+                    if let Some(MutationWithMetadata {
+                        mutation,
+                        timestamp,
+                        device_id,
+                        sequence_number,
+                    }) = mutation_with_metadata
+                    {
+                        debug_log!(
+                            "📤 Got unified mutation from channel: {} (seq: {})",
+                            mutation.mutation_type(),
+                            sequence_number
+                        );
+                        let msg = WsMessage::UnifiedMutation {
+                            mutation,
+                            timestamp,
+                            device_id,
+                            sequence_number,
+                        };
                         match serde_json::to_string(&msg) {
                             Ok(json) => {
                                 debug_log!("📤 Serialized to JSON: {}", json);
                                 debug_log!("📤 About to send...");
                                 match write.send(Message::Text(json)).await {
                                     Ok(_) => {
-                                        debug_log!("✅ Mutation sent successfully via WebSocket!");
+                                        debug_log!("✅ Unified mutation sent successfully via WebSocket!");
                                     }
                                     Err(e) => {
                                         debug_log!("❌ WebSocket send error: {:?}", e);
@@ -186,10 +245,21 @@ impl WebSocketService {
         Err("WebSocket connection closed".to_string())
     }
 
-    /// Send a mutation to the server
-    pub fn send_mutation(&self, mutation: ItemMutation) {
+    /// Send a unified mutation to the server with metadata
+    pub fn send_mutation(
+        &self,
+        mutation: Mutation,
+        timestamp: i64,
+        device_id: String,
+        sequence_number: i64,
+    ) {
         self.sender.with_value(|tx| {
-            let _ = tx.unbounded_send(mutation);
+            let _ = tx.unbounded_send(MutationWithMetadata {
+                mutation,
+                timestamp,
+                device_id,
+                sequence_number,
+            });
         });
     }
 }
