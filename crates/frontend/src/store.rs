@@ -19,10 +19,12 @@ pub struct ItemStore {
     db: StoredValue<DbService>,
     sync: SyncService,
     ws: WebSocketService,
-    pending_mutations: RwSignal<Vec<ItemMutation>>,
+    /// Pending mutations to sync (unified: lists + items)
+    /// Sorted by dependency before syncing (lists first, then items)
+    pending_mutations: RwSignal<Vec<Mutation>>,
     /// Mutations that failed permanently (non-retriable errors)
     /// These need user intervention or special handling
-    failed_mutations: RwSignal<Vec<(ItemMutation, SyncError)>>,
+    failed_mutations: RwSignal<Vec<(Mutation, SyncError)>>,
     config: AppConfig,
     network_online: RwSignal<bool>,
     current_list_id: RwSignal<Uuid>,
@@ -69,9 +71,11 @@ impl ItemStore {
                     });
 
                     // Remove from pending queue (mutation confirmed by server)
+                    // Convert legacy ItemMutation to unified Mutation for comparison
+                    let unified_mutation = Self::item_mutation_to_unified(&mutation);
                     pending_mutations.update(|pending| {
                         let original_len = pending.len();
-                        pending.retain(|m| !Self::mutations_equal(m, &mutation));
+                        pending.retain(|m| !Self::mutations_equal(m, &unified_mutation));
                         let removed = original_len - pending.len();
                         if removed > 0 {
                             debug_log!(
@@ -427,7 +431,25 @@ impl ItemStore {
             }
         });
 
-        // STEP 3: Send to server (100% optional - works offline)
+        // STEP 3: Queue for sync (ALWAYS - whether WS connected or not)
+        // This ensures offline mutations are synced via HTTP fallback
+        self.pending_mutations.update(|pending| {
+            // Deduplicate: remove any existing mutation for the same target
+            pending.retain(|m| !Self::mutations_equal(m, &mutation));
+
+            // Add new mutation to queue
+            pending.push(mutation.clone());
+
+            debug_log!("📝 Queued mutation (pending: {})", pending.len());
+
+            // Persist queue to IndexedDB (survive browser reload)
+            self.db.with_value(|db| {
+                db.save_pending_mutations(pending.clone());
+            });
+        });
+
+        // STEP 4: Send via WebSocket if connected (instant sync)
+        // When server confirms, mutation will be removed from queue
         if self.ws.is_connected() {
             // Get current timestamp and sequence number
             let timestamp = shared::current_timestamp_ms();
@@ -445,16 +467,15 @@ impl ItemStore {
             debug_log!("📤 Sent mutation via WebSocket (seq: {})", seq);
         } else {
             debug_log!(
-                "⚠️  WebSocket disconnected - mutation saved locally, will sync when online"
+                "⚠️  WebSocket disconnected - mutation queued for HTTP sync (pending: {})",
+                self.pending_mutations.with_untracked(|p| p.len())
             );
-            // TODO: Add to pending queue for HTTP sync
-            // For now, mutation is safely stored in IndexedDB
-            // and will be available when user returns
         }
     }
 
     /// Apply a legacy ItemMutation - for backward compatibility
     /// This method maintains the same local-first guarantees as apply_unified_mutation
+    /// Internally converts to unified Mutation format for the queue
     pub fn apply_mutation(&self, mutation: ItemMutation) {
         debug_log!("🔧 Applying local mutation: {:?}", mutation);
 
@@ -487,9 +508,12 @@ impl ItemStore {
             }
         });
 
+        // Convert ItemMutation to unified Mutation format
+        let unified_mutation = Self::item_mutation_to_unified(&mutation);
+
         // ALWAYS queue mutation (will be removed when server confirms)
         self.pending_mutations.update(|pending| {
-            pending.push(mutation.clone());
+            pending.push(unified_mutation);
             debug_log!("📝 Queued mutation (pending: {})", pending.len());
             // Persist queue to survive browser reload
             self.db.with_value(|db| {
@@ -503,21 +527,71 @@ impl ItemStore {
         debug_log!("⚠️  Using legacy mutation system - consider migrating to unified mutations");
     }
 
+    /// Convert ItemMutation to unified Mutation format
+    fn item_mutation_to_unified(mutation: &ItemMutation) -> Mutation {
+        match mutation {
+            ItemMutation::Add(item) => Mutation::ItemAdd(item.clone()),
+            ItemMutation::UpdateTitle { id, title, .. } => Mutation::ItemUpdateTitle {
+                id: *id,
+                title: title.clone(),
+            },
+            ItemMutation::SetComplete { id, completed, .. } => Mutation::ItemSetComplete {
+                id: *id,
+                completed: *completed,
+            },
+            ItemMutation::UpdatePosition { id, position, .. } => Mutation::ItemUpdatePosition {
+                id: *id,
+                position: *position,
+            },
+            ItemMutation::Delete(id) => Mutation::ItemDelete(*id),
+        }
+    }
+
     /// Apply mutations from server (don't add to pending)
-    fn apply_server_mutations(&self, mutations: Vec<ItemMutation>) {
+    fn apply_server_mutations(&self, mutations: Vec<Mutation>) {
         if mutations.is_empty() {
             return;
         }
 
         debug_log!("🔄 Received {} mutations from server", mutations.len());
 
-        // Group mutations by item ID to keep only the latest position update per item
-        let mut latest_mutations: std::collections::HashMap<Option<uuid::Uuid>, ItemMutation> =
-            std::collections::HashMap::new();
+        // Separate list and item mutations
+        let mut list_mutations = Vec::new();
+        let mut item_mutations = Vec::new();
 
         for mutation in mutations {
             match &mutation {
-                ItemMutation::Add(item) => {
+                Mutation::ListAdd(_)
+                | Mutation::ListUpdateName { .. }
+                | Mutation::ListUpdatePosition { .. }
+                | Mutation::ListDelete(_) => {
+                    list_mutations.push(mutation);
+                }
+                Mutation::ItemAdd(_)
+                | Mutation::ItemUpdateTitle { .. }
+                | Mutation::ItemSetComplete { .. }
+                | Mutation::ItemUpdatePosition { .. }
+                | Mutation::ItemDelete(_) => {
+                    item_mutations.push(mutation);
+                }
+            }
+        }
+
+        // Apply list mutations first
+        for mutation in list_mutations {
+            debug_log!("  Applying list mutation: {:?}", mutation);
+            self.lists.update(|lists| {
+                mutation.apply_to_lists(lists);
+            });
+        }
+
+        // Group item mutations by item ID to keep only the latest position update per item
+        let mut latest_mutations: std::collections::HashMap<Option<uuid::Uuid>, Mutation> =
+            std::collections::HashMap::new();
+
+        for mutation in item_mutations {
+            match &mutation {
+                Mutation::ItemAdd(item) => {
                     // Only apply if item doesn't exist
                     let exists = self
                         .items
@@ -530,7 +604,7 @@ impl ItemStore {
                         debug_log!("  ⏭️  Item already exists: {}", item.title);
                     }
                 }
-                ItemMutation::UpdatePosition { id, .. } => {
+                Mutation::ItemUpdatePosition { id, .. } => {
                     // Keep only the latest position update for each item
                     latest_mutations.insert(Some(*id), mutation);
                 }
@@ -540,25 +614,28 @@ impl ItemStore {
             }
         }
 
-        debug_log!("  Applying {} unique mutations", latest_mutations.len());
+        debug_log!(
+            "  Applying {} unique item mutations",
+            latest_mutations.len()
+        );
 
-        // Apply the deduplicated mutations
+        // Apply the deduplicated item mutations
         for (_key, mutation) in latest_mutations {
             debug_log!("  Applying: {:?}", mutation);
 
             // Apply to local state (use tracked update to notify UI)
             self.items.update(|items| {
-                mutation.apply(items);
+                mutation.apply_to_items(items);
             });
 
             // Persist to database
             self.db.with_value(|db| match &mutation {
-                ItemMutation::Add(item) => {
+                Mutation::ItemAdd(item) => {
                     db.add(item.clone());
                 }
-                ItemMutation::UpdateTitle { id, .. }
-                | ItemMutation::SetComplete { id, .. }
-                | ItemMutation::UpdatePosition { id, .. } => {
+                Mutation::ItemUpdateTitle { id, .. }
+                | Mutation::ItemSetComplete { id, .. }
+                | Mutation::ItemUpdatePosition { id, .. } => {
                     if let Some(item) = self
                         .items
                         .with_untracked(|items| items.iter().find(|i| i.id == *id).cloned())
@@ -566,9 +643,10 @@ impl ItemStore {
                         db.update(item);
                     }
                 }
-                ItemMutation::Delete(id) => {
+                Mutation::ItemDelete(id) => {
                     db.delete(*id);
                 }
+                _ => {} // List mutations don't persist to items DB
             });
         }
 
@@ -629,9 +707,13 @@ impl ItemStore {
             return;
         }
 
-        let pending = self.pending_mutations.get_untracked();
+        let mut pending = self.pending_mutations.get_untracked();
         if !pending.is_empty() {
             debug_log!("🔄 Immediate sync: {} pending mutations", pending.len());
+
+            // Sort mutations by dependency to ensure lists sync before items
+            Self::sort_mutations_by_dependency(&mut pending);
+            debug_log!("📋 Sorted mutations by dependency (lists first)");
 
             let sync = self.sync;
             let store_copy = *self;
@@ -709,11 +791,14 @@ impl ItemStore {
                 }
 
                 // Get pending mutations (don't clear yet - wait for confirmation)
-                let mutations = pending_mutations.with_untracked(|p| p.clone());
+                let mut mutations = pending_mutations.with_untracked(|p| p.clone());
 
                 if !mutations.is_empty() {
+                    // Sort mutations by dependency to ensure lists sync before items
+                    Self::sort_mutations_by_dependency(&mut mutations);
+
                     debug_log!(
-                        "📤 Syncing {} mutations to server via HTTP",
+                        "📤 Syncing {} mutations to server via HTTP (dependency-ordered)",
                         mutations.len()
                     );
 
@@ -786,7 +871,7 @@ impl ItemStore {
     }
 
     /// Get the failed mutations queue (for displaying errors to user)
-    pub fn failed_mutations(&self) -> RwSignal<Vec<(ItemMutation, SyncError)>> {
+    pub fn failed_mutations(&self) -> RwSignal<Vec<(Mutation, SyncError)>> {
         self.failed_mutations
     }
 
@@ -965,7 +1050,7 @@ impl ItemStore {
         let list = List::new(name, next_position, false);
         let list_id = list.id;
 
-        // Apply mutation locally
+        // Apply mutation locally (optimistic update)
         self.lists.update(|lists| {
             lists.push(list.clone());
             lists.sort_by(|a, b| a.position.partial_cmp(&b.position).unwrap());
@@ -980,65 +1065,19 @@ impl ItemStore {
 
         debug_log!("Created list: {} (id: {})", list.name, list_id);
 
-        // Send to backend if sync is enabled
-        if self.config.enable_server_sync.get_untracked() {
-            let api_url = crate::app_config::FrontendConfig::get().api_url;
-            let list_for_request = list.clone();
+        // Add to mutation queue for syncing (NEW: unified approach)
+        // This ensures lists sync before items via dependency ordering
+        self.pending_mutations.update(|pending| {
+            pending.push(Mutation::ListAdd(list.clone()));
+            debug_log!("📝 Queued ListAdd mutation (pending: {})", pending.len());
 
-            leptos::task::spawn_local(async move {
-                use gloo_net::http::Request;
-                use serde::Serialize;
-
-                #[derive(Serialize)]
-                struct CreateListRequest {
-                    id: Uuid,
-                    name: String,
-                    position: f64,
-                    is_default: bool,
-                }
-
-                let request_body = CreateListRequest {
-                    id: list_for_request.id,
-                    name: list_for_request.name.clone(),
-                    position: list_for_request.position,
-                    is_default: list_for_request.is_default,
-                };
-
-                let url = format!("{}/api/lists", api_url);
-                debug_log!("📤 Sending list to backend: POST {}", url);
-
-                match Request::post(&url).json(&request_body) {
-                    Ok(request) => match request.send().await {
-                        Ok(response) => {
-                            if response.ok() {
-                                debug_log!(
-                                    "✅ List created on backend: {} ({})",
-                                    list_for_request.name,
-                                    list_for_request.id
-                                );
-                            } else {
-                                debug_log!(
-                                    "⚠️ Backend returned error creating list: {} - {}",
-                                    response.status(),
-                                    response.status_text()
-                                );
-                            }
-                        }
-                        Err(e) => {
-                            debug_log!(
-                                "⚠️ Failed to send list to backend (offline?): {}. List saved locally.",
-                                e
-                            );
-                        }
-                    },
-                    Err(e) => {
-                        debug_log!("⚠️ Failed to create request: {}", e);
-                    }
-                }
+            // Persist queue to survive browser reload
+            self.db.with_value(|db| {
+                db.save_pending_mutations(pending.clone());
             });
-        } else {
-            debug_log!("⏸️ Server sync disabled, list only saved locally");
-        }
+        });
+
+        debug_log!("📋 List will sync via mutation queue (dependency-ordered)");
     }
 
     /// Delete a list (cannot delete default list)
@@ -1086,13 +1125,19 @@ impl ItemStore {
         self.pending_mutations.update(|mutations| {
             mutations.retain(|mutation| {
                 match mutation {
-                    // For Add mutations, check the item's list_id directly
-                    ItemMutation::Add(item) => item.list_id != list_id,
+                    // Remove list mutations for this list
+                    Mutation::ListAdd(list) => list.id != list_id,
+                    Mutation::ListUpdateName { id, .. } => *id != list_id,
+                    Mutation::ListUpdatePosition { id, .. } => *id != list_id,
+                    Mutation::ListDelete(id) => *id != list_id,
 
-                    // For update mutations, find the item and check its list_id
-                    ItemMutation::UpdateTitle { id, .. }
-                    | ItemMutation::SetComplete { id, .. }
-                    | ItemMutation::UpdatePosition { id, .. } => {
+                    // For item Add mutations, check the item's list_id directly
+                    Mutation::ItemAdd(item) => item.list_id != list_id,
+
+                    // For item update mutations, find the item and check its list_id
+                    Mutation::ItemUpdateTitle { id, .. }
+                    | Mutation::ItemSetComplete { id, .. }
+                    | Mutation::ItemUpdatePosition { id, .. } => {
                         items_snapshot
                             .iter()
                             .find(|item| item.id == *id)
@@ -1102,7 +1147,7 @@ impl ItemStore {
 
                     // For delete mutations, we can't determine the list_id
                     // Conservative approach: keep them (backend will handle gracefully)
-                    ItemMutation::Delete(_) => true,
+                    Mutation::ItemDelete(_) => true,
                 }
             });
         });
@@ -1134,19 +1179,67 @@ impl ItemStore {
             self.current_list_id.set(default_list);
         }
 
-        // TODO: Send Mutation::ListDelete to backend via WebSocket/HTTP
+        // Add ListDelete mutation to queue for syncing
+        self.pending_mutations.update(|pending| {
+            pending.push(Mutation::ListDelete(list_id));
+            debug_log!("📝 Queued ListDelete mutation (pending: {})", pending.len());
+
+            // Persist queue to survive browser reload
+            self.db.with_value(|db| {
+                db.save_pending_mutations(pending.clone());
+            });
+        });
+
         debug_log!("Deleted list: {}", list_id);
     }
 
+    /// Sort mutations by dependency to ensure lists are synced before items
+    /// This prevents foreign key errors when syncing list+item operations together
+    fn sort_mutations_by_dependency(mutations: &mut [Mutation]) {
+        mutations.sort_by_key(|m| match m {
+            // Priority 0: List additions (must come first - creates the list)
+            Mutation::ListAdd(_) => (0, 0),
+
+            // Priority 1: List updates (after list exists)
+            Mutation::ListUpdateName { .. } => (1, 0),
+            Mutation::ListUpdatePosition { .. } => (1, 1),
+
+            // Priority 2: Item additions (after list exists)
+            Mutation::ItemAdd(_) => (2, 0),
+
+            // Priority 3: Item updates (after items exist)
+            Mutation::ItemUpdateTitle { .. } => (3, 0),
+            Mutation::ItemSetComplete { .. } => (3, 1),
+            Mutation::ItemUpdatePosition { .. } => (3, 2),
+
+            // Priority 4: Deletions (last - cleanup operations)
+            Mutation::ItemDelete(_) => (4, 0),
+            Mutation::ListDelete(_) => (4, 1), // List deletes last (CASCADE will handle items)
+        });
+    }
+
     /// Compare two mutations for equality (used for deduplication)
-    fn mutations_equal(a: &ItemMutation, b: &ItemMutation) -> bool {
-        use ItemMutation::*;
+    fn mutations_equal(a: &Mutation, b: &Mutation) -> bool {
+        use Mutation::*;
         match (a, b) {
-            (Add(item_a), Add(item_b)) => item_a.id == item_b.id,
-            (UpdateTitle { id: id_a, .. }, UpdateTitle { id: id_b, .. }) => id_a == id_b,
-            (SetComplete { id: id_a, .. }, SetComplete { id: id_b, .. }) => id_a == id_b,
-            (UpdatePosition { id: id_a, .. }, UpdatePosition { id: id_b, .. }) => id_a == id_b,
-            (Delete(id_a), Delete(id_b)) => id_a == id_b,
+            // List mutations
+            (ListAdd(list_a), ListAdd(list_b)) => list_a.id == list_b.id,
+            (ListUpdateName { id: id_a, .. }, ListUpdateName { id: id_b, .. }) => id_a == id_b,
+            (ListUpdatePosition { id: id_a, .. }, ListUpdatePosition { id: id_b, .. }) => {
+                id_a == id_b
+            }
+            (ListDelete(id_a), ListDelete(id_b)) => id_a == id_b,
+
+            // Item mutations
+            (ItemAdd(item_a), ItemAdd(item_b)) => item_a.id == item_b.id,
+            (ItemUpdateTitle { id: id_a, .. }, ItemUpdateTitle { id: id_b, .. }) => id_a == id_b,
+            (ItemSetComplete { id: id_a, .. }, ItemSetComplete { id: id_b, .. }) => id_a == id_b,
+            (ItemUpdatePosition { id: id_a, .. }, ItemUpdatePosition { id: id_b, .. }) => {
+                id_a == id_b
+            }
+            (ItemDelete(id_a), ItemDelete(id_b)) => id_a == id_b,
+
+            // Different types are not equal
             _ => false,
         }
     }
@@ -1234,5 +1327,768 @@ impl ItemStore {
         }
         debug_log!("⚠️  No cached default list ID, using nil (will fetch from backend)");
         Uuid::nil()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use shared::{Item, List, Mutation};
+    use uuid::Uuid;
+
+    #[test]
+    fn test_sort_mutations_by_dependency() {
+        let list_id = Uuid::new_v4();
+        let item1_id = Uuid::new_v4();
+        let item2_id = Uuid::new_v4();
+
+        // Create mutations in random order (worst case: items before lists)
+        let mut mutations = vec![
+            // Items first (should be moved after list)
+            Mutation::ItemAdd(Item {
+                id: item1_id,
+                list_id,
+                title: "Item 1".to_string(),
+                completed: false,
+                position: 1.0,
+                updated_at: 100,
+            }),
+            Mutation::ItemSetComplete {
+                id: item1_id,
+                completed: true,
+            },
+            // List deletion (should be last)
+            Mutation::ListDelete(list_id),
+            // Item updates (should be middle)
+            Mutation::ItemUpdateTitle {
+                id: item2_id,
+                title: "Updated".to_string(),
+            },
+            // List creation (should be first!)
+            Mutation::ListAdd(List {
+                id: list_id,
+                name: "Test List".to_string(),
+                created_at: 100,
+                updated_at: 100,
+                position: 1.0,
+                is_default: false,
+            }),
+            // More item operations
+            Mutation::ItemAdd(Item {
+                id: item2_id,
+                list_id,
+                title: "Item 2".to_string(),
+                completed: false,
+                position: 2.0,
+                updated_at: 100,
+            }),
+            // List updates (should be after list add, before items)
+            Mutation::ListUpdateName {
+                id: list_id,
+                name: "Updated List".to_string(),
+            },
+            Mutation::ListUpdatePosition {
+                id: list_id,
+                position: 5.0,
+            },
+            // Item deletion (should be before list deletion)
+            Mutation::ItemDelete(item1_id),
+        ];
+
+        // Sort the mutations
+        ItemStore::sort_mutations_by_dependency(&mut mutations);
+
+        // Verify correct order
+        let types: Vec<_> = mutations.iter().map(|m| m.mutation_type()).collect();
+
+        // Expected order:
+        // 1. ListAdd (priority 0)
+        // 2. ListUpdateName (priority 1.0)
+        // 3. ListUpdatePosition (priority 1.1)
+        // 4. ItemAdd x2 (priority 2)
+        // 5. ItemUpdateTitle (priority 3.0)
+        // 6. ItemSetComplete (priority 3.1)
+        // 7. ItemDelete (priority 4.0)
+        // 8. ListDelete (priority 4.1)
+
+        assert_eq!(types[0], "ListAdd", "ListAdd should be first");
+        assert_eq!(
+            types[1], "ListUpdateName",
+            "ListUpdateName should be second"
+        );
+        assert_eq!(
+            types[2], "ListUpdatePosition",
+            "ListUpdatePosition should be third"
+        );
+
+        // ItemAdd mutations (order among same priority is preserved)
+        assert!(
+            types[3] == "ItemAdd" && types[4] == "ItemAdd",
+            "ItemAdd mutations should come after list operations"
+        );
+
+        assert_eq!(
+            types[5], "ItemUpdateTitle",
+            "ItemUpdateTitle should come after ItemAdd"
+        );
+        assert_eq!(
+            types[6], "ItemSetComplete",
+            "ItemSetComplete should come after updates"
+        );
+        assert_eq!(
+            types[7], "ItemDelete",
+            "ItemDelete should come before ListDelete"
+        );
+        assert_eq!(types[8], "ListDelete", "ListDelete should be last");
+    }
+
+    #[test]
+    fn test_sort_mutations_minimal_case() {
+        let list_id = Uuid::new_v4();
+        let item_id = Uuid::new_v4();
+
+        // Simplest case: item before list (classic foreign key error scenario)
+        let mut mutations = vec![
+            Mutation::ItemAdd(Item {
+                id: item_id,
+                list_id,
+                title: "Item".to_string(),
+                completed: false,
+                position: 1.0,
+                updated_at: 100,
+            }),
+            Mutation::ListAdd(List {
+                id: list_id,
+                name: "List".to_string(),
+                created_at: 100,
+                updated_at: 100,
+                position: 1.0,
+                is_default: false,
+            }),
+        ];
+
+        ItemStore::sort_mutations_by_dependency(&mut mutations);
+
+        assert_eq!(
+            mutations[0].mutation_type(),
+            "ListAdd",
+            "List must come before items that reference it"
+        );
+        assert_eq!(
+            mutations[1].mutation_type(),
+            "ItemAdd",
+            "Item must come after its list"
+        );
+    }
+
+    #[test]
+    fn test_sort_mutations_empty() {
+        let mut mutations: Vec<Mutation> = vec![];
+        ItemStore::sort_mutations_by_dependency(&mut mutations);
+        assert_eq!(mutations.len(), 0, "Empty mutations should remain empty");
+    }
+
+    #[test]
+    fn test_sort_mutations_single() {
+        let mut mutations = vec![Mutation::ListAdd(List {
+            id: Uuid::new_v4(),
+            name: "List".to_string(),
+            created_at: 100,
+            updated_at: 100,
+            position: 1.0,
+            is_default: false,
+        })];
+
+        ItemStore::sort_mutations_by_dependency(&mut mutations);
+        assert_eq!(mutations.len(), 1, "Single mutation should remain");
+    }
+
+    #[test]
+    fn test_sort_mutations_preserves_stability() {
+        let list_id = Uuid::new_v4();
+        let item1_id = Uuid::new_v4();
+        let item2_id = Uuid::new_v4();
+        let item3_id = Uuid::new_v4();
+
+        // Multiple items with same priority - order should be preserved
+        let mut mutations = vec![
+            Mutation::ListAdd(List {
+                id: list_id,
+                name: "List".to_string(),
+                created_at: 100,
+                updated_at: 100,
+                position: 1.0,
+                is_default: false,
+            }),
+            Mutation::ItemAdd(Item {
+                id: item1_id,
+                list_id,
+                title: "Item 1".to_string(),
+                completed: false,
+                position: 1.0,
+                updated_at: 100,
+            }),
+            Mutation::ItemAdd(Item {
+                id: item2_id,
+                list_id,
+                title: "Item 2".to_string(),
+                completed: false,
+                position: 2.0,
+                updated_at: 100,
+            }),
+            Mutation::ItemAdd(Item {
+                id: item3_id,
+                list_id,
+                title: "Item 3".to_string(),
+                completed: false,
+                position: 3.0,
+                updated_at: 100,
+            }),
+        ];
+
+        ItemStore::sort_mutations_by_dependency(&mut mutations);
+
+        // Verify list is first
+        assert_eq!(mutations[0].mutation_type(), "ListAdd");
+
+        // Verify items maintain their original order (stable sort)
+        match (&mutations[1], &mutations[2], &mutations[3]) {
+            (Mutation::ItemAdd(i1), Mutation::ItemAdd(i2), Mutation::ItemAdd(i3)) => {
+                assert_eq!(i1.id, item1_id);
+                assert_eq!(i2.id, item2_id);
+                assert_eq!(i3.id, item3_id);
+            }
+            _ => panic!("Expected three ItemAdd mutations in order"),
+        }
+    }
+
+    #[test]
+    fn test_mutations_equal_same_item_add() {
+        let item_id = Uuid::new_v4();
+        let list_id = Uuid::new_v4();
+
+        let mutation1 = Mutation::ItemAdd(Item {
+            id: item_id,
+            list_id,
+            title: "Item".to_string(),
+            completed: false,
+            position: 1.0,
+            updated_at: 100,
+        });
+
+        let mutation2 = Mutation::ItemAdd(Item {
+            id: item_id,
+            list_id,
+            title: "Item".to_string(), // Same item, even with same data
+            completed: false,
+            position: 1.0,
+            updated_at: 100,
+        });
+
+        assert!(
+            ItemStore::mutations_equal(&mutation1, &mutation2),
+            "Two ItemAdd mutations with same ID should be equal"
+        );
+    }
+
+    #[test]
+    fn test_mutations_equal_different_item_ids() {
+        let item1_id = Uuid::new_v4();
+        let item2_id = Uuid::new_v4();
+        let list_id = Uuid::new_v4();
+
+        let mutation1 = Mutation::ItemAdd(Item {
+            id: item1_id,
+            list_id,
+            title: "Item 1".to_string(),
+            completed: false,
+            position: 1.0,
+            updated_at: 100,
+        });
+
+        let mutation2 = Mutation::ItemAdd(Item {
+            id: item2_id,
+            list_id,
+            title: "Item 2".to_string(),
+            completed: false,
+            position: 2.0,
+            updated_at: 100,
+        });
+
+        assert!(
+            !ItemStore::mutations_equal(&mutation1, &mutation2),
+            "ItemAdd mutations with different IDs should not be equal"
+        );
+    }
+
+    #[test]
+    fn test_mutations_equal_same_update_title() {
+        let item_id = Uuid::new_v4();
+
+        let mutation1 = Mutation::ItemUpdateTitle {
+            id: item_id,
+            title: "Title 1".to_string(),
+        };
+
+        let mutation2 = Mutation::ItemUpdateTitle {
+            id: item_id,
+            title: "Title 2".to_string(), // Different title, but same target ID
+        };
+
+        assert!(
+            ItemStore::mutations_equal(&mutation1, &mutation2),
+            "Two UpdateTitle mutations for same item should be equal (dedup logic)"
+        );
+    }
+
+    #[test]
+    fn test_mutations_equal_different_mutation_types() {
+        let item_id = Uuid::new_v4();
+
+        let mutation1 = Mutation::ItemUpdateTitle {
+            id: item_id,
+            title: "Title".to_string(),
+        };
+
+        let mutation2 = Mutation::ItemSetComplete {
+            id: item_id,
+            completed: true,
+        };
+
+        assert!(
+            !ItemStore::mutations_equal(&mutation1, &mutation2),
+            "Different mutation types should not be equal"
+        );
+    }
+
+    #[test]
+    fn test_mutations_equal_list_mutations() {
+        let list_id = Uuid::new_v4();
+
+        let mutation1 = Mutation::ListUpdateName {
+            id: list_id,
+            name: "Name 1".to_string(),
+        };
+
+        let mutation2 = Mutation::ListUpdateName {
+            id: list_id,
+            name: "Name 2".to_string(),
+        };
+
+        assert!(
+            ItemStore::mutations_equal(&mutation1, &mutation2),
+            "ListUpdateName mutations for same list should be equal"
+        );
+    }
+
+    #[test]
+    fn test_mutations_equal_delete_mutations() {
+        let item_id = Uuid::new_v4();
+
+        let mutation1 = Mutation::ItemDelete(item_id);
+        let mutation2 = Mutation::ItemDelete(item_id);
+
+        assert!(
+            ItemStore::mutations_equal(&mutation1, &mutation2),
+            "Delete mutations for same item should be equal"
+        );
+    }
+
+    #[test]
+    fn test_deduplication_in_pending_queue() {
+        // Simulate the deduplication logic used in apply_unified_mutation
+        let item_id = Uuid::new_v4();
+        let list_id = Uuid::new_v4();
+
+        let mut pending = vec![
+            Mutation::ItemAdd(Item {
+                id: item_id,
+                list_id,
+                title: "Original".to_string(),
+                completed: false,
+                position: 1.0,
+                updated_at: 100,
+            }),
+        ];
+
+        // New mutation for same item (should replace the old one)
+        let new_mutation = Mutation::ItemAdd(Item {
+            id: item_id,
+            list_id,
+            title: "Updated".to_string(),
+            completed: true,
+            position: 2.0,
+            updated_at: 200,
+        });
+
+        // Simulate deduplication logic
+        pending.retain(|m| !ItemStore::mutations_equal(m, &new_mutation));
+        pending.push(new_mutation.clone());
+
+        assert_eq!(pending.len(), 1, "Should only have one mutation after dedup");
+
+        // Verify the new mutation replaced the old one
+        match &pending[0] {
+            Mutation::ItemAdd(item) => {
+                assert_eq!(item.title, "Updated");
+                assert_eq!(item.completed, true);
+                assert_eq!(item.position, 2.0);
+            }
+            _ => panic!("Expected ItemAdd mutation"),
+        }
+    }
+
+    #[test]
+    fn test_deduplication_multiple_updates() {
+        let item_id = Uuid::new_v4();
+        let list_id = Uuid::new_v4();
+
+        let mut pending = vec![
+            Mutation::ItemAdd(Item {
+                id: item_id,
+                list_id,
+                title: "Item".to_string(),
+                completed: false,
+                position: 1.0,
+                updated_at: 100,
+            }),
+            Mutation::ItemUpdateTitle {
+                id: item_id,
+                title: "Title 1".to_string(),
+            },
+            Mutation::ItemSetComplete {
+                id: item_id,
+                completed: true,
+            },
+        ];
+
+        // Add another title update (should dedupe the previous one)
+        let new_mutation = Mutation::ItemUpdateTitle {
+            id: item_id,
+            title: "Title 2".to_string(),
+        };
+
+        pending.retain(|m| !ItemStore::mutations_equal(m, &new_mutation));
+        pending.push(new_mutation.clone());
+
+        assert_eq!(
+            pending.len(),
+            3,
+            "Should have ItemAdd, ItemSetComplete, and new ItemUpdateTitle"
+        );
+
+        // Verify title update was replaced
+        let title_updates: Vec<_> = pending
+            .iter()
+            .filter(|m| matches!(m, Mutation::ItemUpdateTitle { .. }))
+            .collect();
+
+        assert_eq!(title_updates.len(), 1, "Should only have one title update");
+
+        match title_updates[0] {
+            Mutation::ItemUpdateTitle { title, .. } => {
+                assert_eq!(title, "Title 2");
+            }
+            _ => panic!("Expected ItemUpdateTitle"),
+        }
+    }
+
+    #[test]
+    fn test_item_mutation_to_unified_conversion() {
+        let item_id = Uuid::new_v4();
+        let list_id = Uuid::new_v4();
+
+        // Test Add conversion
+        let legacy_add = ItemMutation::Add(Item {
+            id: item_id,
+            list_id,
+            title: "Item".to_string(),
+            completed: false,
+            position: 1.0,
+            updated_at: 100,
+        });
+
+        let unified_add = ItemStore::item_mutation_to_unified(&legacy_add);
+        match unified_add {
+            Mutation::ItemAdd(item) => {
+                assert_eq!(item.id, item_id);
+                assert_eq!(item.title, "Item");
+            }
+            _ => panic!("Expected Mutation::ItemAdd"),
+        }
+
+        // Test UpdateTitle conversion
+        let legacy_update = ItemMutation::UpdateTitle {
+            id: item_id,
+            title: "New Title".to_string(),
+            updated_at: 200,
+        };
+
+        let unified_update = ItemStore::item_mutation_to_unified(&legacy_update);
+        match unified_update {
+            Mutation::ItemUpdateTitle { id, title } => {
+                assert_eq!(id, item_id);
+                assert_eq!(title, "New Title");
+            }
+            _ => panic!("Expected Mutation::ItemUpdateTitle"),
+        }
+
+        // Test SetComplete conversion
+        let legacy_complete = ItemMutation::SetComplete {
+            id: item_id,
+            completed: true,
+            updated_at: 300,
+        };
+
+        let unified_complete = ItemStore::item_mutation_to_unified(&legacy_complete);
+        match unified_complete {
+            Mutation::ItemSetComplete { id, completed } => {
+                assert_eq!(id, item_id);
+                assert_eq!(completed, true);
+            }
+            _ => panic!("Expected Mutation::ItemSetComplete"),
+        }
+
+        // Test UpdatePosition conversion
+        let legacy_position = ItemMutation::UpdatePosition {
+            id: item_id,
+            position: 5.0,
+            updated_at: 400,
+        };
+
+        let unified_position = ItemStore::item_mutation_to_unified(&legacy_position);
+        match unified_position {
+            Mutation::ItemUpdatePosition { id, position } => {
+                assert_eq!(id, item_id);
+                assert_eq!(position, 5.0);
+            }
+            _ => panic!("Expected Mutation::ItemUpdatePosition"),
+        }
+
+        // Test Delete conversion
+        let legacy_delete = ItemMutation::Delete(item_id);
+
+        let unified_delete = ItemStore::item_mutation_to_unified(&legacy_delete);
+        match unified_delete {
+            Mutation::ItemDelete(id) => {
+                assert_eq!(id, item_id);
+            }
+            _ => panic!("Expected Mutation::ItemDelete"),
+        }
+    }
+
+    #[test]
+    fn test_offline_sync_scenario_simulation() {
+        // Simulate the flow when WebSocket is disconnected:
+        // 1. User adds item
+        // 2. Mutation is queued
+        // 3. User adds another item
+        // 4. Both mutations in queue
+        // 5. Deduplication prevents issues
+
+        let list_id = Uuid::new_v4();
+        let item1_id = Uuid::new_v4();
+        let item2_id = Uuid::new_v4();
+
+        let mut pending: Vec<Mutation> = Vec::new();
+
+        // Step 1: Add first item
+        let mutation1 = Mutation::ItemAdd(Item {
+            id: item1_id,
+            list_id,
+            title: "Milk".to_string(),
+            completed: false,
+            position: 1.0,
+            updated_at: 100,
+        });
+
+        pending.retain(|m| !ItemStore::mutations_equal(m, &mutation1));
+        pending.push(mutation1.clone());
+
+        assert_eq!(pending.len(), 1, "Should have 1 mutation after first add");
+
+        // Step 2: Add second item
+        let mutation2 = Mutation::ItemAdd(Item {
+            id: item2_id,
+            list_id,
+            title: "Bread".to_string(),
+            completed: false,
+            position: 2.0,
+            updated_at: 101,
+        });
+
+        pending.retain(|m| !ItemStore::mutations_equal(m, &mutation2));
+        pending.push(mutation2.clone());
+
+        assert_eq!(pending.len(), 2, "Should have 2 mutations after second add");
+
+        // Step 3: Update first item title
+        let mutation3 = Mutation::ItemUpdateTitle {
+            id: item1_id,
+            title: "Milk (2L)".to_string(),
+        };
+
+        pending.retain(|m| !ItemStore::mutations_equal(m, &mutation3));
+        pending.push(mutation3.clone());
+
+        assert_eq!(
+            pending.len(),
+            3,
+            "Should have 3 mutations (2 adds + 1 update)"
+        );
+
+        // Step 4: Update first item title again (should dedupe previous update)
+        let mutation4 = Mutation::ItemUpdateTitle {
+            id: item1_id,
+            title: "Milk (Organic 2L)".to_string(),
+        };
+
+        pending.retain(|m| !ItemStore::mutations_equal(m, &mutation4));
+        pending.push(mutation4.clone());
+
+        assert_eq!(
+            pending.len(),
+            3,
+            "Should still have 3 mutations (deduped the previous title update)"
+        );
+
+        // Verify the latest title update is in the queue
+        let title_updates: Vec<_> = pending
+            .iter()
+            .filter_map(|m| match m {
+                Mutation::ItemUpdateTitle { id, title } if *id == item1_id => Some(title.clone()),
+                _ => None,
+            })
+            .collect();
+
+        assert_eq!(title_updates.len(), 1);
+        assert_eq!(title_updates[0], "Milk (Organic 2L)");
+
+        // Step 5: Sort by dependency before sending to backend
+        ItemStore::sort_mutations_by_dependency(&mut pending);
+
+        // Verify ItemAdd mutations come before ItemUpdateTitle
+        let types: Vec<_> = pending.iter().map(|m| m.mutation_type()).collect();
+        let add_count = types.iter().filter(|t| **t == "ItemAdd").count();
+        let update_count = types.iter().filter(|t| **t == "ItemUpdateTitle").count();
+
+        assert_eq!(add_count, 2);
+        assert_eq!(update_count, 1);
+
+        // Verify all ItemAdd mutations come before ItemUpdateTitle
+        let first_update_index = types.iter().position(|t| *t == "ItemUpdateTitle").unwrap();
+        assert!(
+            first_update_index >= 2,
+            "ItemUpdateTitle should come after both ItemAdd mutations"
+        );
+    }
+}
+
+#[cfg(all(test, target_arch = "wasm32"))]
+mod wasm_tests {
+    use super::*;
+    use wasm_bindgen_test::*;
+
+    wasm_bindgen_test_configure!(run_in_browser);
+
+    // Note: Full integration tests would require mocking DbService and WebSocketService
+    // These tests verify the core logic that doesn't depend on external services
+
+    #[wasm_bindgen_test]
+    fn test_mutations_equal_wasm() {
+        let item_id = Uuid::new_v4();
+        let list_id = Uuid::new_v4();
+
+        let mutation1 = Mutation::ItemAdd(Item {
+            id: item_id,
+            list_id,
+            title: "Item".to_string(),
+            completed: false,
+            position: 1.0,
+            updated_at: 100,
+        });
+
+        let mutation2 = Mutation::ItemAdd(Item {
+            id: item_id,
+            list_id,
+            title: "Item Modified".to_string(),
+            completed: true,
+            position: 2.0,
+            updated_at: 200,
+        });
+
+        assert!(
+            ItemStore::mutations_equal(&mutation1, &mutation2),
+            "Mutations with same item ID should be equal for deduplication"
+        );
+    }
+
+    #[wasm_bindgen_test]
+    fn test_sort_mutations_by_dependency_wasm() {
+        let list_id = Uuid::new_v4();
+        let item_id = Uuid::new_v4();
+
+        let mut mutations = vec![
+            Mutation::ItemAdd(Item {
+                id: item_id,
+                list_id,
+                title: "Item".to_string(),
+                completed: false,
+                position: 1.0,
+                updated_at: 100,
+            }),
+            Mutation::ListAdd(List {
+                id: list_id,
+                name: "List".to_string(),
+                created_at: 100,
+                updated_at: 100,
+                position: 1.0,
+                is_default: false,
+            }),
+        ];
+
+        ItemStore::sort_mutations_by_dependency(&mut mutations);
+
+        assert_eq!(
+            mutations[0].mutation_type(),
+            "ListAdd",
+            "ListAdd must come before ItemAdd"
+        );
+        assert_eq!(
+            mutations[1].mutation_type(),
+            "ItemAdd",
+            "ItemAdd must come after its list"
+        );
+    }
+
+    #[wasm_bindgen_test]
+    fn test_deduplication_logic_wasm() {
+        let item_id = Uuid::new_v4();
+        let list_id = Uuid::new_v4();
+
+        let mut pending = vec![
+            Mutation::ItemUpdateTitle {
+                id: item_id,
+                title: "Old Title".to_string(),
+            },
+        ];
+
+        let new_mutation = Mutation::ItemUpdateTitle {
+            id: item_id,
+            title: "New Title".to_string(),
+        };
+
+        // Simulate the deduplication logic from apply_unified_mutation
+        pending.retain(|m| !ItemStore::mutations_equal(m, &new_mutation));
+        pending.push(new_mutation);
+
+        assert_eq!(pending.len(), 1, "Should have deduplicated");
+
+        match &pending[0] {
+            Mutation::ItemUpdateTitle { title, .. } => {
+                assert_eq!(title, "New Title", "Should have the new title");
+            }
+            _ => panic!("Expected ItemUpdateTitle"),
+        }
     }
 }

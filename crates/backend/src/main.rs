@@ -1,9 +1,3 @@
-mod config;
-mod db;
-mod handlers;
-mod models;
-mod state;
-
 use anyhow::Context;
 use axum::{
     Router,
@@ -17,7 +11,7 @@ use tower_http::{
 use tracing::info;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
-use crate::{config::Config, db::Database, state::AppState};
+use backend::{config::Config, db::Database, handlers, state::AppState};
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {

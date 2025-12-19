@@ -188,214 +188,74 @@ pub async fn sync_mutations(
 ) -> Result<Json<SyncResponse>, ApiError> {
     tracing::info!("📥 Sync request with {} mutations", req.mutations.len());
 
-    // Apply client mutations to server with Last-Write-Wins conflict resolution
+    // Apply client mutations to server using unified mutation system
+    // Mutations should already be dependency-ordered (lists before items) by frontend
     for (idx, mutation) in req.mutations.iter().enumerate() {
         tracing::debug!(
-            "Processing mutation {}/{}: {:?}",
+            "Processing mutation {}/{}: {} (target: {})",
             idx + 1,
             req.mutations.len(),
-            mutation
+            mutation.mutation_type(),
+            mutation.target_id()
         );
 
-        let applied = match mutation {
-            ItemMutation::Add(item) => {
+        // Use the unified apply_mutation() which handles:
+        // - Idempotency (INSERT OR IGNORE, tombstone checking)
+        // - Foreign key validation (list existence for items)
+        // - Cascade deletes (via FK constraints)
+        // - Mutation logging (audit trail)
+        // - Tombstone checking (prevents resurrection)
+        let timestamp = chrono::Utc::now().timestamp_millis();
+        let device_id = req.device_id.as_deref().unwrap_or("unknown");
+        let sequence_number = idx as i64; // Use mutation index as sequence number
+
+        match state
+            .db
+            .apply_mutation(mutation, timestamp, device_id, sequence_number)
+            .await
+        {
+            Ok(_) => {
                 tracing::info!(
-                    "Attempting to add item: id={}, list_id={}, title={}",
-                    item.id,
-                    item.list_id,
-                    item.title
+                    mutation_type = mutation.mutation_type(),
+                    target_id = %mutation.target_id(),
+                    source = "http_sync",
+                    "✅ Applied mutation"
                 );
-
-                let db_item = DbItem::from_item(item.clone());
-                // Check if item already exists to avoid conflicts
-                if state.db.get_item(item.id).await?.is_none() {
-                    // Check if the list exists
-                    match state.db.get_list(item.list_id).await {
-                        Ok(Some(_)) => {
-                            // List exists, proceed
-                            state.db.create_item(&db_item).await?;
-                        }
-                        Ok(None) => {
-                            tracing::error!(
-                                "❌ FOREIGN KEY ERROR: Item {} references non-existent list {}",
-                                item.id,
-                                item.list_id
-                            );
-                            return Err(ApiError::BadRequest(format!(
-                                "Cannot add item: list {} does not exist. Lists must be synced before items.",
-                                item.list_id
-                            )));
-                        }
-                        Err(e) => {
-                            tracing::error!("❌ Database error checking list existence: {}", e);
-                            return Err(ApiError::from(e));
-                        }
-                    }
-                    tracing::info!(
-                        item_id = %item.id,
-                        title = %item.title,
-                        updated_at = item.updated_at,
-                        "✅ Applied Add mutation"
-                    );
-                    true
-                } else {
-                    tracing::debug!(
-                        item_id = %item.id,
-                        "⏭️  Skipped Add mutation - item already exists"
-                    );
-                    false
-                }
+                // Broadcast to WebSocket clients
+                state.broadcast_mutation(mutation.clone());
             }
-            ItemMutation::UpdateTitle {
-                id,
-                title,
-                updated_at,
-            } => {
-                if let Some(mut item) = state.db.get_item(*id).await? {
-                    // Last-Write-Wins: only apply if mutation is newer
-                    if *updated_at > item.updated_at {
-                        let old_title = item.title.clone();
-                        item.title = title.clone();
-                        item.updated_at = *updated_at;
-                        state.db.update_item(&item).await?;
-                        tracing::info!(
-                            item_id = %id,
-                            old_title = %old_title,
-                            new_title = %title,
-                            mutation_ts = updated_at,
-                            item_ts = item.updated_at,
-                            "✅ Applied UpdateTitle mutation (LWW)"
-                        );
-                        true
-                    } else {
-                        tracing::warn!(
-                            item_id = %id,
-                            mutation_ts = updated_at,
-                            item_ts = item.updated_at,
-                            "⏭️  Rejected UpdateTitle mutation - older than current state (LWW)"
-                        );
-                        false
-                    }
-                } else {
-                    tracing::warn!(
-                        item_id = %id,
-                        "⚠️  UpdateTitle mutation for non-existent item"
-                    );
-                    false
-                }
+            Err(e) => {
+                // Foreign key errors and other failures
+                tracing::error!(
+                    mutation_type = mutation.mutation_type(),
+                    target_id = %mutation.target_id(),
+                    error = %e,
+                    source = "http_sync",
+                    "❌ Failed to apply mutation"
+                );
+                // Return error to client so they can handle it
+                return Err(ApiError::BadRequest(e.to_string()));
             }
-            ItemMutation::SetComplete {
-                id,
-                completed,
-                updated_at,
-            } => {
-                if let Some(mut item) = state.db.get_item(*id).await? {
-                    // Last-Write-Wins: only apply if mutation is newer
-                    if *updated_at > item.updated_at {
-                        item.completed = *completed;
-                        item.updated_at = *updated_at;
-                        state.db.update_item(&item).await?;
-                        tracing::info!(
-                            item_id = %id,
-                            completed = completed,
-                            mutation_ts = updated_at,
-                            item_ts = item.updated_at,
-                            "✅ Applied SetComplete mutation (LWW)"
-                        );
-                        true
-                    } else {
-                        tracing::warn!(
-                            item_id = %id,
-                            mutation_ts = updated_at,
-                            item_ts = item.updated_at,
-                            "⏭️  Rejected SetComplete mutation - older than current state (LWW)"
-                        );
-                        false
-                    }
-                } else {
-                    tracing::warn!(
-                        item_id = %id,
-                        "⚠️  SetComplete mutation for non-existent item"
-                    );
-                    false
-                }
-            }
-            ItemMutation::UpdatePosition {
-                id,
-                position,
-                updated_at,
-            } => {
-                if let Some(mut item) = state.db.get_item(*id).await? {
-                    // Last-Write-Wins: only apply if mutation is newer
-                    if *updated_at > item.updated_at {
-                        let old_position = item.position;
-                        item.position = *position;
-                        item.updated_at = *updated_at;
-                        state.db.update_item(&item).await?;
-                        tracing::info!(
-                            item_id = %id,
-                            old_position = old_position,
-                            new_position = position,
-                            mutation_ts = updated_at,
-                            item_ts = item.updated_at,
-                            "✅ Applied UpdatePosition mutation (LWW)"
-                        );
-                        true
-                    } else {
-                        tracing::warn!(
-                            item_id = %id,
-                            mutation_ts = updated_at,
-                            item_ts = item.updated_at,
-                            "⏭️  Rejected UpdatePosition mutation - older than current state (LWW)"
-                        );
-                        false
-                    }
-                } else {
-                    tracing::warn!(
-                        item_id = %id,
-                        "⚠️  UpdatePosition mutation for non-existent item"
-                    );
-                    false
-                }
-            }
-            ItemMutation::Delete(id) => {
-                if state.db.get_item(*id).await?.is_some() {
-                    state.db.delete_item(*id).await?;
-                    tracing::info!(
-                        item_id = %id,
-                        "✅ Applied Delete mutation"
-                    );
-                    true
-                } else {
-                    tracing::debug!(
-                        item_id = %id,
-                        "⏭️  Skipped Delete mutation - item doesn't exist"
-                    );
-                    false
-                }
-            }
-        };
-
-        // Only log and broadcast mutations that were actually applied
-        if applied {
-            state
-                .db
-                .log_mutation(mutation, req.device_id.clone())
-                .await?;
-            state.broadcast_legacy_mutation(mutation.clone());
         }
     }
 
     // Get mutations from server since client's last sync
     let last_sync = req.last_sync_timestamp.unwrap_or(0);
-    let mutation_records = state.db.get_mutations_since(last_sync).await?;
+    let mutation_tuples = state.db.get_mutations_since_unified(last_sync).await?;
 
-    let mutations: Vec<ItemMutation> = mutation_records
-        .iter()
-        .filter_map(|record| serde_json::from_str(&record.data).ok())
+    // Extract just the mutations (discard metadata for now)
+    let mutations: Vec<Mutation> = mutation_tuples
+        .into_iter()
+        .map(|(mutation, _ts, _device, _seq)| mutation)
         .collect();
 
     let timestamp = chrono::Utc::now().timestamp_millis();
+
+    tracing::info!(
+        "📤 Sync response with {} mutations (since timestamp {})",
+        mutations.len(),
+        last_sync
+    );
 
     Ok(Json(SyncResponse {
         mutations,

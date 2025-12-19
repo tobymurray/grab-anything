@@ -2,7 +2,7 @@ use futures::{StreamExt, channel::mpsc};
 use indexed_db::{Database, Error as DbError, Factory};
 use leptos::{logging::debug_log, task::spawn_local};
 use serde_wasm_bindgen;
-use shared::{Item, ItemMutation, List};
+use shared::{Item, ItemMutation, List, Mutation};
 use uuid::Uuid;
 use web_sys::wasm_bindgen::JsValue;
 
@@ -14,9 +14,9 @@ pub enum DbRequest {
     Delete(Uuid),
     LoadAll(mpsc::UnboundedSender<Vec<Item>>),
     /// Save pending mutations to survive browser reload
-    SavePendingMutations(Vec<ItemMutation>),
+    SavePendingMutations(Vec<Mutation>),
     /// Load pending mutations on startup
-    LoadPendingMutations(mpsc::UnboundedSender<Vec<ItemMutation>>),
+    LoadPendingMutations(mpsc::UnboundedSender<Vec<Mutation>>),
     /// Clear pending mutations after successful sync
     ClearPendingMutations,
     /// Save lists to IndexedDB
@@ -207,19 +207,50 @@ impl DbService {
 
                                 let mutations = match result {
                                     Ok(Some(js_val)) => {
-                                        match serde_wasm_bindgen::from_value::<Vec<ItemMutation>>(
-                                            js_val,
+                                        // Try loading as unified Mutation first
+                                        match serde_wasm_bindgen::from_value::<Vec<Mutation>>(
+                                            js_val.clone(),
                                         ) {
                                             Ok(m) => {
                                                 debug_log!(
-                                                    "📦 Loaded {} pending mutations",
+                                                    "📦 Loaded {} pending mutations (unified format)",
                                                     m.len()
                                                 );
                                                 m
                                             }
-                                            Err(e) => {
-                                                debug_log!("❌ Failed to deserialize pending mutations: {:?}", e);
-                                                Vec::new()
+                                            Err(_) => {
+                                                // Try legacy ItemMutation format for migration
+                                                debug_log!("🔄 Attempting to load legacy mutation format...");
+                                                match serde_wasm_bindgen::from_value::<Vec<ItemMutation>>(
+                                                    js_val,
+                                                ) {
+                                                    Ok(legacy_mutations) => {
+                                                        debug_log!(
+                                                            "📦 Loaded {} pending mutations (legacy format), converting...",
+                                                            legacy_mutations.len()
+                                                        );
+                                                        // Convert to unified format
+                                                        legacy_mutations.into_iter().map(|m| {
+                                                            match m {
+                                                                ItemMutation::Add(item) => Mutation::ItemAdd(item),
+                                                                ItemMutation::UpdateTitle { id, title, .. } => {
+                                                                    Mutation::ItemUpdateTitle { id, title }
+                                                                }
+                                                                ItemMutation::SetComplete { id, completed, .. } => {
+                                                                    Mutation::ItemSetComplete { id, completed }
+                                                                }
+                                                                ItemMutation::UpdatePosition { id, position, .. } => {
+                                                                    Mutation::ItemUpdatePosition { id, position }
+                                                                }
+                                                                ItemMutation::Delete(id) => Mutation::ItemDelete(id),
+                                                            }
+                                                        }).collect()
+                                                    }
+                                                    Err(e) => {
+                                                        debug_log!("❌ Failed to deserialize pending mutations: {:?}", e);
+                                                        Vec::new()
+                                                    }
+                                                }
                                             }
                                         }
                                     }
@@ -365,7 +396,7 @@ impl DbService {
     }
 
     /// Save pending mutations to IndexedDB (for offline persistence)
-    pub fn save_pending_mutations(&self, mutations: Vec<ItemMutation>) {
+    pub fn save_pending_mutations(&self, mutations: Vec<Mutation>) {
         let tx = self.sender.clone();
         spawn_local(async move {
             let _ = tx.unbounded_send(DbRequest::SavePendingMutations(mutations));
@@ -373,7 +404,7 @@ impl DbService {
     }
 
     /// Load pending mutations from IndexedDB on startup
-    pub fn load_pending_mutations(&self, callback: impl FnOnce(Vec<ItemMutation>) + 'static) {
+    pub fn load_pending_mutations(&self, callback: impl FnOnce(Vec<Mutation>) + 'static) {
         let tx = self.sender.clone();
         spawn_local(async move {
             let (resp_tx, mut resp_rx) = mpsc::unbounded();

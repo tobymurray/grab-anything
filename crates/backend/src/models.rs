@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use shared::{Item, ItemMutation};
+use shared::{Item, ItemMutation, Mutation};
 use uuid::Uuid;
 
 /// Database representation of a list
@@ -172,7 +172,7 @@ impl<'r> sqlx::FromRow<'r, sqlx::sqlite::SqliteRow> for MutationRecord {
 /// Request to sync mutations from client
 #[derive(Debug, Deserialize)]
 pub struct SyncRequest {
-    pub mutations: Vec<ItemMutation>,
+    pub mutations: Vec<Mutation>,
     pub last_sync_timestamp: Option<i64>,
     pub device_id: Option<String>,
 }
@@ -180,7 +180,7 @@ pub struct SyncRequest {
 /// Response with mutations from server
 #[derive(Debug, Serialize)]
 pub struct SyncResponse {
-    pub mutations: Vec<ItemMutation>,
+    pub mutations: Vec<Mutation>,
     pub timestamp: i64,
 }
 

@@ -3,7 +3,7 @@ use futures::{StreamExt, channel::mpsc};
 use leptos::task::spawn_local;
 use leptos::{logging::debug_log, prelude::*};
 use serde::{Deserialize, Serialize};
-use shared::{Item, ItemMutation};
+use shared::{Item, Mutation};
 use uuid::Uuid;
 use web_sys::console;
 
@@ -118,14 +118,14 @@ impl std::fmt::Display for SyncError {
 
 #[derive(Debug, Serialize)]
 struct SyncRequestPayload {
-    mutations: Vec<ItemMutation>,
+    mutations: Vec<Mutation>,
     last_sync_timestamp: Option<i64>,
     device_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
 struct SyncResponsePayload {
-    mutations: Vec<ItemMutation>,
+    mutations: Vec<Mutation>,
     timestamp: i64,
 }
 
@@ -153,12 +153,12 @@ impl From<DbItem> for Item {
 }
 
 pub enum SyncRequest {
-    Sync(Vec<ItemMutation>),
+    Sync(Vec<Mutation>),
     GetAll,
 }
 
 pub enum SyncResponse {
-    Mutations(Result<Vec<ItemMutation>, SyncError>),
+    Mutations(Result<Vec<Mutation>, SyncError>),
     AllItems(Result<Vec<Item>, SyncError>),
 }
 
@@ -263,8 +263,8 @@ impl SyncService {
 
     pub fn sync(
         &self,
-        mutations: Vec<ItemMutation>,
-        callback: impl FnOnce(Result<Vec<ItemMutation>, SyncError>) + 'static,
+        mutations: Vec<Mutation>,
+        callback: impl FnOnce(Result<Vec<Mutation>, SyncError>) + 'static,
     ) {
         self.sender.with_value(|tx| {
             let tx = tx.clone();
@@ -315,9 +315,9 @@ async fn fetch_all_items() -> Result<Vec<Item>, SyncError> {
 }
 
 async fn sync_mutations(
-    mutations: Vec<ItemMutation>,
+    mutations: Vec<Mutation>,
     last_sync_timestamp: Option<i64>,
-) -> Result<(Vec<ItemMutation>, i64), SyncError> {
+) -> Result<(Vec<Mutation>, i64), SyncError> {
     let config = FrontendConfig::get();
     let url = config.api_endpoint("sync");
 
