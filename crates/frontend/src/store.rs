@@ -1700,16 +1700,14 @@ mod tests {
         let item_id = Uuid::new_v4();
         let list_id = Uuid::new_v4();
 
-        let mut pending = vec![
-            Mutation::ItemAdd(Item {
-                id: item_id,
-                list_id,
-                title: "Original".to_string(),
-                completed: false,
-                position: 1.0,
-                updated_at: 100,
-            }),
-        ];
+        let mut pending = vec![Mutation::ItemAdd(Item {
+            id: item_id,
+            list_id,
+            title: "Original".to_string(),
+            completed: false,
+            position: 1.0,
+            updated_at: 100,
+        })];
 
         // New mutation for same item (should replace the old one)
         let new_mutation = Mutation::ItemAdd(Item {
@@ -1725,7 +1723,11 @@ mod tests {
         pending.retain(|m| !ItemStore::mutations_equal(m, &new_mutation));
         pending.push(new_mutation.clone());
 
-        assert_eq!(pending.len(), 1, "Should only have one mutation after dedup");
+        assert_eq!(
+            pending.len(),
+            1,
+            "Should only have one mutation after dedup"
+        );
 
         // Verify the new mutation replaced the old one
         match &pending[0] {
@@ -2066,12 +2068,10 @@ mod wasm_tests {
         let item_id = Uuid::new_v4();
         let list_id = Uuid::new_v4();
 
-        let mut pending = vec![
-            Mutation::ItemUpdateTitle {
-                id: item_id,
-                title: "Old Title".to_string(),
-            },
-        ];
+        let mut pending = vec![Mutation::ItemUpdateTitle {
+            id: item_id,
+            title: "Old Title".to_string(),
+        }];
 
         let new_mutation = Mutation::ItemUpdateTitle {
             id: item_id,
