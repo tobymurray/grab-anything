@@ -1,0 +1,860 @@
+openapi: 3.0.3
+info:
+  title: Grab Anything API
+  version: 1.0.0
+  description: |
+    Local-first, real-time sync API for managing lists and items using a mutation-based CRDT architecture.
+
+    ## Features
+    - **Real-time sync**: WebSocket-based mutation broadcasting
+    - **Offline-first**: HTTP fallback for periodic sync
+    - **Idempotent mutations**: Safe to apply multiple times
+    - **Foreign key safety**: Automatic dependency ordering
+    - **Last-Write-Wins**: Conflict resolution using timestamps
+
+    ## Architecture
+    All state changes are expressed as idempotent mutations that can be applied locally,
+    synced via WebSocket (real-time) or HTTP (fallback), and automatically ordered to
+    prevent foreign key violations.
+
+  contact:
+    name: API Support
+    url: https://github.com/your-org/grab-anything
+  license:
+    name: MIT
+
+servers:
+  - url: http://localhost:3000
+    description: Development server
+  - url: https://api.example.com
+    description: Production server
+
+tags:
+  - name: items
+    description: Todo item operations
+  - name: lists
+    description: List operations
+  - name: sync
+    description: Mutation synchronization
+  - name: health
+    description: Health check endpoints
+
+paths:
+  /health:
+    get:
+      summary: Health check
+      description: Returns "OK" if the server is running
+      tags:
+        - health
+      responses:
+        '200':
+          description: Server is healthy
+          content:
+            text/plain:
+              schema:
+                type: string
+                example: OK
+
+  /api/items:
+    get:
+      summary: Get all items
+      description: Returns all items across all lists
+      tags:
+        - items
+      responses:
+        '200':
+          description: List of all items
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/DbItem'
+        '500':
+          $ref: '#/components/responses/DatabaseError'
+
+    post:
+      summary: Create a new item
+      description: |
+        Creates a new item in the default list. Idempotent - generates new ID on server.
+
+        **Note**: This endpoint creates the item with a server-generated position.
+        For full control over item properties, use the `/api/sync` endpoint with an `ItemAdd` mutation.
+      tags:
+        - items
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateItemRequest'
+      responses:
+        '200':
+          description: Item created successfully
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DbItem'
+        '500':
+          $ref: '#/components/responses/DatabaseError'
+
+  /api/items/{id}:
+    post:
+      summary: Update an item
+      description: |
+        Updates one or more fields of an existing item. All fields are optional.
+        Updates are applied via the unified mutation system and broadcasted to all clients.
+      tags:
+        - items
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+          description: Item UUID
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpdateItemRequest'
+      responses:
+        '200':
+          description: Item updated successfully
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DbItem'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/DatabaseError'
+
+    delete:
+      summary: Delete an item
+      description: |
+        Deletes an item by ID. The deletion is broadcasted to all connected clients via WebSocket.
+      tags:
+        - items
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+          description: Item UUID
+      responses:
+        '200':
+          description: Item deleted successfully
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  message:
+                    type: string
+                    example: Deleted
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/DatabaseError'
+
+  /api/lists:
+    get:
+      summary: Get all lists
+      description: Returns all lists ordered by position
+      tags:
+        - lists
+      responses:
+        '200':
+          description: List of all lists
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/DbList'
+        '500':
+          $ref: '#/components/responses/DatabaseError'
+
+    post:
+      summary: Create a new list
+      description: |
+        Creates a new list with the specified properties. Idempotent - if a list with
+        the given ID already exists, returns the existing list.
+      tags:
+        - lists
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateListRequest'
+      responses:
+        '200':
+          description: List created successfully (or already exists)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DbList'
+        '500':
+          $ref: '#/components/responses/DatabaseError'
+
+  /api/sync:
+    post:
+      summary: Sync mutations
+      description: |
+        Bidirectional mutation sync endpoint. Clients send their pending mutations and
+        receive mutations from the server since the last sync timestamp.
+
+        **Flow:**
+        1. Client sends pending mutations + last_sync_timestamp
+        2. Server applies client mutations (with dependency ordering)
+        3. Server returns all mutations since last_sync_timestamp
+        4. Client applies server mutations to local state
+
+        **Features:**
+        - Automatic dependency ordering (lists before items)
+        - Idempotent mutation application
+        - Foreign key validation
+        - Conflict resolution via Last-Write-Wins (timestamps)
+      tags:
+        - sync
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SyncRequest'
+            examples:
+              initialSync:
+                summary: Initial sync (no pending mutations)
+                value:
+                  mutations: []
+                  last_sync_timestamp: null
+                  device_id: "frontend-abc123"
+              offlineSync:
+                summary: Offline sync (with pending mutations)
+                value:
+                  mutations:
+                    - type: ItemAdd
+                      item:
+                        id: "550e8400-e29b-41d4-a716-446655440000"
+                        list_id: "660e8400-e29b-41d4-a716-446655440000"
+                        title: "Buy milk"
+                        completed: false
+                        position: 1.0
+                        updated_at: 1703001600000
+                    - type: ItemUpdateTitle
+                      id: "550e8400-e29b-41d4-a716-446655440000"
+                      title: "Buy organic milk"
+                  last_sync_timestamp: 1703001500000
+                  device_id: "frontend-abc123"
+      responses:
+        '200':
+          description: Sync successful
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SyncResponse'
+              examples:
+                syncResponse:
+                  summary: Sync response with server mutations
+                  value:
+                    mutations:
+                      - type: ItemSetComplete
+                        id: "550e8400-e29b-41d4-a716-446655440000"
+                        completed: true
+                    timestamp: 1703001700000
+        '500':
+          $ref: '#/components/responses/DatabaseError'
+
+  /api/ws:
+    get:
+      summary: WebSocket connection
+      description: |
+        WebSocket endpoint for real-time mutation synchronization.
+
+        **Protocol:**
+        - Client connects via WebSocket upgrade
+        - Server broadcasts all mutations to all connected clients
+        - Client can send mutations for real-time sync
+        - Ping/Pong for connection health
+
+        **Message Types:**
+        - `UnifiedMutation`: Mutation with metadata (timestamp, device_id, sequence)
+        - `Sync`: Request sync with timestamp
+        - `Ping`: Connection health check
+        - `Pong`: Response to ping
+
+        **Connection Flow:**
+        1. Client: WebSocket upgrade request
+        2. Server: Upgrade accepted
+        3. Client ↔ Server: Bidirectional mutation messages
+        4. Server → All Clients: Broadcast mutations
+
+        **Note:** This is a WebSocket endpoint, not a standard HTTP endpoint.
+        Use WebSocket client libraries to connect.
+      tags:
+        - sync
+      responses:
+        '101':
+          description: WebSocket connection established
+        '400':
+          description: Invalid WebSocket upgrade request
+
+components:
+  schemas:
+    DbItem:
+      type: object
+      description: Database representation of a todo item with timestamps
+      required:
+        - id
+        - list_id
+        - title
+        - completed
+        - position
+        - created_at
+        - updated_at
+      properties:
+        id:
+          type: string
+          format: uuid
+          description: Item unique identifier (UUIDv4)
+        list_id:
+          type: string
+          format: uuid
+          description: Parent list ID (foreign key)
+        title:
+          type: string
+          description: Item title/description
+          example: Buy groceries
+        completed:
+          type: boolean
+          description: Completion status
+          default: false
+        position:
+          type: number
+          format: double
+          description: Sort position (fractional for conflict-free reordering)
+          example: 1.5
+        created_at:
+          type: integer
+          format: int64
+          description: Creation timestamp (milliseconds since Unix epoch)
+          example: 1703001600000
+        updated_at:
+          type: integer
+          format: int64
+          description: Last update timestamp (used for Last-Write-Wins conflict resolution)
+          example: 1703001700000
+
+    DbList:
+      type: object
+      description: Database representation of a list
+      required:
+        - id
+        - name
+        - created_at
+        - updated_at
+        - position
+        - is_default
+      properties:
+        id:
+          type: string
+          format: uuid
+          description: List unique identifier (UUIDv4)
+        name:
+          type: string
+          description: List name
+          example: Shopping List
+        created_at:
+          type: integer
+          format: int64
+          description: Creation timestamp (milliseconds since Unix epoch)
+          example: 1703001600000
+        updated_at:
+          type: integer
+          format: int64
+          description: Last update timestamp
+          example: 1703001700000
+        position:
+          type: number
+          format: double
+          description: Sort position (fractional for conflict-free reordering)
+          example: 1.0
+        is_default:
+          type: boolean
+          description: Whether this is the default list
+          default: false
+
+    CreateItemRequest:
+      type: object
+      description: Request to create a new item
+      required:
+        - title
+      properties:
+        title:
+          type: string
+          description: Item title
+          example: Buy milk
+          minLength: 1
+
+    UpdateItemRequest:
+      type: object
+      description: Request to update an item (all fields optional)
+      properties:
+        title:
+          type: string
+          description: New title
+          example: Buy organic milk
+        completed:
+          type: boolean
+          description: New completion status
+        position:
+          type: number
+          format: double
+          description: New position
+          example: 2.5
+
+    CreateListRequest:
+      type: object
+      description: Request to create a new list
+      required:
+        - id
+        - name
+        - position
+        - is_default
+      properties:
+        id:
+          type: string
+          format: uuid
+          description: Client-generated list ID (for idempotency)
+        name:
+          type: string
+          description: List name
+          example: Work Tasks
+          minLength: 1
+        position:
+          type: number
+          format: double
+          description: Sort position
+          example: 2.0
+        is_default:
+          type: boolean
+          description: Whether this should be the default list
+          default: false
+
+    SyncRequest:
+      type: object
+      description: Request to sync mutations from client
+      required:
+        - mutations
+      properties:
+        mutations:
+          type: array
+          description: Pending mutations from client
+          items:
+            $ref: '#/components/schemas/Mutation'
+        last_sync_timestamp:
+          type: integer
+          format: int64
+          nullable: true
+          description: Timestamp of last successful sync (null for initial sync)
+          example: 1703001600000
+        device_id:
+          type: string
+          nullable: true
+          description: Client device identifier (for avoiding echo)
+          example: frontend-abc123
+
+    SyncResponse:
+      type: object
+      description: Response with mutations from server
+      required:
+        - mutations
+        - timestamp
+      properties:
+        mutations:
+          type: array
+          description: Mutations from server since last_sync_timestamp
+          items:
+            $ref: '#/components/schemas/Mutation'
+        timestamp:
+          type: integer
+          format: int64
+          description: Server timestamp for next sync
+          example: 1703001700000
+
+    Mutation:
+      description: |
+        Unified mutation enum for both lists and items. All mutations are idempotent.
+
+        **Mutation Types:**
+        - **List mutations**: ListAdd, ListUpdateName, ListUpdatePosition, ListDelete
+        - **Item mutations**: ItemAdd, ItemUpdateTitle, ItemSetComplete, ItemUpdatePosition, ItemDelete
+
+        **Idempotency:**
+        - `Add` mutations check if entity exists before adding
+        - `Update` mutations set absolute state (not relative)
+        - `Delete` mutations are no-ops if entity doesn't exist
+
+        **Dependency Ordering:**
+        Mutations are automatically sorted to ensure correct application order:
+        1. List additions (creates lists)
+        2. List updates (after lists exist)
+        3. Item additions (after parent list exists)
+        4. Item updates (after items exist)
+        5. Deletions (cleanup operations)
+      oneOf:
+        - $ref: '#/components/schemas/ListAdd'
+        - $ref: '#/components/schemas/ListUpdateName'
+        - $ref: '#/components/schemas/ListUpdatePosition'
+        - $ref: '#/components/schemas/ListDelete'
+        - $ref: '#/components/schemas/ItemAdd'
+        - $ref: '#/components/schemas/ItemUpdateTitle'
+        - $ref: '#/components/schemas/ItemSetComplete'
+        - $ref: '#/components/schemas/ItemUpdatePosition'
+        - $ref: '#/components/schemas/ItemDelete'
+      discriminator:
+        propertyName: type
+        mapping:
+          ListAdd: '#/components/schemas/ListAdd'
+          ListUpdateName: '#/components/schemas/ListUpdateName'
+          ListUpdatePosition: '#/components/schemas/ListUpdatePosition'
+          ListDelete: '#/components/schemas/ListDelete'
+          ItemAdd: '#/components/schemas/ItemAdd'
+          ItemUpdateTitle: '#/components/schemas/ItemUpdateTitle'
+          ItemSetComplete: '#/components/schemas/ItemSetComplete'
+          ItemUpdatePosition: '#/components/schemas/ItemUpdatePosition'
+          ItemDelete: '#/components/schemas/ItemDelete'
+
+    ListAdd:
+      type: object
+      description: Add a new list
+      required:
+        - type
+        - list
+      properties:
+        type:
+          type: string
+          enum: [ListAdd]
+        list:
+          $ref: '#/components/schemas/List'
+
+    ListUpdateName:
+      type: object
+      description: Update list name
+      required:
+        - type
+        - id
+        - name
+      properties:
+        type:
+          type: string
+          enum: [ListUpdateName]
+        id:
+          type: string
+          format: uuid
+        name:
+          type: string
+          example: Updated List Name
+
+    ListUpdatePosition:
+      type: object
+      description: Update list position (for reordering)
+      required:
+        - type
+        - id
+        - position
+      properties:
+        type:
+          type: string
+          enum: [ListUpdatePosition]
+        id:
+          type: string
+          format: uuid
+        position:
+          type: number
+          format: double
+          example: 1.5
+
+    ListDelete:
+      type: object
+      description: Delete a list (cascade deletes all items)
+      required:
+        - type
+        - id
+      properties:
+        type:
+          type: string
+          enum: [ListDelete]
+        id:
+          type: string
+          format: uuid
+
+    ItemAdd:
+      type: object
+      description: Add a new item
+      required:
+        - type
+        - item
+      properties:
+        type:
+          type: string
+          enum: [ItemAdd]
+        item:
+          $ref: '#/components/schemas/Item'
+
+    ItemUpdateTitle:
+      type: object
+      description: Update item title
+      required:
+        - type
+        - id
+        - title
+      properties:
+        type:
+          type: string
+          enum: [ItemUpdateTitle]
+        id:
+          type: string
+          format: uuid
+        title:
+          type: string
+          example: Updated item title
+
+    ItemSetComplete:
+      type: object
+      description: Set item completion status
+      required:
+        - type
+        - id
+        - completed
+      properties:
+        type:
+          type: string
+          enum: [ItemSetComplete]
+        id:
+          type: string
+          format: uuid
+        completed:
+          type: boolean
+
+    ItemUpdatePosition:
+      type: object
+      description: Update item position (for reordering)
+      required:
+        - type
+        - id
+        - position
+      properties:
+        type:
+          type: string
+          enum: [ItemUpdatePosition]
+        id:
+          type: string
+          format: uuid
+        position:
+          type: number
+          format: double
+          example: 2.5
+
+    ItemDelete:
+      type: object
+      description: Delete an item
+      required:
+        - type
+        - id
+      properties:
+        type:
+          type: string
+          enum: [ItemDelete]
+        id:
+          type: string
+          format: uuid
+
+    List:
+      type: object
+      description: List entity (without database timestamps)
+      required:
+        - id
+        - name
+        - created_at
+        - updated_at
+        - position
+        - is_default
+      properties:
+        id:
+          type: string
+          format: uuid
+        name:
+          type: string
+          example: Shopping List
+        created_at:
+          type: integer
+          format: int64
+          example: 1703001600000
+        updated_at:
+          type: integer
+          format: int64
+          example: 1703001600000
+        position:
+          type: number
+          format: double
+          example: 1.0
+        is_default:
+          type: boolean
+          default: false
+
+    Item:
+      type: object
+      description: Item entity (without database created_at)
+      required:
+        - id
+        - list_id
+        - title
+        - completed
+        - position
+        - updated_at
+      properties:
+        id:
+          type: string
+          format: uuid
+        list_id:
+          type: string
+          format: uuid
+          description: Parent list ID (foreign key)
+        title:
+          type: string
+          example: Buy milk
+        completed:
+          type: boolean
+          default: false
+        position:
+          type: number
+          format: double
+          example: 1.0
+        updated_at:
+          type: integer
+          format: int64
+          description: Last update timestamp (for conflict resolution)
+          example: 1703001600000
+
+    WsMessage:
+      description: WebSocket message types
+      oneOf:
+        - $ref: '#/components/schemas/WsUnifiedMutation'
+        - $ref: '#/components/schemas/WsSync'
+        - $ref: '#/components/schemas/WsPing'
+        - $ref: '#/components/schemas/WsPong'
+      discriminator:
+        propertyName: type
+        mapping:
+          UnifiedMutation: '#/components/schemas/WsUnifiedMutation'
+          Sync: '#/components/schemas/WsSync'
+          Ping: '#/components/schemas/WsPing'
+          Pong: '#/components/schemas/WsPong'
+
+    WsUnifiedMutation:
+      type: object
+      description: Mutation with metadata for WebSocket broadcast
+      required:
+        - type
+        - mutation
+        - timestamp
+        - device_id
+        - sequence_number
+      properties:
+        type:
+          type: string
+          enum: [UnifiedMutation]
+        mutation:
+          $ref: '#/components/schemas/Mutation'
+        timestamp:
+          type: integer
+          format: int64
+          description: Server timestamp when mutation was applied
+          example: 1703001600000
+        device_id:
+          type: string
+          description: Device that originated the mutation
+          example: frontend-abc123
+        sequence_number:
+          type: integer
+          format: int64
+          description: Monotonically increasing sequence number
+          example: 42
+
+    WsSync:
+      type: object
+      description: Request to sync with a specific timestamp
+      required:
+        - type
+        - timestamp
+      properties:
+        type:
+          type: string
+          enum: [Sync]
+        timestamp:
+          type: integer
+          format: int64
+          example: 1703001600000
+
+    WsPing:
+      type: object
+      description: Connection health check
+      required:
+        - type
+      properties:
+        type:
+          type: string
+          enum: [Ping]
+
+    WsPong:
+      type: object
+      description: Response to ping
+      required:
+        - type
+      properties:
+        type:
+          type: string
+          enum: [Pong]
+
+    Error:
+      type: object
+      description: Error response
+      required:
+        - message
+      properties:
+        message:
+          type: string
+          description: Error message
+        details:
+          type: object
+          description: Additional error details
+          additionalProperties: true
+
+  responses:
+    NotFound:
+      description: Resource not found
+      content:
+        text/plain:
+          schema:
+            type: string
+            example: Not found
+
+    DatabaseError:
+      description: Database error
+      content:
+        text/plain:
+          schema:
+            type: string
+            example: Database error
+
+  securitySchemes: {}
+
+security: []
