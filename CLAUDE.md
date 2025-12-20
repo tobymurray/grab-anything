@@ -2,6 +2,12 @@
 
 This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
 
+## Documentation
+
+- **[API.md](./API.md)** - API usage guide with examples and quick reference
+- **[openapi.yaml](./openapi.yaml)** - Complete OpenAPI 3.0 specification
+- **[LOCAL_FIRST_PLAN.md](./LOCAL_FIRST_PLAN.md)** - Architecture and implementation plan
+
 ## Build Commands
 
 ### Frontend (Leptos WebAssembly)
@@ -56,36 +62,53 @@ cargo clean
 
 ## Architecture Overview
 
-This is a **local-first, real-time sync application** using Rust/Leptos with a mutation-based CRDT architecture.
+This is a **local-first, real-time sync application** using Rust/Leptos with a mutation-based CRDT architecture supporting **multi-list management**.
 
 ### Three-Tier Structure
 
 ```
 Frontend (WASM)          Shared Types           Backend (Axum)
-- Leptos UI             - Item                 - SQLite database
-- IndexedDB             - ItemMutation         - WebSocket broadcast
-- WebSocket client      - Serde types          - REST API
+- Leptos UI             - Item, List           - SQLite database
+- IndexedDB             - Mutation (unified)   - WebSocket broadcast
+- WebSocket client      - Helper functions     - REST API
+- Multi-list support    - Serde types          - Mutation logging
 ```
 
-### Data Flow: Mutation-Based Sync
+### Data Flow: Unified Mutation System
 
-All state changes are expressed as **idempotent mutations** (`ItemMutation` enum in `shared/src/lib.rs`):
+All state changes are expressed as **idempotent mutations** (`Mutation` enum in `shared/src/lib.rs`):
 
 ```rust
-pub enum ItemMutation {
-    Add(Item),                              // Create item
-    UpdateTitle { id, title },              // Modify title
-    SetComplete { id, completed },          // Set completion state
-    UpdatePosition { id, position },        // Reorder
-    Delete(Uuid),                           // Remove
+pub enum Mutation {
+    // List mutations
+    ListAdd(List),
+    ListUpdateName { id, name },
+    ListUpdatePosition { id, position },
+    ListDelete(Uuid),
+
+    // Item mutations
+    ItemAdd(Item),
+    ItemUpdateTitle { id, title },
+    ItemSetComplete { id, completed },
+    ItemUpdatePosition { id, position },
+    ItemDelete(Uuid),
 }
 ```
+
+**Key Features:**
+- **Unified system**: Single mutation type for both lists and items (migrated from legacy ItemMutation)
+- **Idempotent**: Safe to apply multiple times
+- **Dependency-aware**: Automatic sorting ensures lists sync before items (prevents foreign key violations)
+- **Offline-capable**: Queue mutations locally, sync when online
+- **Conflict-free**: Last-Write-Wins using timestamps
+- **Shared helpers**: `Mutation::sort_by_dependency()` and `Mutation::equals_for_dedup()` in shared crate
 
 **Why mutations?**
 - Replayable and idempotent (can apply multiple times safely)
 - Work offline (queue locally, sync when online)
 - Applied consistently across IndexedDB, in-memory state, and SQLite
 - Enable audit trail via mutation logs
+- Support both lists and items with single system
 
 ### Sync Strategy: Dual-Channel
 
@@ -101,7 +124,7 @@ pub enum ItemMutation {
 - Server returns mutations since timestamp
 - Runs every 5 seconds via periodic task
 
-**Decision logic** (in `ItemStore::apply_mutation`):
+**Decision logic** (in `ItemStore::apply_unified_mutation`):
 ```
 if ws.is_connected():
     send via WebSocket → instant broadcast to other clients
@@ -113,26 +136,36 @@ else:
 
 `frontend/src/store.rs` - The **single source of truth** coordinating:
 
-1. **In-memory state**: `RwSignal<Vec<Item>>` (Leptos reactive)
+1. **In-memory state**: `RwSignal<Vec<Item>>` and `RwSignal<Vec<List>>` (Leptos reactive)
 2. **IndexedDB**: Persistent local storage (survives browser reload)
 3. **WebSocket**: Real-time sync channel
 4. **HTTP sync**: Fallback and periodic sync
-5. **Pending mutations**: Queue for offline changes
+5. **Pending mutations**: Queue for offline changes (with automatic dependency ordering)
 
-When user makes change → `apply_mutation()`:
+When user makes change → `apply_unified_mutation()`:
 ```rust
-pub fn apply_mutation(&self, mutation: ItemMutation) {
+pub fn apply_unified_mutation(&self, mutation: Mutation) {
     // 1. Update in-memory state (UI auto-updates)
-    self.items.update(|items| mutation.apply(items));
+    self.lists.update(|lists| mutation.apply_to_lists(lists));
+    self.items.update(|items| mutation.apply_to_items(items));
 
     // 2. Persist to IndexedDB (async, non-blocking)
-    self.db.persist(mutation);
+    match &mutation {
+        Mutation::ListAdd(list) => self.db.save_lists(...),
+        Mutation::ItemAdd(item) => self.db.add(item.clone()),
+        // ... other persistence logic
+    }
 
-    // 3. Send to server
+    // 3. Queue for sync (ALWAYS - ensures offline mutations persist)
+    self.pending_mutations.update(|pending| {
+        // Deduplicate using Mutation::equals_for_dedup()
+        pending.retain(|m| !m.equals_for_dedup(&mutation));
+        pending.push(mutation.clone());
+    });
+
+    // 4. Send to server immediately if WebSocket connected
     if self.ws.is_connected() {
-        self.ws.send_mutation(mutation);  // Real-time
-    } else {
-        self.pending_mutations.push(mutation);  // Queue for HTTP
+        self.ws.send_mutation(mutation);  // Real-time broadcast
     }
 }
 ```
@@ -142,15 +175,22 @@ pub fn apply_mutation(&self, mutation: ItemMutation) {
 **Frontend: IndexedDB** (`frontend/src/db_service.rs`)
 - Actor-like message passing architecture
 - Background task processes requests via `unbounded_channel`
-- Stores `Item` objects directly with `id` as key path
-- Schema version 3
+- Three object stores:
+  - `store`: Item objects with `id` as key path
+  - `lists`: List objects with `id` as key path
+  - `pending_mutations`: Queued mutations for offline support
+- Schema version 4 (multi-list support)
 
 **Backend: SQLite** (`backend/src/db.rs`)
-- Two tables:
-  - `items`: Current state (id, title, completed, position, timestamps)
-  - `mutations`: Audit log (mutation_type, item_id, data, timestamp, device_id)
+- Four tables:
+  - `lists`: List state (id, name, position, is_default, timestamps)
+  - `items`: Item state (id, list_id FK, title, completed, position, timestamps)
+  - `mutations`: Unified audit log (mutation_type, target_id, list_id, data, timestamp, device_id, sequence_number)
+  - `deleted_lists`: Tombstones to prevent resurrection
+- Foreign keys enforce referential integrity (ON DELETE CASCADE)
 - Mutation logs enable sync: client sends `last_sync_timestamp`, gets all mutations since then
 - Event sourcing: can reconstruct state from mutation history
+- **Note**: Default list creation removed from startup (fixed mysterious "My List" bug)
 
 ### Idempotency Guarantees
 
@@ -167,9 +207,16 @@ ToggleComplete(id)  // Toggling 5 times flips state 5 times!
 
 **Add mutation** checks existence:
 ```rust
-ItemMutation::Add(item) => {
+Mutation::ItemAdd(item) => {
     if !items.iter().any(|i| i.id == item.id) {
         items.push(item.clone());  // Only add if new
+    }
+}
+
+Mutation::ListAdd(list) => {
+    if !lists.iter().any(|l| l.id == list.id) {
+        lists.push(list.clone());  // Only add if new
+        lists.sort_by(|a, b| a.position.partial_cmp(&b.position).unwrap());
     }
 }
 ```
@@ -178,6 +225,13 @@ This prevents duplicates when:
 - Mutation sent via both WebSocket and HTTP
 - Retry after network timeout
 - Receiving own mutation back from broadcast
+
+**Dependency Ordering**: The `Mutation::sort_by_dependency()` helper (in shared crate) ensures mutations are applied in the correct order:
+1. ListAdd (creates lists)
+2. ListUpdate* (updates existing lists)
+3. ItemAdd (creates items - requires list_id FK)
+4. ItemUpdate* (updates existing items)
+5. Deletes (cleanup operations)
 
 ### Position-Based Ordering
 
@@ -192,6 +246,24 @@ let new_position = (before.position + after.position) / 2.0;
 // Works offline: no need to coordinate with server
 // Scales: fractional positions never collide
 ```
+
+### API Documentation (Dec 2024)
+**Status**: ✅ Complete
+**Summary**: Comprehensive API documentation with OpenAPI 3.0 specification.
+
+**Files Created**:
+- `openapi.yaml` (1,300+ lines) - Complete OpenAPI 3.0 spec
+- `API.md` (400+ lines) - Usage guide with examples
+
+**Coverage**:
+- All 8 REST endpoints
+- WebSocket protocol
+- All 9 mutation types
+- Request/response schemas
+- Error handling
+- Production checklist
+
+**See**: [API.md](./API.md) and [openapi.yaml](./openapi.yaml)
 
 ## Configuration System
 
