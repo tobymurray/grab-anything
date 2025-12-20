@@ -249,7 +249,6 @@ impl Database {
         Ok(())
     }
 
-
     pub async fn get_mutations_since(&self, timestamp: i64) -> Result<Vec<MutationRecord>> {
         let records = sqlx::query_as::<_, MutationRecord>(
             r#"
