@@ -92,8 +92,8 @@ pub async fn create_item(
     State(state): State<AppState>,
     Json(req): Json<CreateItemRequest>,
 ) -> Result<Json<DbItem>, ApiError> {
-    // Get the default list
-    let default_list = state.db.get_default_list().await?;
+    // Get or create the default list (only creates if none exists)
+    let default_list = state.db.ensure_default_list_for_legacy_api().await?;
 
     // Get the highest position for items in the default list
     let items = state.db.get_items_for_list(default_list.id).await?;

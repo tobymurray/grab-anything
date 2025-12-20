@@ -3,7 +3,7 @@ use shared::Mutation;
 use sqlx::{Row, SqlitePool, sqlite::SqlitePoolOptions};
 use uuid::Uuid;
 
-use crate::models::{DbItem, MutationRecord};
+use crate::models::{DbItem, DbList, MutationRecord};
 
 #[derive(Clone)]
 pub struct Database {
@@ -124,42 +124,48 @@ impl Database {
         .execute(&self.pool)
         .await?;
 
-        // Initialize default list if none exists
-        self.ensure_default_list().await?;
+        // Note: Default list creation has been removed to prevent automatic
+        // list creation on backend restart. Users should explicitly create lists.
+        // The create_item endpoint will create a default list on-demand if needed.
 
         Ok(())
     }
 
-    async fn ensure_default_list(&self) -> Result<()> {
-        // Check if any lists exist
-        let count: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM lists")
-            .fetch_one(&self.pool)
-            .await?;
-
-        if count.0 == 0 {
-            // Create default list
-            let id = Uuid::new_v4();
-            let now = chrono::Utc::now().timestamp_millis();
-
-            sqlx::query(
-                r#"
-                INSERT INTO lists (id, name, created_at, updated_at, position, is_default)
-                VALUES (?, ?, ?, ?, ?, ?)
-                "#,
-            )
-            .bind(id.to_string())
-            .bind("My List")
-            .bind(now)
-            .bind(now)
-            .bind(1.0)
-            .bind(1) // is_default = true
-            .execute(&self.pool)
-            .await?;
-
-            tracing::info!("✅ Created default list with id: {}", id);
+    /// Ensures a default list exists (used by legacy create_item endpoint)
+    /// Creates "My List" only when needed, not on every backend startup
+    pub async fn ensure_default_list_for_legacy_api(&self) -> Result<DbList> {
+        // Try to get existing default list
+        match self.get_default_list().await {
+            Ok(list) => return Ok(list),
+            Err(_) => {
+                // No default list exists - create one
+            }
         }
 
-        Ok(())
+        // Create default list
+        let id = Uuid::new_v4();
+        let now = chrono::Utc::now().timestamp_millis();
+
+        sqlx::query(
+            r#"
+            INSERT INTO lists (id, name, created_at, updated_at, position, is_default)
+            VALUES (?, ?, ?, ?, ?, ?)
+            "#,
+        )
+        .bind(id.to_string())
+        .bind("My List")
+        .bind(now)
+        .bind(now)
+        .bind(1.0)
+        .bind(1) // is_default = true
+        .execute(&self.pool)
+        .await?;
+
+        tracing::info!("✅ Created default list on-demand with id: {}", id);
+
+        self.get_list(id)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("Failed to retrieve newly created list"))
     }
 
     // Items CRUD
@@ -829,7 +835,7 @@ mod tests {
 
         // Verify final state
         let lists = db.get_all_lists().await.unwrap();
-        assert_eq!(lists.len(), 2, "Should have default list + new list");
+        assert_eq!(lists.len(), 1, "Should have 1 list (no default list auto-created)");
 
         let list = db.get_list(list_id).await.unwrap();
         assert!(list.is_some(), "List should exist");
@@ -917,12 +923,12 @@ mod tests {
             assert!(result.is_ok(), "Idempotent mutation {} should succeed", i);
         }
 
-        // Should still have only 2 lists (default + our test list)
+        // Should still have only 1 list (no default list auto-created)
         let lists = db.get_all_lists().await.unwrap();
         assert_eq!(
             lists.len(),
-            2,
-            "Applying same ListAdd 3 times should only create 1 list (+ default)"
+            1,
+            "Applying same ListAdd 3 times should only create 1 list"
         );
     }
 

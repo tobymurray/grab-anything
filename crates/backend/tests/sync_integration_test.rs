@@ -105,7 +105,7 @@ async fn test_dependency_ordered_sync_succeeds() {
 
     // Verify final state
     let lists = db.get_all_lists().await.unwrap();
-    assert_eq!(lists.len(), 2, "Should have default list + new list"); // Default list is always created
+    assert_eq!(lists.len(), 1, "Should have 1 list (no default list auto-created)");
 
     let list = db.get_list(list_id).await.unwrap();
     assert!(list.is_some(), "List should exist");
@@ -201,12 +201,12 @@ async fn test_idempotent_mutations() {
         assert!(result.is_ok(), "Idempotent mutation {} should succeed", i);
     }
 
-    // Should still have only 2 lists (default + our test list)
+    // Should still have only 1 list (no default list auto-created)
     let lists = db.get_all_lists().await.unwrap();
     assert_eq!(
         lists.len(),
-        2,
-        "Applying same ListAdd 3 times should only create 1 list (+ default)"
+        1,
+        "Applying same ListAdd 3 times should only create 1 list"
     );
 }
 
