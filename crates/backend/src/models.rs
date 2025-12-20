@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use shared::{Item, ItemMutation, Mutation};
+use shared::{Item, Mutation};
 use uuid::Uuid;
 
 /// Database representation of a list
@@ -211,13 +211,9 @@ pub struct CreateListRequest {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type")]
 pub enum WsMessage {
-    /// Legacy ItemMutation for backward compatibility
-    Mutation {
-        mutation: ItemMutation,
-    },
     /// Unified mutation with metadata (timestamp, device_id, sequence_number)
     UnifiedMutation {
-        mutation: shared::Mutation,
+        mutation: Mutation,
         timestamp: i64,
         device_id: String,
         sequence_number: i64,

@@ -8,7 +8,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use futures::{sink::SinkExt, stream::StreamExt};
-use shared::{ItemMutation, Mutation};
+use shared::Mutation;
 use tracing::{debug, error, info, warn};
 use uuid::Uuid;
 
@@ -102,10 +102,14 @@ pub async fn create_item(
     let item = DbItem::new(default_list.id, req.title, max_position + 1.0);
     state.db.create_item(&item).await?;
 
-    // Log mutation and broadcast
-    let mutation = ItemMutation::Add(item.to_item());
-    state.db.log_mutation(&mutation, None).await?;
-    state.broadcast_legacy_mutation(mutation);
+    // Log mutation and broadcast using unified mutation system
+    let mutation = Mutation::ItemAdd(item.to_item());
+    let timestamp = chrono::Utc::now().timestamp_millis();
+    state
+        .db
+        .log_unified_mutation(&mutation, timestamp, "api", 0)
+        .await?;
+    state.broadcast_mutation(mutation);
 
     Ok(Json(item))
 }
@@ -124,11 +128,7 @@ pub async fn update_item(
     if let Some(title) = req.title {
         item.title = title.clone();
         item.updated_at = now;
-        mutations.push(ItemMutation::UpdateTitle {
-            id,
-            title,
-            updated_at: now,
-        });
+        mutations.push(Mutation::ItemUpdateTitle { id, title });
     }
 
     if let Some(completed) = req.completed
@@ -136,11 +136,7 @@ pub async fn update_item(
     {
         item.completed = completed;
         item.updated_at = now;
-        mutations.push(ItemMutation::SetComplete {
-            id,
-            completed,
-            updated_at: now,
-        });
+        mutations.push(Mutation::ItemSetComplete { id, completed });
     }
 
     if let Some(position) = req.position
@@ -148,19 +144,18 @@ pub async fn update_item(
     {
         item.position = position;
         item.updated_at = now;
-        mutations.push(ItemMutation::UpdatePosition {
-            id,
-            position,
-            updated_at: now,
-        });
+        mutations.push(Mutation::ItemUpdatePosition { id, position });
     }
 
     state.db.update_item(&item).await?;
 
-    // Log and broadcast mutations
-    for mutation in mutations {
-        state.db.log_mutation(&mutation, None).await?;
-        state.broadcast_legacy_mutation(mutation);
+    // Log and broadcast mutations using unified mutation system
+    for (idx, mutation) in mutations.iter().enumerate() {
+        state
+            .db
+            .log_unified_mutation(mutation, now, "api", idx as i64)
+            .await?;
+        state.broadcast_mutation(mutation.clone());
     }
 
     Ok(Json(item))
@@ -173,10 +168,14 @@ pub async fn delete_item(
 ) -> Result<StatusCode, ApiError> {
     state.db.delete_item(id).await?;
 
-    // Log mutation and broadcast
-    let mutation = ItemMutation::Delete(id);
-    state.db.log_mutation(&mutation, None).await?;
-    state.broadcast_legacy_mutation(mutation);
+    // Log mutation and broadcast using unified mutation system
+    let mutation = Mutation::ItemDelete(id);
+    let timestamp = chrono::Utc::now().timestamp_millis();
+    state
+        .db
+        .log_unified_mutation(&mutation, timestamp, "api", 0)
+        .await?;
+    state.broadcast_mutation(mutation);
 
     Ok(StatusCode::NO_CONTENT)
 }
@@ -271,7 +270,6 @@ pub async fn websocket_handler(ws: WebSocketUpgrade, State(state): State<AppStat
 async fn handle_websocket(socket: WebSocket, state: AppState) {
     let (mut sender, mut receiver) = socket.split();
     let mut mutation_rx = state.subscribe_mutations();
-    let mut legacy_mutation_rx = state.subscribe_legacy_mutations();
 
     // Create channel for sending messages back from recv task
     let (response_tx, mut response_rx) = tokio::sync::mpsc::unbounded_channel::<Message>();
@@ -284,23 +282,12 @@ async fn handle_websocket(socket: WebSocket, state: AppState) {
             tokio::select! {
                 // Forward unified mutations to client
                 Ok(mutation) = mutation_rx.recv() => {
-                    // For now, broadcast with dummy metadata
-                    // TODO: Store actual metadata when mutations are created
                     let msg = WsMessage::UnifiedMutation {
                         mutation,
                         timestamp: shared::current_timestamp_ms(),
                         device_id: "server".to_string(),
                         sequence_number: 0,
                     };
-                    if let Ok(json) = serde_json::to_string(&msg)
-                        && sender.send(Message::Text(json.into())).await.is_err()
-                    {
-                        break;
-                    }
-                }
-                // Forward legacy mutations to client (backward compatibility)
-                Ok(mutation) = legacy_mutation_rx.recv() => {
-                    let msg = WsMessage::Mutation { mutation };
                     if let Ok(json) = serde_json::to_string(&msg)
                         && sender.send(Message::Text(json.into())).await.is_err()
                     {
@@ -359,21 +346,6 @@ async fn handle_websocket(socket: WebSocket, state: AppState) {
                                     Err(e) => {
                                         // Don't broadcast mutations that failed to apply
                                         warn!("Rejected unified mutation: {}", e);
-                                    }
-                                }
-                            }
-                            WsMessage::Mutation { mutation } => {
-                                debug!("Received legacy mutation: {:?}", mutation);
-
-                                // Process legacy client mutation
-                                match process_client_mutation(&recv_state, &mutation).await {
-                                    Ok(_) => {
-                                        // Only broadcast if mutation was successfully applied
-                                        recv_state.broadcast_legacy_mutation(mutation);
-                                    }
-                                    Err(e) => {
-                                        // Don't broadcast mutations that failed to apply
-                                        warn!("Rejected legacy client mutation: {}", e);
                                     }
                                 }
                             }
@@ -439,179 +411,3 @@ async fn process_unified_mutation(
     Ok(())
 }
 
-/// Process a mutation received from a WebSocket client (legacy ItemMutation)
-async fn process_client_mutation(state: &AppState, mutation: &ItemMutation) -> anyhow::Result<()> {
-    let applied = match mutation {
-        ItemMutation::Add(item) => {
-            let db_item = DbItem::from_item(item.clone());
-            // Check if item already exists to avoid conflicts
-            if state.db.get_item(item.id).await?.is_none() {
-                state.db.create_item(&db_item).await?;
-                tracing::info!(
-                    item_id = %item.id,
-                    title = %item.title,
-                    updated_at = item.updated_at,
-                    source = "websocket",
-                    "✅ Applied Add mutation"
-                );
-                true
-            } else {
-                tracing::debug!(
-                    item_id = %item.id,
-                    source = "websocket",
-                    "⏭️  Skipped Add mutation - item already exists"
-                );
-                false
-            }
-        }
-        ItemMutation::UpdateTitle {
-            id,
-            title,
-            updated_at,
-        } => {
-            if let Some(mut item) = state.db.get_item(*id).await? {
-                // Last-Write-Wins: only apply if mutation is newer
-                if *updated_at > item.updated_at {
-                    let old_title = item.title.clone();
-                    item.title = title.clone();
-                    item.updated_at = *updated_at;
-                    state.db.update_item(&item).await?;
-                    tracing::info!(
-                        item_id = %id,
-                        old_title = %old_title,
-                        new_title = %title,
-                        mutation_ts = updated_at,
-                        item_ts = item.updated_at,
-                        source = "websocket",
-                        "✅ Applied UpdateTitle mutation (LWW)"
-                    );
-                    true
-                } else {
-                    tracing::warn!(
-                        item_id = %id,
-                        mutation_ts = updated_at,
-                        item_ts = item.updated_at,
-                        source = "websocket",
-                        "⏭️  Rejected UpdateTitle mutation - older than current state (LWW)"
-                    );
-                    false
-                }
-            } else {
-                tracing::warn!(
-                    item_id = %id,
-                    source = "websocket",
-                    "⚠️  UpdateTitle mutation for non-existent item"
-                );
-                false
-            }
-        }
-        ItemMutation::SetComplete {
-            id,
-            completed,
-            updated_at,
-        } => {
-            if let Some(mut item) = state.db.get_item(*id).await? {
-                // Last-Write-Wins: only apply if mutation is newer
-                if *updated_at > item.updated_at {
-                    item.completed = *completed;
-                    item.updated_at = *updated_at;
-                    state.db.update_item(&item).await?;
-                    tracing::info!(
-                        item_id = %id,
-                        completed = completed,
-                        mutation_ts = updated_at,
-                        item_ts = item.updated_at,
-                        source = "websocket",
-                        "✅ Applied SetComplete mutation (LWW)"
-                    );
-                    true
-                } else {
-                    tracing::warn!(
-                        item_id = %id,
-                        mutation_ts = updated_at,
-                        item_ts = item.updated_at,
-                        source = "websocket",
-                        "⏭️  Rejected SetComplete mutation - older than current state (LWW)"
-                    );
-                    false
-                }
-            } else {
-                tracing::warn!(
-                    item_id = %id,
-                    source = "websocket",
-                    "⚠️  SetComplete mutation for non-existent item"
-                );
-                false
-            }
-        }
-        ItemMutation::UpdatePosition {
-            id,
-            position,
-            updated_at,
-        } => {
-            if let Some(mut item) = state.db.get_item(*id).await? {
-                // Last-Write-Wins: only apply if mutation is newer
-                if *updated_at > item.updated_at {
-                    let old_position = item.position;
-                    item.position = *position;
-                    item.updated_at = *updated_at;
-                    state.db.update_item(&item).await?;
-                    tracing::info!(
-                        item_id = %id,
-                        old_position = old_position,
-                        new_position = position,
-                        mutation_ts = updated_at,
-                        item_ts = item.updated_at,
-                        source = "websocket",
-                        "✅ Applied UpdatePosition mutation (LWW)"
-                    );
-                    true
-                } else {
-                    tracing::warn!(
-                        item_id = %id,
-                        mutation_ts = updated_at,
-                        item_ts = item.updated_at,
-                        source = "websocket",
-                        "⏭️  Rejected UpdatePosition mutation - older than current state (LWW)"
-                    );
-                    false
-                }
-            } else {
-                tracing::warn!(
-                    item_id = %id,
-                    source = "websocket",
-                    "⚠️  UpdatePosition mutation for non-existent item"
-                );
-                false
-            }
-        }
-        ItemMutation::Delete(id) => {
-            if state.db.get_item(*id).await?.is_some() {
-                state.db.delete_item(*id).await?;
-                tracing::info!(
-                    item_id = %id,
-                    source = "websocket",
-                    "✅ Applied Delete mutation"
-                );
-                true
-            } else {
-                tracing::debug!(
-                    item_id = %id,
-                    source = "websocket",
-                    "⏭️  Skipped Delete mutation - item doesn't exist"
-                );
-                false
-            }
-        }
-    };
-
-    // Only log and broadcast if the mutation was actually applied
-    if applied {
-        state.db.log_mutation(mutation, None).await?;
-        Ok(())
-    } else {
-        Err(anyhow::anyhow!(
-            "Mutation was rejected or item does not exist"
-        ))
-    }
-}

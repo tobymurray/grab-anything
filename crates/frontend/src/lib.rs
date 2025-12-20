@@ -17,4 +17,4 @@ pub use components::item_list_view::ItemListView;
 pub use config::AppConfig;
 
 // Re-export shared types for convenience
-pub use shared::ItemMutation;
+pub use shared::Mutation;

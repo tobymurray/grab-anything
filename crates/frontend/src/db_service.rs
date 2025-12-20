@@ -2,7 +2,7 @@ use futures::{StreamExt, channel::mpsc};
 use indexed_db::{Database, Error as DbError, Factory};
 use leptos::{logging::debug_log, task::spawn_local};
 use serde_wasm_bindgen;
-use shared::{Item, ItemMutation, List, Mutation};
+use shared::{Item, List, Mutation};
 use uuid::Uuid;
 use web_sys::wasm_bindgen::JsValue;
 
@@ -218,39 +218,9 @@ impl DbService {
                                                 );
                                                 m
                                             }
-                                            Err(_) => {
-                                                // Try legacy ItemMutation format for migration
-                                                debug_log!("🔄 Attempting to load legacy mutation format...");
-                                                match serde_wasm_bindgen::from_value::<Vec<ItemMutation>>(
-                                                    js_val,
-                                                ) {
-                                                    Ok(legacy_mutations) => {
-                                                        debug_log!(
-                                                            "📦 Loaded {} pending mutations (legacy format), converting...",
-                                                            legacy_mutations.len()
-                                                        );
-                                                        // Convert to unified format
-                                                        legacy_mutations.into_iter().map(|m| {
-                                                            match m {
-                                                                ItemMutation::Add(item) => Mutation::ItemAdd(item),
-                                                                ItemMutation::UpdateTitle { id, title, .. } => {
-                                                                    Mutation::ItemUpdateTitle { id, title }
-                                                                }
-                                                                ItemMutation::SetComplete { id, completed, .. } => {
-                                                                    Mutation::ItemSetComplete { id, completed }
-                                                                }
-                                                                ItemMutation::UpdatePosition { id, position, .. } => {
-                                                                    Mutation::ItemUpdatePosition { id, position }
-                                                                }
-                                                                ItemMutation::Delete(id) => Mutation::ItemDelete(id),
-                                                            }
-                                                        }).collect()
-                                                    }
-                                                    Err(e) => {
-                                                        debug_log!("❌ Failed to deserialize pending mutations: {:?}", e);
-                                                        Vec::new()
-                                                    }
-                                                }
+                                            Err(e) => {
+                                                debug_log!("❌ Failed to deserialize pending mutations: {:?}", e);
+                                                Vec::new()
                                             }
                                         }
                                     }

@@ -1,5 +1,5 @@
 use anyhow::Result;
-use shared::{ItemMutation, Mutation};
+use shared::Mutation;
 use sqlx::{Row, SqlitePool, sqlite::SqlitePoolOptions};
 use uuid::Uuid;
 
@@ -249,56 +249,6 @@ impl Database {
         Ok(())
     }
 
-    // Mutation log for CRDT sync (legacy ItemMutation - uses new schema)
-    pub async fn log_mutation(
-        &self,
-        mutation: &ItemMutation,
-        device_id: Option<String>,
-    ) -> Result<()> {
-        let mutation_type = match mutation {
-            ItemMutation::Add(_) => "ItemAdd",
-            ItemMutation::UpdateTitle { .. } => "ItemUpdateTitle",
-            ItemMutation::SetComplete { .. } => "ItemSetComplete",
-            ItemMutation::UpdatePosition { .. } => "ItemUpdatePosition",
-            ItemMutation::Delete(_) => "ItemDelete",
-        };
-
-        let target_id = match mutation {
-            ItemMutation::Add(item) => item.id,
-            ItemMutation::UpdateTitle { id, .. } => *id,
-            ItemMutation::SetComplete { id, .. } => *id,
-            ItemMutation::UpdatePosition { id, .. } => *id,
-            ItemMutation::Delete(id) => *id,
-        };
-
-        let list_id = match mutation {
-            ItemMutation::Add(item) => Some(item.list_id),
-            _ => None,
-        };
-
-        let data = serde_json::to_string(mutation)?;
-        let timestamp = chrono::Utc::now().timestamp_millis();
-        let device_id = device_id.unwrap_or_else(|| "unknown".to_string());
-        let sequence_number = 0; // Legacy mutations don't have sequence numbers
-
-        sqlx::query(
-            r#"
-            INSERT INTO mutations (mutation_type, target_id, list_id, data, timestamp, device_id, sequence_number)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
-            "#,
-        )
-        .bind(mutation_type)
-        .bind(target_id.to_string())
-        .bind(list_id.map(|id| id.to_string()))
-        .bind(data)
-        .bind(timestamp)
-        .bind(device_id)
-        .bind(sequence_number)
-        .execute(&self.pool)
-        .await?;
-
-        Ok(())
-    }
 
     pub async fn get_mutations_since(&self, timestamp: i64) -> Result<Vec<MutationRecord>> {
         let records = sqlx::query_as::<_, MutationRecord>(
@@ -471,7 +421,7 @@ impl Database {
         let mut tx = self.pool.begin().await?;
 
         // Log mutation first (audit trail)
-        self.log_unified_mutation(&mut tx, mutation, timestamp, device_id, sequence_number)
+        self.log_unified_mutation_tx(&mut tx, mutation, timestamp, device_id, sequence_number)
             .await?;
 
         // Apply mutation to appropriate table
@@ -673,10 +623,40 @@ impl Database {
         Ok(())
     }
 
-    /// Log a unified mutation to the mutations table
-    /// Part of the multi-list migration plan - not yet wired to handlers
-    #[allow(dead_code)]
-    async fn log_unified_mutation(
+    /// Log a unified mutation to the mutations table (standalone)
+    pub async fn log_unified_mutation(
+        &self,
+        mutation: &Mutation,
+        timestamp: i64,
+        device_id: &str,
+        sequence_number: i64,
+    ) -> Result<()> {
+        let mutation_type = mutation.mutation_type();
+        let target_id = mutation.target_id();
+        let list_id = mutation.list_id();
+        let data = serde_json::to_string(mutation)?;
+
+        sqlx::query(
+            r#"
+            INSERT INTO mutations (mutation_type, target_id, list_id, data, timestamp, device_id, sequence_number)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            "#,
+        )
+        .bind(mutation_type)
+        .bind(target_id.to_string())
+        .bind(list_id.map(|id: Uuid| id.to_string()))
+        .bind(data)
+        .bind(timestamp)
+        .bind(device_id)
+        .bind(sequence_number)
+        .execute(&self.pool)
+        .await?;
+
+        Ok(())
+    }
+
+    /// Log a unified mutation within an existing transaction
+    async fn log_unified_mutation_tx(
         &self,
         tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
         mutation: &Mutation,
@@ -697,7 +677,7 @@ impl Database {
         )
         .bind(mutation_type)
         .bind(target_id.to_string())
-        .bind(list_id.map(|id| id.to_string()))
+        .bind(list_id.map(|id: Uuid| id.to_string()))
         .bind(data)
         .bind(timestamp)
         .bind(device_id)

@@ -3,7 +3,7 @@ use futures::{FutureExt, SinkExt, StreamExt, channel::mpsc, select};
 use gloo_net::websocket::{Message, futures::WebSocket};
 use leptos::{logging::debug_log, prelude::*};
 use serde::{Deserialize, Serialize};
-use shared::{ItemMutation, Mutation};
+use shared::Mutation;
 
 /// Mutation with metadata for sending over WebSocket
 #[derive(Debug, Clone)]
@@ -18,10 +18,6 @@ pub struct MutationWithMetadata {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type")]
 pub enum WsMessage {
-    /// Legacy ItemMutation (for backward compatibility)
-    Mutation {
-        mutation: ItemMutation,
-    },
     /// Unified mutation with metadata
     UnifiedMutation {
         mutation: Mutation,
@@ -45,12 +41,8 @@ pub struct WebSocketService {
 
 impl WebSocketService {
     /// Create a new WebSocket service
-    /// on_mutation: callback for when a mutation is received from the server
     /// on_unified_mutation: callback for when a unified mutation is received from the server
-    pub fn new(
-        on_mutation: impl Fn(ItemMutation) + 'static + Clone,
-        on_unified_mutation: impl Fn(Mutation) + 'static + Clone,
-    ) -> Self {
+    pub fn new(on_unified_mutation: impl Fn(Mutation) + 'static + Clone) -> Self {
         let connected = RwSignal::new(false);
         let (tx, rx) = mpsc::unbounded::<MutationWithMetadata>();
         let sender = StoredValue::new(tx);
@@ -58,7 +50,7 @@ impl WebSocketService {
         let service = Self { connected, sender };
 
         // Start connection in background
-        service.connect(on_mutation, on_unified_mutation, rx);
+        service.connect(on_unified_mutation, rx);
 
         service
     }
@@ -71,7 +63,6 @@ impl WebSocketService {
     /// Connect to WebSocket server
     fn connect(
         &self,
-        on_mutation: impl Fn(ItemMutation) + 'static + Clone,
         on_unified_mutation: impl Fn(Mutation) + 'static + Clone,
         mutation_rx: mpsc::UnboundedReceiver<MutationWithMetadata>,
     ) {
@@ -86,7 +77,6 @@ impl WebSocketService {
 
                 match Self::connect_impl(
                     connected,
-                    on_mutation.clone(),
                     on_unified_mutation.clone(),
                     &mut rx,
                     sender,
@@ -111,7 +101,6 @@ impl WebSocketService {
 
     async fn connect_impl(
         connected: RwSignal<bool>,
-        on_mutation: impl Fn(ItemMutation) + 'static,
         on_unified_mutation: impl Fn(Mutation) + 'static,
         mutation_rx: &mut mpsc::UnboundedReceiver<MutationWithMetadata>,
         _sender: StoredValue<mpsc::UnboundedSender<MutationWithMetadata>>,
@@ -163,12 +152,6 @@ impl WebSocketService {
                                             mutation.mutation_type()
                                         );
                                         on_unified_mutation(mutation);
-                                    }
-                                    WsMessage::Mutation { mutation } => {
-                                        debug_log!(
-                                            "📥 Applying legacy mutation from WebSocket: {:?}", mutation
-                                        );
-                                        on_mutation(mutation);
                                     }
                                     WsMessage::Pong => {
                                         debug_log!("💓 Pong received");

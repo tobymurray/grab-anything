@@ -1,4 +1,4 @@
-use shared::{ItemMutation, Mutation};
+use shared::Mutation;
 use tokio::sync::broadcast;
 
 use crate::db::Database;
@@ -19,7 +19,6 @@ pub struct MutationWithMetadata {
 pub struct AppState {
     pub db: Database,
     pub mutation_tx: broadcast::Sender<Mutation>,
-    pub legacy_mutation_tx: broadcast::Sender<ItemMutation>,
 }
 
 impl AppState {
@@ -27,12 +26,10 @@ impl AppState {
         // Create broadcast channel for real-time mutation notifications
         // Buffer size of 100 mutations
         let (tx, _) = broadcast::channel(100);
-        let (legacy_tx, _) = broadcast::channel(100);
 
         Self {
             db,
             mutation_tx: tx,
-            legacy_mutation_tx: legacy_tx,
         }
     }
 
@@ -42,19 +39,8 @@ impl AppState {
         let _ = self.mutation_tx.send(mutation);
     }
 
-    /// Broadcast a legacy ItemMutation (for backward compatibility during migration)
-    pub fn broadcast_legacy_mutation(&self, mutation: ItemMutation) {
-        // We don't care if there are no receivers
-        let _ = self.legacy_mutation_tx.send(mutation);
-    }
-
     /// Subscribe to unified mutation broadcasts
     pub fn subscribe_mutations(&self) -> broadcast::Receiver<Mutation> {
         self.mutation_tx.subscribe()
-    }
-
-    /// Subscribe to legacy mutation broadcasts (for backward compatibility)
-    pub fn subscribe_legacy_mutations(&self) -> broadcast::Receiver<ItemMutation> {
-        self.legacy_mutation_tx.subscribe()
     }
 }

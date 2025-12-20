@@ -7,7 +7,7 @@ use crate::{
 };
 use leptos::logging::debug_log;
 use leptos::prelude::*;
-use shared::{Item, ItemMutation, List, Mutation};
+use shared::{Item, List, Mutation};
 use uuid::Uuid;
 
 /// Centralized store for item management
@@ -57,113 +57,73 @@ impl ItemStore {
         // Initialize sequence number
         let sequence_number = RwSignal::new(0i64);
 
-        // Create WebSocket service to handle real-time sync
-        // Legacy mutation handler (for backward compatibility)
-        let ws = WebSocketService::new(
-            {
-                let db = db_stored;
-                move |mutation| {
-                    debug_log!("📥 Applying legacy WebSocket mutation");
+        // Create WebSocket service to handle real-time sync with unified mutations
+        let ws = WebSocketService::new({
+            let db = db_stored;
+            move |mutation| {
+                debug_log!(
+                    "📥 Applying unified mutation from WebSocket: {:?}",
+                    mutation.mutation_type()
+                );
 
-                    // Apply mutation to local state
-                    items.update(|items| {
-                        mutation.apply(items);
-                    });
+                // Apply to lists state
+                lists.update(|lists| {
+                    mutation.apply_to_lists(lists);
+                });
 
-                    // Remove from pending queue (mutation confirmed by server)
-                    // Convert legacy ItemMutation to unified Mutation for comparison
-                    let unified_mutation = Self::item_mutation_to_unified(&mutation);
-                    pending_mutations.update(|pending| {
-                        let original_len = pending.len();
-                        pending.retain(|m| !Self::mutations_equal(m, &unified_mutation));
-                        let removed = original_len - pending.len();
-                        if removed > 0 {
-                            debug_log!(
-                                "✅ Removed {} mutation(s) from pending queue (confirmed by server)",
-                                removed
-                            );
-                            // Persist updated queue
-                            db.with_value(|db| {
-                                db.save_pending_mutations(pending.clone());
-                            });
+                // Apply to items state
+                items.update(|items| {
+                    mutation.apply_to_items(items);
+                });
+
+                // Remove from pending queue (mutation confirmed by server)
+                pending_mutations.update(|pending| {
+                    let original_len = pending.len();
+                    pending.retain(|m| !Self::mutations_equal(m, &mutation));
+                    let removed = original_len - pending.len();
+                    if removed > 0 {
+                        debug_log!(
+                            "✅ Removed {} mutation(s) from pending queue (confirmed by server)",
+                            removed
+                        );
+                        // Persist updated queue
+                        db.with_value(|db| {
+                            db.save_pending_mutations(pending.clone());
+                        });
+                    }
+                });
+
+                // Persist to IndexedDB based on mutation type
+                db.with_value(|db| {
+                    match &mutation {
+                        // List mutations - currently lists aren't persisted to IndexedDB
+                        // TODO: Add list persistence to IndexedDB
+                        Mutation::ListAdd(_)
+                        | Mutation::ListUpdateName { .. }
+                        | Mutation::ListUpdatePosition { .. }
+                        | Mutation::ListDelete(_) => {
+                            debug_log!("📝 List mutation (not persisting to IndexedDB yet)");
                         }
-                    });
-
-                    // Persist to IndexedDB
-                    db.with_value(|db| match &mutation {
-                        ItemMutation::Add(item) => {
+                        // Item mutations
+                        Mutation::ItemAdd(item) => {
                             db.add(item.clone());
                         }
-                        ItemMutation::UpdateTitle { id, .. }
-                        | ItemMutation::SetComplete { id, .. }
-                        | ItemMutation::UpdatePosition { id, .. } => {
-                            if let Some(item) = items
-                                .with_untracked(|items| items.iter().find(|i| i.id == *id).cloned())
-                            {
+                        Mutation::ItemUpdateTitle { id, .. }
+                        | Mutation::ItemSetComplete { id, .. }
+                        | Mutation::ItemUpdatePosition { id, .. } => {
+                            if let Some(item) = items.with_untracked(|items| {
+                                items.iter().find(|i| i.id == *id).cloned()
+                            }) {
                                 db.update(item);
                             }
                         }
-                        ItemMutation::Delete(id) => {
+                        Mutation::ItemDelete(id) => {
                             db.delete(*id);
                         }
-                    });
-                }
-            },
-            {
-                // Unified mutation handler (new system)
-                let db = db_stored;
-                move |mutation| {
-                    debug_log!(
-                        "📥 Applying unified mutation from WebSocket: {:?}",
-                        mutation.mutation_type()
-                    );
-
-                    // Apply to lists state
-                    lists.update(|lists| {
-                        mutation.apply_to_lists(lists);
-                    });
-
-                    // Apply to items state
-                    items.update(|items| {
-                        mutation.apply_to_items(items);
-                    });
-
-                    // Persist to IndexedDB based on mutation type
-                    db.with_value(|db| {
-                        match &mutation {
-                            // List mutations - currently lists aren't persisted to IndexedDB
-                            // TODO: Add list persistence to IndexedDB
-                            Mutation::ListAdd(_)
-                            | Mutation::ListUpdateName { .. }
-                            | Mutation::ListUpdatePosition { .. }
-                            | Mutation::ListDelete(_) => {
-                                debug_log!("📝 List mutation (not persisting to IndexedDB yet)");
-                            }
-                            // Item mutations
-                            Mutation::ItemAdd(item) => {
-                                db.add(item.clone());
-                            }
-                            Mutation::ItemUpdateTitle { id, .. }
-                            | Mutation::ItemSetComplete { id, .. }
-                            | Mutation::ItemUpdatePosition { id, .. } => {
-                                if let Some(item) = items.with_untracked(|items| {
-                                    items.iter().find(|i| i.id == *id).cloned()
-                                }) {
-                                    db.update(item);
-                                }
-                            }
-                            Mutation::ItemDelete(id) => {
-                                db.delete(*id);
-                            }
-                        }
-                    });
-
-                    // Note: We don't remove from pending_mutations here because
-                    // pending queue still uses ItemMutation. When fully migrated,
-                    // we'll need to update the pending queue to use Mutation enum.
-                }
-            },
-        );
+                    }
+                });
+            }
+        });
 
         // Initialize current_list_id from localStorage or fetch from backend
         let current_list_id = RwSignal::new(Self::get_cached_default_list_id());
@@ -470,80 +430,6 @@ impl ItemStore {
                 "⚠️  WebSocket disconnected - mutation queued for HTTP sync (pending: {})",
                 self.pending_mutations.with_untracked(|p| p.len())
             );
-        }
-    }
-
-    /// Apply a legacy ItemMutation - for backward compatibility
-    /// This method maintains the same local-first guarantees as apply_unified_mutation
-    /// Internally converts to unified Mutation format for the queue
-    pub fn apply_mutation(&self, mutation: ItemMutation) {
-        debug_log!("🔧 Applying local mutation: {:?}", mutation);
-
-        // Apply to local state (use tracked update to notify UI)
-        self.items.update(|items| {
-            mutation.apply(items);
-        });
-
-        // Persist to database
-        self.db.with_value(|db| match &mutation {
-            ItemMutation::Add(item) => {
-                debug_log!("💾 Adding to DB: {}", item.title);
-                db.add(item.clone());
-            }
-            ItemMutation::UpdateTitle { id, .. }
-            | ItemMutation::SetComplete { id, .. }
-            | ItemMutation::UpdatePosition { id, .. } => {
-                // Get the full item to persist (already updated in state)
-                if let Some(item) = self
-                    .items
-                    .with_untracked(|items| items.iter().find(|i| i.id == *id).cloned())
-                {
-                    debug_log!("📝 Updating in DB: {}", item.title);
-                    db.update(item);
-                }
-            }
-            ItemMutation::Delete(id) => {
-                debug_log!("🗑️  Deleting from DB: {:?}", id);
-                db.delete(*id);
-            }
-        });
-
-        // Convert ItemMutation to unified Mutation format
-        let unified_mutation = Self::item_mutation_to_unified(&mutation);
-
-        // ALWAYS queue mutation (will be removed when server confirms)
-        self.pending_mutations.update(|pending| {
-            pending.push(unified_mutation);
-            debug_log!("📝 Queued mutation (pending: {})", pending.len());
-            // Persist queue to survive browser reload
-            self.db.with_value(|db| {
-                db.save_pending_mutations(pending.clone());
-            });
-        });
-
-        // Send via WebSocket if connected (legacy - no metadata)
-        // This is still supported for backward compatibility
-        // but new code should use apply_unified_mutation instead
-        debug_log!("⚠️  Using legacy mutation system - consider migrating to unified mutations");
-    }
-
-    /// Convert ItemMutation to unified Mutation format
-    fn item_mutation_to_unified(mutation: &ItemMutation) -> Mutation {
-        match mutation {
-            ItemMutation::Add(item) => Mutation::ItemAdd(item.clone()),
-            ItemMutation::UpdateTitle { id, title, .. } => Mutation::ItemUpdateTitle {
-                id: *id,
-                title: title.clone(),
-            },
-            ItemMutation::SetComplete { id, completed, .. } => Mutation::ItemSetComplete {
-                id: *id,
-                completed: *completed,
-            },
-            ItemMutation::UpdatePosition { id, position, .. } => Mutation::ItemUpdatePosition {
-                id: *id,
-                position: *position,
-            },
-            ItemMutation::Delete(id) => Mutation::ItemDelete(*id),
         }
     }
 
@@ -962,15 +848,11 @@ impl ItemStore {
             position: max_position + 1.0,
             updated_at: shared::current_timestamp_ms(),
         };
-        self.apply_mutation(ItemMutation::Add(item));
+        self.apply_unified_mutation(Mutation::ItemAdd(item));
     }
 
     pub fn update_title(&self, id: Uuid, title: String) {
-        self.apply_mutation(ItemMutation::UpdateTitle {
-            id,
-            title,
-            updated_at: shared::current_timestamp_ms(),
-        });
+        self.apply_unified_mutation(Mutation::ItemUpdateTitle { id, title });
     }
 
     pub fn toggle_complete(&self, id: Uuid) {
@@ -983,20 +865,17 @@ impl ItemStore {
                 .unwrap_or(true) // Default to true if item not found
         });
 
-        self.apply_mutation(ItemMutation::SetComplete {
+        self.apply_unified_mutation(Mutation::ItemSetComplete {
             id,
             completed: new_state,
-            updated_at: shared::current_timestamp_ms(),
         });
     }
 
     /// Helper to apply a position update to an item
     fn apply_position_update(&self, item_id: Uuid, position: f64) {
-        // Use apply_mutation for consistency (handles queueing, persistence, WebSocket)
-        self.apply_mutation(ItemMutation::UpdatePosition {
+        self.apply_unified_mutation(Mutation::ItemUpdatePosition {
             id: item_id,
             position,
-            updated_at: shared::current_timestamp_ms(),
         });
     }
 
@@ -1006,7 +885,7 @@ impl ItemStore {
     }
 
     pub fn delete_item(&self, id: Uuid) {
-        self.apply_mutation(ItemMutation::Delete(id));
+        self.apply_unified_mutation(Mutation::ItemDelete(id));
     }
 
     // List management methods
@@ -1795,89 +1674,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn test_item_mutation_to_unified_conversion() {
-        let item_id = Uuid::new_v4();
-        let list_id = Uuid::new_v4();
-
-        // Test Add conversion
-        let legacy_add = ItemMutation::Add(Item {
-            id: item_id,
-            list_id,
-            title: "Item".to_string(),
-            completed: false,
-            position: 1.0,
-            updated_at: 100,
-        });
-
-        let unified_add = ItemStore::item_mutation_to_unified(&legacy_add);
-        match unified_add {
-            Mutation::ItemAdd(item) => {
-                assert_eq!(item.id, item_id);
-                assert_eq!(item.title, "Item");
-            }
-            _ => panic!("Expected Mutation::ItemAdd"),
-        }
-
-        // Test UpdateTitle conversion
-        let legacy_update = ItemMutation::UpdateTitle {
-            id: item_id,
-            title: "New Title".to_string(),
-            updated_at: 200,
-        };
-
-        let unified_update = ItemStore::item_mutation_to_unified(&legacy_update);
-        match unified_update {
-            Mutation::ItemUpdateTitle { id, title } => {
-                assert_eq!(id, item_id);
-                assert_eq!(title, "New Title");
-            }
-            _ => panic!("Expected Mutation::ItemUpdateTitle"),
-        }
-
-        // Test SetComplete conversion
-        let legacy_complete = ItemMutation::SetComplete {
-            id: item_id,
-            completed: true,
-            updated_at: 300,
-        };
-
-        let unified_complete = ItemStore::item_mutation_to_unified(&legacy_complete);
-        match unified_complete {
-            Mutation::ItemSetComplete { id, completed } => {
-                assert_eq!(id, item_id);
-                assert_eq!(completed, true);
-            }
-            _ => panic!("Expected Mutation::ItemSetComplete"),
-        }
-
-        // Test UpdatePosition conversion
-        let legacy_position = ItemMutation::UpdatePosition {
-            id: item_id,
-            position: 5.0,
-            updated_at: 400,
-        };
-
-        let unified_position = ItemStore::item_mutation_to_unified(&legacy_position);
-        match unified_position {
-            Mutation::ItemUpdatePosition { id, position } => {
-                assert_eq!(id, item_id);
-                assert_eq!(position, 5.0);
-            }
-            _ => panic!("Expected Mutation::ItemUpdatePosition"),
-        }
-
-        // Test Delete conversion
-        let legacy_delete = ItemMutation::Delete(item_id);
-
-        let unified_delete = ItemStore::item_mutation_to_unified(&legacy_delete);
-        match unified_delete {
-            Mutation::ItemDelete(id) => {
-                assert_eq!(id, item_id);
-            }
-            _ => panic!("Expected Mutation::ItemDelete"),
-        }
-    }
 
     #[test]
     fn test_offline_sync_scenario_simulation() {
