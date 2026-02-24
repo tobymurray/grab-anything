@@ -44,13 +44,20 @@ arm use `(StatusCode::BAD_REQUEST, msg)` with the owned `String` (no leak).
 4 handler unit tests added covering status codes and body content for all
 three error variants.
 
-### 1.5 Enable SQLite foreign key enforcement
+### ~~1.5 Enable SQLite foreign key enforcement~~ ✓ done
 
-**Problem**: `PRAGMA foreign_keys = ON` is never set. All FK constraints and `ON DELETE CASCADE` rules in the schema are inert. The code compensates with manual checks, but this is fragile.
+SQLx 0.8 sets `PRAGMA foreign_keys = ON` by default via `SqliteConnectOptions`,
+so FK constraints were already active.  The fix makes the intent explicit:
+`Database::new()` now constructs `SqliteConnectOptions::from_str(url)?
+.foreign_keys(true)` and passes it to `connect_with()` instead of using the
+implicit `.connect(url)`.  This documents the requirement in code and guards
+against a future library-default change silently breaking cascade deletes.
 
-**Fix**: Run `PRAGMA foreign_keys = ON` after pool creation (via `after_connect` callback on `SqlitePoolOptions`).
-
-**File**: `crates/backend/src/db.rs`
+2 raw-SQL tests added to `db::tests`:
+- `test_fk_enforcement_rejects_orphan_item_insert` — direct INSERT with missing
+  list_id must fail with a FK violation (would pass silently without pragma).
+- `test_fk_enforcement_cascade_deletes_items_on_raw_delete` — direct DELETE on
+  a list must cascade to its items via `ON DELETE CASCADE`.
 
 ## Phase 2: Fix offline reliability
 

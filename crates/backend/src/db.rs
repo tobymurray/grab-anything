@@ -1,6 +1,7 @@
 use anyhow::Result;
 use shared::Mutation;
-use sqlx::{Row, SqlitePool, sqlite::SqlitePoolOptions};
+use sqlx::{Row, SqlitePool, sqlite::{SqliteConnectOptions, SqlitePoolOptions}};
+use std::str::FromStr;
 use uuid::Uuid;
 
 use crate::models::{DbItem, DbList, MutationRecord};
@@ -18,9 +19,15 @@ impl Database {
     }
 
     pub async fn new(database_url: &str) -> Result<Self> {
+        // Explicitly enable FK enforcement on every connection so that
+        // ON DELETE CASCADE rules and FK constraints in the schema are active.
+        // SQLx 0.8 sets this by default, but we make the intent explicit here
+        // so it cannot be silently removed by a future library version change.
+        let options = SqliteConnectOptions::from_str(database_url)?.foreign_keys(true);
+
         let pool = SqlitePoolOptions::new()
             .max_connections(5)
-            .connect(database_url)
+            .connect_with(options)
             .await?;
 
         let db = Self { pool };
@@ -1008,6 +1015,113 @@ mod tests {
         assert!(
             db.is_list_deleted(list_id).await.unwrap(),
             "Tombstone should prevent resurrection"
+        );
+    }
+
+    // ── FK enforcement (raw-SQL level) ───────────────────────────────────────
+    //
+    // The next two tests bypass apply_mutation's manual checks and hit the
+    // SQLite FK constraint directly.  They would FAIL if PRAGMA foreign_keys
+    // were OFF — i.e. if the connection option were removed or overridden.
+
+    /// Raw INSERT of an item with a non-existent list_id must be rejected by
+    /// SQLite's FK constraint.  Without `PRAGMA foreign_keys = ON` the insert
+    /// would silently succeed, leaving an orphaned row.
+    #[tokio::test]
+    async fn test_fk_enforcement_rejects_orphan_item_insert() {
+        let db = create_test_db().await;
+        let missing_list_id = Uuid::new_v4();
+        let item_id = Uuid::new_v4();
+        let now = 1_000_000i64;
+
+        let result = sqlx::query(
+            r#"
+            INSERT INTO items (id, list_id, title, completed, position, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            "#,
+        )
+        .bind(item_id.to_string())
+        .bind(missing_list_id.to_string())
+        .bind("Orphan")
+        .bind(0i64)
+        .bind(1.0f64)
+        .bind(now)
+        .bind(now)
+        .execute(db.pool())
+        .await;
+
+        assert!(
+            result.is_err(),
+            "Raw INSERT into items with a non-existent list_id must fail \
+             when PRAGMA foreign_keys = ON"
+        );
+        let err = result.unwrap_err().to_string();
+        assert!(
+            err.contains("FOREIGN KEY") || err.contains("foreign key"),
+            "Error should be a FK violation, got: {err}"
+        );
+    }
+
+    /// Raw DELETE of a list must cascade to its items when
+    /// `PRAGMA foreign_keys = ON`.  Without the pragma the items would be left
+    /// as orphaned rows.
+    #[tokio::test]
+    async fn test_fk_enforcement_cascade_deletes_items_on_raw_delete() {
+        let db = create_test_db().await;
+        let list_id = Uuid::new_v4();
+        let item_id = Uuid::new_v4();
+        let now = 1_000_000i64;
+
+        // Create the list directly.
+        sqlx::query(
+            "INSERT INTO lists (id, name, created_at, updated_at, position, is_default)
+             VALUES (?, ?, ?, ?, ?, ?)",
+        )
+        .bind(list_id.to_string())
+        .bind("Test List")
+        .bind(now)
+        .bind(now)
+        .bind(1.0f64)
+        .bind(0i64)
+        .execute(db.pool())
+        .await
+        .unwrap();
+
+        // Create an item in that list directly.
+        sqlx::query(
+            "INSERT INTO items (id, list_id, title, completed, position, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(item_id.to_string())
+        .bind(list_id.to_string())
+        .bind("Item")
+        .bind(0i64)
+        .bind(1.0f64)
+        .bind(now)
+        .bind(now)
+        .execute(db.pool())
+        .await
+        .unwrap();
+
+        // Verify item exists.
+        let before = db.get_items_for_list(list_id).await.unwrap();
+        assert_eq!(before.len(), 1, "Item should exist before list deletion");
+
+        // Delete the list with a raw DELETE (no apply_mutation wrapper).
+        sqlx::query("DELETE FROM lists WHERE id = ?")
+            .bind(list_id.to_string())
+            .execute(db.pool())
+            .await
+            .unwrap();
+
+        // The ON DELETE CASCADE on items.list_id must have removed the item.
+        let after = db.get_items_for_list(list_id).await.unwrap();
+        assert_eq!(
+            after.len(),
+            0,
+            "ON DELETE CASCADE must remove items when their parent list is deleted; \
+             got {} item(s) — this means PRAGMA foreign_keys is OFF",
+            after.len()
         );
     }
 }
