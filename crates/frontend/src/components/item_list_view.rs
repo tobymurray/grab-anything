@@ -4,7 +4,7 @@ use crate::{
 };
 use leptos::prelude::*;
 use leptos_router::hooks::{use_navigate, use_params_map};
-use shared::Item;
+use shared::{Item, calculate_reorder_position};
 use uuid::Uuid;
 
 #[component]
@@ -123,6 +123,10 @@ pub fn ItemListView(store: ItemStore) -> impl IntoView {
 
             // On end callback
             let store_clone = store;
+            // Both list_id and mode are Copy (all their captures are Leptos
+            // signals / ItemStore, which are Copy).
+            let list_id_for_drag = list_id;
+            let mode_for_drag = mode;
             let on_end = Closure::<dyn Fn(JsValue)>::new(move |evt: JsValue| {
                 let old_index = js_sys::Reflect::get(&evt, &"oldIndex".into())
                     .ok()
@@ -137,33 +141,34 @@ pub fn ItemListView(store: ItemStore) -> impl IntoView {
                 if let (Some(old_idx), Some(new_idx)) = (old_index, new_index)
                     && old_idx != new_idx
                 {
-                    let all_items = store_clone.items().get();
+                    // Build the exact same item slice SortableJS is operating
+                    // on: filtered to the current list and current display mode,
+                    // sorted by position to match DOM order. Using the full
+                    // unfiltered item list would cause old_idx / new_idx to
+                    // reference items from other lists.
+                    let current_list_id = list_id_for_drag();
+                    let current_mode = mode_for_drag.get();
+                    let mut list_items: Vec<Item> = store_clone
+                        .items()
+                        .get()
+                        .into_iter()
+                        .filter(|i| i.list_id == current_list_id)
+                        .filter(|i| match current_mode {
+                            Mode::All => true,
+                            Mode::Active => !i.completed,
+                            Mode::Completed => i.completed,
+                        })
+                        .collect();
+                    list_items.sort_by(|a, b| {
+                        a.position
+                            .partial_cmp(&b.position)
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                    });
 
-                    // Get the item that was moved
-                    if let Some(moved_item) = all_items.get(old_idx) {
-                        // Calculate new position
-                        let new_position = if new_idx == 0 {
-                            // Moving to start
-                            if let Some(first) = all_items.first() {
-                                first.position - 1.0
-                            } else {
-                                1.0
-                            }
-                        } else if new_idx >= all_items.len() - 1 {
-                            // Moving to end
-                            if let Some(last) = all_items.last() {
-                                last.position + 1.0
-                            } else {
-                                1.0
-                            }
-                        } else {
-                            // Moving between items
-                            let before = &all_items[new_idx - 1];
-                            let after = &all_items[new_idx];
-                            (before.position + after.position) / 2.0
-                        };
-
-                        store_clone.update_position(moved_item.id, new_position);
+                    if let Some((item_id, new_position)) =
+                        calculate_reorder_position(&list_items, old_idx, new_idx)
+                    {
+                        store_clone.update_position(item_id, new_position);
                     }
                 }
             });

@@ -306,15 +306,52 @@ impl Mutation {
     }
 }
 
+/// Calculate the new position for a drag-reordered item.
+///
+/// `list_items` must contain **only** the items visible in the drag list —
+/// filtered to the same list ID and the same display mode (Active / Completed /
+/// All), sorted by ascending `position`. This must exactly match the slice of
+/// elements SortableJS is managing; otherwise DOM indices will reference the
+/// wrong items.
+///
+/// `old_idx` and `new_idx` are the 0-based DOM indices reported by SortableJS
+/// in its `onEnd` event.
+///
+/// Returns `Some((item_id, new_position))`, or `None` if the move is a no-op
+/// (`old_idx == new_idx`) or `old_idx` is out of bounds.
+pub fn calculate_reorder_position(
+    list_items: &[Item],
+    old_idx: usize,
+    new_idx: usize,
+) -> Option<(Uuid, f64)> {
+    if old_idx == new_idx {
+        return None;
+    }
+    let moved_item = list_items.get(old_idx)?;
+    let new_position = if new_idx == 0 {
+        // Moving to the start: one step before the current first item.
+        list_items.first().map_or(1.0, |first| first.position - 1.0)
+    } else if new_idx >= list_items.len().saturating_sub(1) {
+        // Moving to the end: one step after the current last item.
+        list_items.last().map_or(1.0, |last| last.position + 1.0)
+    } else {
+        // Moving between two existing items: midpoint of their positions.
+        let before = &list_items[new_idx - 1];
+        let after = &list_items[new_idx];
+        (before.position + after.position) / 2.0
+    };
+    Some((moved_item.id, new_position))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn test_sort_mutations_by_dependency() {
-        let list_id = Uuid::new_v4();
-        let item1_id = Uuid::new_v4();
-        let item2_id = Uuid::new_v4();
+        let list_id = Uuid::now_v7();
+        let item1_id = Uuid::now_v7();
+        let item2_id = Uuid::now_v7();
 
         // Create mutations in random order (worst case: items before lists)
         let mut mutations = vec![
@@ -418,8 +455,8 @@ mod tests {
 
     #[test]
     fn test_sort_mutations_minimal_case() {
-        let list_id = Uuid::new_v4();
-        let item_id = Uuid::new_v4();
+        let list_id = Uuid::now_v7();
+        let item_id = Uuid::now_v7();
 
         // Simplest case: item before list (classic foreign key error scenario)
         let mut mutations = vec![
@@ -465,7 +502,7 @@ mod tests {
     #[test]
     fn test_sort_mutations_single() {
         let mut mutations = vec![Mutation::ListAdd(List {
-            id: Uuid::new_v4(),
+            id: Uuid::now_v7(),
             name: "List".to_string(),
             created_at: 100,
             updated_at: 100,
@@ -479,10 +516,10 @@ mod tests {
 
     #[test]
     fn test_sort_mutations_preserves_stability() {
-        let list_id = Uuid::new_v4();
-        let item1_id = Uuid::new_v4();
-        let item2_id = Uuid::new_v4();
-        let item3_id = Uuid::new_v4();
+        let list_id = Uuid::now_v7();
+        let item1_id = Uuid::now_v7();
+        let item2_id = Uuid::now_v7();
+        let item3_id = Uuid::now_v7();
 
         // Multiple items with same priority - order should be preserved
         let mut mutations = vec![
@@ -538,8 +575,8 @@ mod tests {
 
     #[test]
     fn test_mutations_equal_same_item_add() {
-        let item_id = Uuid::new_v4();
-        let list_id = Uuid::new_v4();
+        let item_id = Uuid::now_v7();
+        let list_id = Uuid::now_v7();
 
         let mutation1 = Mutation::ItemAdd(Item {
             id: item_id,
@@ -567,9 +604,9 @@ mod tests {
 
     #[test]
     fn test_mutations_equal_different_item_ids() {
-        let item1_id = Uuid::new_v4();
-        let item2_id = Uuid::new_v4();
-        let list_id = Uuid::new_v4();
+        let item1_id = Uuid::now_v7();
+        let item2_id = Uuid::now_v7();
+        let list_id = Uuid::now_v7();
 
         let mutation1 = Mutation::ItemAdd(Item {
             id: item1_id,
@@ -597,7 +634,7 @@ mod tests {
 
     #[test]
     fn test_mutations_equal_same_update_title() {
-        let item_id = Uuid::new_v4();
+        let item_id = Uuid::now_v7();
 
         let mutation1 = Mutation::ItemUpdateTitle {
             id: item_id,
@@ -617,7 +654,7 @@ mod tests {
 
     #[test]
     fn test_mutations_equal_different_mutation_types() {
-        let item_id = Uuid::new_v4();
+        let item_id = Uuid::now_v7();
 
         let mutation1 = Mutation::ItemUpdateTitle {
             id: item_id,
@@ -637,7 +674,7 @@ mod tests {
 
     #[test]
     fn test_mutations_equal_list_mutations() {
-        let list_id = Uuid::new_v4();
+        let list_id = Uuid::now_v7();
 
         let mutation1 = Mutation::ListUpdateName {
             id: list_id,
@@ -657,7 +694,7 @@ mod tests {
 
     #[test]
     fn test_mutations_equal_delete_mutations() {
-        let item_id = Uuid::new_v4();
+        let item_id = Uuid::now_v7();
 
         let mutation1 = Mutation::ItemDelete(item_id);
         let mutation2 = Mutation::ItemDelete(item_id);
@@ -665,6 +702,194 @@ mod tests {
         assert!(
             mutation1.equals_for_dedup(&mutation2),
             "Delete mutations for same item should be equal"
+        );
+    }
+
+    // ── calculate_reorder_position ────────────────────────────────────────────
+
+    fn make_item(id: Uuid, list_id: Uuid, position: f64) -> Item {
+        Item {
+            id,
+            list_id,
+            title: format!("item-{position}"),
+            completed: false,
+            position,
+            updated_at: 0,
+        }
+    }
+
+    #[test]
+    fn test_reorder_same_index_is_noop() {
+        let list_id = Uuid::now_v7();
+        let items = vec![
+            make_item(Uuid::now_v7(), list_id, 1.0),
+            make_item(Uuid::now_v7(), list_id, 2.0),
+        ];
+        assert!(
+            calculate_reorder_position(&items, 0, 0).is_none(),
+            "Moving to same index should return None"
+        );
+        assert!(
+            calculate_reorder_position(&items, 1, 1).is_none(),
+            "Moving to same index should return None"
+        );
+    }
+
+    #[test]
+    fn test_reorder_out_of_bounds_old_index() {
+        let list_id = Uuid::now_v7();
+        let items = vec![
+            make_item(Uuid::now_v7(), list_id, 1.0),
+            make_item(Uuid::now_v7(), list_id, 2.0),
+        ];
+        assert!(
+            calculate_reorder_position(&items, 99, 0).is_none(),
+            "Out-of-bounds old_idx should return None"
+        );
+    }
+
+    #[test]
+    fn test_reorder_move_to_start() {
+        let list_id = Uuid::now_v7();
+        let id0 = Uuid::now_v7();
+        let items = vec![
+            make_item(Uuid::now_v7(), list_id, 1.0),
+            make_item(Uuid::now_v7(), list_id, 2.0),
+            make_item(id0, list_id, 3.0), // this item moves to position 0
+        ];
+        let (moved_id, pos) = calculate_reorder_position(&items, 2, 0)
+            .expect("Should return a result");
+        assert_eq!(moved_id, id0, "Should identify the dragged item");
+        assert!(
+            pos < 1.0,
+            "Position before first item ({}) should be < 1.0",
+            pos
+        );
+    }
+
+    #[test]
+    fn test_reorder_move_to_end() {
+        let list_id = Uuid::now_v7();
+        let id0 = Uuid::now_v7();
+        let items = vec![
+            make_item(id0, list_id, 1.0), // this item moves to the end
+            make_item(Uuid::now_v7(), list_id, 2.0),
+            make_item(Uuid::now_v7(), list_id, 3.0),
+        ];
+        let (moved_id, pos) = calculate_reorder_position(&items, 0, 2)
+            .expect("Should return a result");
+        assert_eq!(moved_id, id0, "Should identify the dragged item");
+        assert!(
+            pos > 3.0,
+            "Position after last item ({}) should be > 3.0",
+            pos
+        );
+    }
+
+    #[test]
+    fn test_reorder_move_between_items() {
+        let list_id = Uuid::now_v7();
+        let id_first = Uuid::now_v7();
+        let items = vec![
+            make_item(id_first, list_id, 1.0), // dragged item
+            make_item(Uuid::now_v7(), list_id, 3.0),
+            make_item(Uuid::now_v7(), list_id, 5.0),
+        ];
+        // Move item at index 0 to between index 1 and index 2 (new_idx = 2)
+        // new_idx=2 is the last position (len-1 = 2), so it goes to end
+        // Instead test: move last item (idx=2) to between first two (new_idx=1)
+        let id_last = items[2].id;
+        let (moved_id, pos) = calculate_reorder_position(&items, 2, 1)
+            .expect("Should return a result");
+        assert_eq!(moved_id, id_last, "Should identify the dragged item");
+        // Midpoint of items[0].position=1.0 and items[1].position=3.0 = 2.0
+        assert_eq!(pos, 2.0, "Position should be midpoint of neighbours");
+    }
+
+    /// Reproduces the multi-list bug: when all items from all lists are passed
+    /// (as the component currently does), old_idx 0 returns an item from a
+    /// *different* list rather than the one being viewed.
+    ///
+    /// This test documents the bug by asserting what the broken call actually
+    /// returns. If `calculate_reorder_position` is called with a correctly
+    /// filtered slice (only current-list items), old_idx 0 would return b1_id.
+    /// With the full unfiltered slice, it returns a1_id instead.
+    #[test]
+    fn test_reorder_unfiltered_items_returns_item_from_wrong_list() {
+        let list_a_id = Uuid::now_v7();
+        let list_b_id = Uuid::now_v7();
+
+        let a1_id = Uuid::now_v7();
+        let b1_id = Uuid::now_v7();
+        let b2_id = Uuid::now_v7();
+
+        // Items as they exist in the store: list A items first, then list B.
+        // The user is viewing list B. DOM shows [b1, b2] at indices 0 and 1.
+        // SortableJS reports old_index=0, new_index=1.
+        let all_items = vec![
+            make_item(a1_id, list_a_id, 1.0), // index 0 — wrong list!
+            make_item(Uuid::now_v7(), list_a_id, 2.0),
+            make_item(Uuid::now_v7(), list_a_id, 3.0),
+            make_item(b1_id, list_b_id, 1.0), // index 3 — what user dragged
+            make_item(b2_id, list_b_id, 2.0),
+        ];
+
+        let (moved_id, _) = calculate_reorder_position(&all_items, 0, 1)
+            .expect("Should return a result");
+
+        // BUG: this returns a1_id (from list A) instead of b1_id (from list B).
+        // The test asserts the *observed buggy behaviour* to document the problem.
+        assert_eq!(
+            moved_id, a1_id,
+            "Bug: unfiltered all_items causes item from wrong list to be moved"
+        );
+        assert_ne!(
+            moved_id, b1_id,
+            "Bug: the item the user actually dragged (b1) is NOT what gets moved"
+        );
+    }
+
+    /// Validates the fix: filtering items to the current list before calling
+    /// calculate_reorder_position returns the correct item.
+    #[test]
+    fn test_reorder_filtered_items_returns_item_from_current_list() {
+        let list_a_id = Uuid::now_v7();
+        let list_b_id = Uuid::now_v7();
+
+        let b1_id = Uuid::now_v7();
+        let b2_id = Uuid::now_v7();
+
+        // Same scenario: list A has 3 items, list B has 2 items.
+        // User is viewing list B and drags DOM index 0 to index 1.
+        let all_items = vec![
+            make_item(Uuid::now_v7(), list_a_id, 1.0),
+            make_item(Uuid::now_v7(), list_a_id, 2.0),
+            make_item(Uuid::now_v7(), list_a_id, 3.0),
+            make_item(b1_id, list_b_id, 1.0),
+            make_item(b2_id, list_b_id, 2.0),
+        ];
+
+        // Fix: filter to current list before passing to calculate_reorder_position.
+        let mut list_b_items: Vec<Item> = all_items
+            .into_iter()
+            .filter(|i| i.list_id == list_b_id)
+            .collect();
+        list_b_items.sort_by(|a, b| {
+            a.position
+                .partial_cmp(&b.position)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+
+        let (moved_id, pos) =
+            calculate_reorder_position(&list_b_items, 0, 1).expect("Should return a result");
+
+        // Fix: returns the correct item from list B.
+        assert_eq!(moved_id, b1_id, "Should move b1 (the item the user dragged)");
+        // b1 moved to after b2 (the only other item), so pos > b2.position = 2.0
+        assert!(
+            pos > 2.0,
+            "b1 should be placed after b2, position {} should be > 2.0",
+            pos
         );
     }
 }
