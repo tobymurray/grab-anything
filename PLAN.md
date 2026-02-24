@@ -16,13 +16,15 @@ including `test_reorder_unfiltered_items_returns_item_from_wrong_list`
 (validates the fix). Also fixed pre-existing broken tests that used
 `Uuid::new_v4()` — replaced with `Uuid::now_v7()` throughout.
 
-### 1.2 Fix server mutation dedup bug in apply_server_mutations
+### ~~1.2 Fix server mutation dedup bug in apply_server_mutations~~ ✓ done
 
-**Problem**: In `store.rs:498`, `apply_server_mutations` builds a HashMap to deduplicate incoming mutations. Non-positional, non-add mutations use `None` as the key, so if the server sends an `ItemUpdateTitle` and `ItemSetComplete` for different items in the same batch, one gets dropped.
-
-**Fix**: Use `(mutation_type, target_id)` as the dedup key instead of the current scheme.
-
-**File**: `crates/frontend/src/store.rs`
+Extracted dedup logic into `shared::dedup_item_mutations()`. Old code used `None`
+as the HashMap key for all non-add/non-position mutations, so any two such
+mutations in one batch (e.g. `ItemUpdateTitle` for item A + `ItemSetComplete` for
+item B) collapsed to one. Fix uses `(mutation_type, target_id)` as the key so
+different mutation types for different items are treated as distinct entries.
+`store.rs::apply_server_mutations` now calls the shared function.
+7 tests added to the shared crate, 3 of which reproduce the bug and drove the fix.
 
 ### 1.3 Fix add_item position scoping
 

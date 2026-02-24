@@ -306,6 +306,40 @@ impl Mutation {
     }
 }
 
+/// Deduplicate a batch of item mutations received from the server.
+///
+/// For each `(mutation_type, item_id)` pair, only the last mutation in the
+/// input is kept, so duplicate position-updates or title-updates for the same
+/// item do not fire twice.  `ItemAdd` mutations for items already present in
+/// `existing_item_ids` are discarded.
+///
+/// Returns the surviving mutations in an unspecified order; callers that need a
+/// stable order should sort the result themselves.
+pub fn dedup_item_mutations(mutations: Vec<Mutation>, existing_item_ids: &[Uuid]) -> Vec<Mutation> {
+    // Key: (mutation_type_str, item_id) — uniquely identifies one field of one item.
+    // This ensures that an `ItemUpdateTitle` and an `ItemSetComplete` for the same
+    // item are treated as distinct entries (different fields), while two
+    // `ItemUpdateTitle` mutations for the same item correctly collapse to one
+    // (last-write-wins within the batch).
+    let mut latest: std::collections::HashMap<(&'static str, Uuid), Mutation> =
+        std::collections::HashMap::new();
+
+    for mutation in mutations {
+        match &mutation {
+            Mutation::ItemAdd(item) => {
+                if !existing_item_ids.contains(&item.id) {
+                    latest.insert((mutation.mutation_type(), item.id), mutation);
+                }
+            }
+            _ => {
+                latest.insert((mutation.mutation_type(), mutation.target_id()), mutation);
+            }
+        }
+    }
+
+    latest.into_values().collect()
+}
+
 /// Calculate the new position for a drag-reordered item.
 ///
 /// `list_items` must contain **only** the items visible in the drag list —
@@ -703,6 +737,200 @@ mod tests {
             mutation1.equals_for_dedup(&mutation2),
             "Delete mutations for same item should be equal"
         );
+    }
+
+    // ── dedup_item_mutations ──────────────────────────────────────────────────
+
+    /// Builds a minimal Item for use in dedup tests.
+    fn make_item_for_dedup(id: Uuid, list_id: Uuid) -> Item {
+        Item {
+            id,
+            list_id,
+            title: "item".to_string(),
+            completed: false,
+            position: 1.0,
+            updated_at: 0,
+        }
+    }
+
+    /// When the server sends `ItemUpdateTitle` for one item and `ItemSetComplete`
+    /// for a *different* item in the same batch, both mutations must survive.
+    ///
+    /// This is the canonical reproduction of the bug: with the old HashMap key
+    /// scheme (`None` for everything that isn't `ItemAdd` or `ItemUpdatePosition`),
+    /// the second mutation silently overwrites the first because they share the
+    /// same `None` key.
+    #[test]
+    fn test_dedup_two_different_items_different_types_both_survive() {
+        let item_a = Uuid::now_v7();
+        let item_b = Uuid::now_v7();
+
+        let mutations = vec![
+            Mutation::ItemUpdateTitle {
+                id: item_a,
+                title: "Updated A".to_string(),
+            },
+            Mutation::ItemSetComplete {
+                id: item_b,
+                completed: true,
+            },
+        ];
+
+        let result = dedup_item_mutations(mutations, &[]);
+
+        // BUG: old code returns len=1 because both map to None key.
+        assert_eq!(
+            result.len(),
+            2,
+            "ItemUpdateTitle for item A and ItemSetComplete for item B must both survive \
+             deduplication — they target different items"
+        );
+    }
+
+    /// A batch with ItemUpdateTitle + ItemSetComplete + ItemDelete, each for a
+    /// *different* item, should produce three survivors.  The old `None`-key code
+    /// would collapse all three to one.
+    #[test]
+    fn test_dedup_three_different_items_different_types_all_survive() {
+        let item_a = Uuid::now_v7();
+        let item_b = Uuid::now_v7();
+        let item_c = Uuid::now_v7();
+
+        let mutations = vec![
+            Mutation::ItemUpdateTitle {
+                id: item_a,
+                title: "A title".to_string(),
+            },
+            Mutation::ItemSetComplete {
+                id: item_b,
+                completed: true,
+            },
+            Mutation::ItemDelete(item_c),
+        ];
+
+        let result = dedup_item_mutations(mutations, &[]);
+
+        assert_eq!(
+            result.len(),
+            3,
+            "Three mutations each targeting a different item must all survive"
+        );
+    }
+
+    /// Two `ItemUpdateTitle` mutations for the *same* item: only the last should
+    /// survive (last-write-wins dedup within a batch).
+    #[test]
+    fn test_dedup_same_type_same_item_keeps_last() {
+        let item_id = Uuid::now_v7();
+
+        let mutations = vec![
+            Mutation::ItemUpdateTitle {
+                id: item_id,
+                title: "First title".to_string(),
+            },
+            Mutation::ItemUpdateTitle {
+                id: item_id,
+                title: "Second title".to_string(),
+            },
+        ];
+
+        let result = dedup_item_mutations(mutations, &[]);
+
+        assert_eq!(result.len(), 1, "Two title updates for the same item should collapse to one");
+        match &result[0] {
+            Mutation::ItemUpdateTitle { title, .. } => {
+                assert_eq!(title, "Second title", "Last mutation wins within a batch");
+            }
+            other => panic!("Expected ItemUpdateTitle, got {:?}", other),
+        }
+    }
+
+    /// `ItemUpdateTitle` and `ItemSetComplete` for the *same* item are different
+    /// mutation types and must both be kept — they update independent fields.
+    #[test]
+    fn test_dedup_different_types_same_item_both_survive() {
+        let item_id = Uuid::now_v7();
+
+        let mutations = vec![
+            Mutation::ItemUpdateTitle {
+                id: item_id,
+                title: "Title".to_string(),
+            },
+            Mutation::ItemSetComplete {
+                id: item_id,
+                completed: true,
+            },
+        ];
+
+        let result = dedup_item_mutations(mutations, &[]);
+
+        assert_eq!(
+            result.len(),
+            2,
+            "Title update and complete update for the same item target different fields \
+             and must both survive"
+        );
+    }
+
+    /// `ItemAdd` for an item that already exists locally should be filtered out.
+    #[test]
+    fn test_dedup_item_add_existing_filtered() {
+        let list_id = Uuid::now_v7();
+        let existing_id = Uuid::now_v7();
+
+        let mutations = vec![Mutation::ItemAdd(make_item_for_dedup(existing_id, list_id))];
+
+        let result = dedup_item_mutations(mutations, &[existing_id]);
+
+        assert_eq!(result.len(), 0, "ItemAdd for already-present item must be filtered out");
+    }
+
+    /// `ItemAdd` for a new item (not in existing_item_ids) should be kept.
+    #[test]
+    fn test_dedup_item_add_new_kept() {
+        let list_id = Uuid::now_v7();
+        let new_id = Uuid::now_v7();
+
+        let mutations = vec![Mutation::ItemAdd(make_item_for_dedup(new_id, list_id))];
+
+        let result = dedup_item_mutations(mutations, &[]);
+
+        assert_eq!(result.len(), 1, "ItemAdd for a new item should be kept");
+    }
+
+    /// Multiple `ItemUpdatePosition` mutations for the same item: only the last
+    /// should survive.
+    #[test]
+    fn test_dedup_position_updates_same_item_keeps_last() {
+        let item_id = Uuid::now_v7();
+
+        let mutations = vec![
+            Mutation::ItemUpdatePosition {
+                id: item_id,
+                position: 1.0,
+            },
+            Mutation::ItemUpdatePosition {
+                id: item_id,
+                position: 5.0,
+            },
+        ];
+
+        let result = dedup_item_mutations(mutations, &[]);
+
+        assert_eq!(result.len(), 1, "Duplicate position updates for same item collapse to one");
+        match &result[0] {
+            Mutation::ItemUpdatePosition { position, .. } => {
+                assert_eq!(*position, 5.0, "Last position update wins");
+            }
+            other => panic!("Expected ItemUpdatePosition, got {:?}", other),
+        }
+    }
+
+    /// An empty input yields an empty output.
+    #[test]
+    fn test_dedup_empty_input() {
+        let result = dedup_item_mutations(vec![], &[]);
+        assert_eq!(result.len(), 0);
     }
 
     // ── calculate_reorder_position ────────────────────────────────────────────

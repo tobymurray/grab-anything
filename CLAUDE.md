@@ -403,7 +403,7 @@ See [AUDIT.md](./AUDIT.md) for the complete risk assessment. Key issues:
 - LWW conflict resolution not implemented (timestamps regenerated on apply)
 - List offline persistence gap (lists not individually saved to IndexedDB)
 - SortableJS position calculation indexes into all items, not current list
-- Server mutation dedup bug (HashMap key collision in `apply_server_mutations`)
+- ~~Server mutation dedup bug (HashMap key collision in `apply_server_mutations`)~~ — fixed: `shared::dedup_item_mutations()` uses `(mutation_type, target_id)` key
 - SQLite FK constraints not enforced (`PRAGMA foreign_keys = ON` missing)
 - CORS config ignored (always allows Any)
 - `create_list()`/`delete_list()` bypass unified mutation pipeline

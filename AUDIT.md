@@ -66,7 +66,7 @@ crates/backend/               — Axum 0.8 server
 | # | Risk | Location | Detail |
 |---|------|----------|--------|
 | 3 | SortableJS position bug | `item_list_view.rs:140-164` | Drag handler indexes into all-items array using DOM indices from current-list-only view. Wrong positions in multi-list. |
-| 4 | Server mutation dedup bug | `store.rs:498` | `apply_server_mutations` uses `None` as HashMap key for non-positional mutations. Only the last such mutation survives per batch. |
+| ~~4~~ | ~~Server mutation dedup bug~~ | ~~`store.rs:498`~~ | **Fixed**: extracted to `shared::dedup_item_mutations()` with `(mutation_type, target_id)` key. 7 tests in shared crate. |
 | 5 | SQLite FK not enabled | `db.rs` | `PRAGMA foreign_keys = ON` never set. `ON DELETE CASCADE` and FK constraints are decorative. Code compensates with manual checks. |
 | 6 | CORS always allows Any | `main.rs:63-67` | Config parsed and logged but ignored. `CorsLayer::new().allow_origin(Any)` always applied. |
 

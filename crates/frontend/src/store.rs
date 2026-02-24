@@ -471,42 +471,17 @@ impl ItemStore {
             });
         }
 
-        // Group item mutations by item ID to keep only the latest position update per item
-        let mut latest_mutations: std::collections::HashMap<Option<uuid::Uuid>, Mutation> =
-            std::collections::HashMap::new();
+        // Deduplicate item mutations: keep only the latest mutation per
+        // (mutation_type, item_id) pair; discard ItemAdd for items already present.
+        let existing_ids: Vec<uuid::Uuid> = self
+            .items
+            .with_untracked(|items| items.iter().map(|i| i.id).collect());
+        let deduped = shared::dedup_item_mutations(item_mutations, &existing_ids);
 
-        for mutation in item_mutations {
-            match &mutation {
-                Mutation::ItemAdd(item) => {
-                    // Only apply if item doesn't exist
-                    let exists = self
-                        .items
-                        .with_untracked(|items| items.iter().any(|i| i.id == item.id));
-
-                    if !exists {
-                        debug_log!("  ✅ Will add: {}", item.title);
-                        latest_mutations.insert(Some(item.id), mutation);
-                    } else {
-                        debug_log!("  ⏭️  Item already exists: {}", item.title);
-                    }
-                }
-                Mutation::ItemUpdatePosition { id, .. } => {
-                    // Keep only the latest position update for each item
-                    latest_mutations.insert(Some(*id), mutation);
-                }
-                _ => {
-                    latest_mutations.insert(None, mutation);
-                }
-            }
-        }
-
-        debug_log!(
-            "  Applying {} unique item mutations",
-            latest_mutations.len()
-        );
+        debug_log!("  Applying {} unique item mutations", deduped.len());
 
         // Apply the deduplicated item mutations
-        for (_key, mutation) in latest_mutations {
+        for mutation in deduped {
             debug_log!("  Applying: {:?}", mutation);
 
             // Apply to local state (use tracked update to notify UI)
