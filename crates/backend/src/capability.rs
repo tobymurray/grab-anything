@@ -111,10 +111,10 @@ pub async fn verify_token(pool: &SqlitePool, token: &str) -> Result<Option<Token
 
     // Check if token is expired
     let expires_at: Option<i64> = row.try_get("expires_at")?;
-    if let Some(exp) = expires_at {
-        if now > exp {
-            return Ok(None);
-        }
+    if let Some(exp) = expires_at
+        && now > exp
+    {
+        return Ok(None);
     }
 
     // Parse list_id
@@ -123,8 +123,9 @@ pub async fn verify_token(pool: &SqlitePool, token: &str) -> Result<Option<Token
 
     // Parse permission
     let permission_str: String = row.try_get("permission")?;
-    let permission = Permission::from_str(&permission_str)
-        .ok_or_else(|| anyhow::anyhow!("Invalid permission: {}", permission_str))?;
+    let permission = permission_str
+        .parse::<Permission>()
+        .map_err(|_| anyhow::anyhow!("Invalid permission: {}", permission_str))?;
 
     let created_at: i64 = row.try_get("created_at")?;
 
@@ -227,8 +228,9 @@ impl<'r> sqlx::FromRow<'r, sqlx::sqlite::SqliteRow> for TokenRecord {
         let list_id = Uuid::parse_str(&list_id_str).map_err(|e| sqlx::Error::Decode(Box::new(e)))?;
 
         let permission_str: String = row.try_get("permission")?;
-        let permission = Permission::from_str(&permission_str)
-            .ok_or_else(|| sqlx::Error::Decode(format!("Invalid permission: {}", permission_str).into()))?;
+        let permission = permission_str
+            .parse::<Permission>()
+            .map_err(|_| sqlx::Error::Decode(format!("Invalid permission: {}", permission_str).into()))?;
 
         Ok(TokenRecord {
             id: row.try_get("id")?,
@@ -299,13 +301,13 @@ mod tests {
         assert_eq!(Permission::Read.as_str(), "read");
         assert_eq!(Permission::Write.as_str(), "write");
 
-        assert_eq!(Permission::from_str("read"), Some(Permission::Read));
-        assert_eq!(Permission::from_str("write"), Some(Permission::Write));
-        assert_eq!(Permission::from_str("invalid"), None);
+        assert_eq!("read".parse::<Permission>(), Ok(Permission::Read));
+        assert_eq!("write".parse::<Permission>(), Ok(Permission::Write));
+        assert!("invalid".parse::<Permission>().is_err());
 
         // Case insensitive
-        assert_eq!(Permission::from_str("READ"), Some(Permission::Read));
-        assert_eq!(Permission::from_str("WRITE"), Some(Permission::Write));
+        assert_eq!("READ".parse::<Permission>(), Ok(Permission::Read));
+        assert_eq!("WRITE".parse::<Permission>(), Ok(Permission::Write));
     }
 }
 

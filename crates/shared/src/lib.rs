@@ -23,20 +23,23 @@ impl Permission {
         true
     }
 
-    /// Parse permission from string (for database storage)
-    pub fn from_str(s: &str) -> Option<Self> {
-        match s.to_lowercase().as_str() {
-            "read" => Some(Permission::Read),
-            "write" => Some(Permission::Write),
-            _ => None,
-        }
-    }
-
     /// Convert permission to string (for database storage)
     pub fn as_str(&self) -> &'static str {
         match self {
             Permission::Read => "read",
             Permission::Write => "write",
+        }
+    }
+}
+
+impl std::str::FromStr for Permission {
+    type Err = ();
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.to_lowercase().as_str() {
+            "read" => Ok(Permission::Read),
+            "write" => Ok(Permission::Write),
+            _ => Err(()),
         }
     }
 }

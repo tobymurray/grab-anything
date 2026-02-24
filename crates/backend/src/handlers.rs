@@ -422,8 +422,10 @@ pub async fn create_list_token(
     let _list = state.db.get_list(list_id).await?.ok_or(ApiError::NotFound)?;
 
     // Parse permission
-    let permission = shared::Permission::from_str(&req.permission)
-        .ok_or_else(|| ApiError::BadRequest("Invalid permission".to_string()))?;
+    let permission = req
+        .permission
+        .parse::<shared::Permission>()
+        .map_err(|_| ApiError::BadRequest("Invalid permission".to_string()))?;
 
     // Check if any tokens exist for this list
     let existing_tokens = list_tokens_for_list(state.db.pool(), list_id).await?;
@@ -482,9 +484,10 @@ pub async fn create_list_token_authenticated(
     require_write(&token_info)?;
 
     // Parse permission for new token
-    let permission = shared::Permission::from_str(&req.permission).ok_or_else(|| {
-        AuthError::InternalError // Invalid permission in request
-    })?;
+    let permission = req
+        .permission
+        .parse::<shared::Permission>()
+        .map_err(|_| AuthError::InternalError)?; // Invalid permission in request
 
     tracing::info!(
         list_id = %list_id,
