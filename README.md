@@ -1,22 +1,15 @@
 # Grab Anything
 
-A local-first, real-time sync application for managing lists and items, built with Rust, Leptos, and Axum.
+A local-first, real-time sync application for managing lists and items, built with Rust, Leptos (WASM), and Axum.
 
 ## Features
 
-- **Local-first**: Works offline with IndexedDB persistence
-- **Real-time sync**: WebSocket-based mutation broadcasting
+- **Local-first**: Works offline with IndexedDB persistence and service worker
+- **Real-time sync**: WebSocket-based mutation broadcasting with HTTP fallback
 - **Multi-list support**: Organize items into multiple lists
-- **Conflict-free**: Last-Write-Wins conflict resolution
-- **Idempotent mutations**: Safe retry and duplicate handling
-- **CRDT architecture**: Operation-based mutation system
-
-## Documentation
-
-- **[API.md](./API.md)** - API usage guide with examples
-- **[openapi.yaml](./openapi.yaml)** - Complete OpenAPI 3.0 specification
-- **[CLAUDE.md](./CLAUDE.md)** - Development guide for Claude Code
-- **[LOCAL_FIRST_PLAN.md](./LOCAL_FIRST_PLAN.md)** - Architecture details
+- **Idempotent mutations**: All operations safe to retry and deduplicate
+- **Drag-and-drop reordering**: SortableJS-powered item reordering with fractional positions
+- **PWA**: Installable, works offline, auto-updates
 
 ## Quick Start
 
@@ -28,12 +21,12 @@ A local-first, real-time sync application for managing lists and items, built wi
 
 ### Running Locally
 
-**Terminal 1 - Backend:**
+**Terminal 1 — Backend:**
 ```bash
 cargo run -p backend
 ```
 
-**Terminal 2 - Frontend:**
+**Terminal 2 — Frontend:**
 ```bash
 cd crates/frontend
 trunk serve
@@ -46,59 +39,36 @@ Navigate to http://localhost:8080
 ```
 grab-anything/
 ├── crates/
-│   ├── backend/       # Axum server (REST + WebSocket)
-│   ├── frontend/      # Leptos WebAssembly app
-│   └── shared/        # Shared types and mutation logic
-├── openapi.yaml       # API specification
-├── API.md            # API documentation
-└── CLAUDE.md         # Development guide
+│   ├── backend/       # Axum server (REST + WebSocket + SQLite)
+│   ├── frontend/      # Leptos WASM app (IndexedDB + service worker)
+│   └── shared/        # Mutation enum, Item/List types, shared helpers
+├── deployment/        # Systemd service, Caddyfile
+├── openapi.yaml       # OpenAPI 3.0 specification
+└── API.md             # API usage guide
 ```
 
-## Frontend (Leptos + Trunk)
+## Architecture
 
-The frontend is built as a WebAssembly application using Trunk.
+All state changes flow through a unified `Mutation` enum (9 variants covering list and item CRUD). Mutations are idempotent, dependency-sorted, and applied consistently across IndexedDB (frontend), in-memory signals (UI), and SQLite (backend).
 
-### Prerequisites
+**Sync**: WebSocket for real-time broadcast, HTTP POST `/api/sync` as periodic fallback (every 5s). Pending mutations queue in IndexedDB for offline support.
 
-Install Trunk:
+See [CLAUDE.md](./CLAUDE.md) for full architectural details.
 
-``` bash
-cargo install trunk
+## Known Limitations
+
+- Conflict resolution is "last mutation processed wins", not true timestamp-based LWW
+- List mutations not individually persisted to IndexedDB (offline list creation has a gap)
+- Capability token auth system is built but not enforced on data endpoints
+- No frontend unit tests
+- CORS is hardcoded to allow all origins
+
+See [AUDIT.md](./AUDIT.md) for the complete risk assessment and roadmap.
+
+## Deployment
+
+```bash
+./deploy.sh
 ```
 
-Add the required WebAssembly target:
-
-``` bash
-rustup target add wasm32-unknown-unknown
-```
-
-### Building the frontend
-
-From the project root:
-
-``` bash
-cd crates/frontend
-trunk build --release
-```
-
-The compiled output is written to:
-
-    crates/frontend/dist/
-
-### Development mode
-
-For live-reloading during development:
-
-``` bash
-cd crates/frontend
-trunk serve
-```
-
-This starts a local HTTP server and rebuilds automatically when files
-change.
-
-### Deployment
-
-The `dist/` directory contains all files needed for static hosting
-(HTML, JS, WASM, and assets). These files can be deployed to any web
-server or included in an automated CI build artifact.
+Deploys to VPS via SSH. Backend runs as systemd service behind Caddy reverse proxy with automatic HTTPS.
