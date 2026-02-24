@@ -23,8 +23,7 @@ impl Config {
             .parse()
             .map_err(|e| anyhow::anyhow!("Invalid BIND_ADDRESS format: {}", e))?;
 
-        let database_url =
-            std::env::var("DATABASE_URL").unwrap_or_else(|_| "sqlite:grocery.db".to_string());
+        let database_url = std::env::var("DATABASE_URL").unwrap_or_else(|_| "sqlite:grocery.db".to_string());
 
         let cors_origins = std::env::var("CORS_ORIGINS")
             .unwrap_or_else(|_| "http://localhost:8080".to_string())
@@ -33,8 +32,7 @@ impl Config {
             .filter(|s| !s.is_empty())
             .collect();
 
-        let static_files_path =
-            std::env::var("STATIC_FILES_PATH").unwrap_or_else(|_| "../frontend/dist".to_string());
+        let static_files_path = std::env::var("STATIC_FILES_PATH").unwrap_or_else(|_| "../frontend/dist".to_string());
 
         Ok(Config {
             bind_address,

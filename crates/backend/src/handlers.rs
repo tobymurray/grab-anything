@@ -14,13 +14,10 @@ use tracing::{debug, error, info, warn};
 use uuid::Uuid;
 
 use crate::{
-    capability::{
-        AuthError, create_token, list_tokens_for_list, require_write, revoke_token,
-        verify_token_string,
-    },
+    capability::{AuthError, create_token, list_tokens_for_list, require_write, revoke_token, verify_token_string},
     models::{
-        CreateItemRequest, CreateListRequest, CreateTokenRequest, CreateTokenResponse, DbItem,
-        DbList, SyncRequest, SyncResponse, TokenInfoResponse, UpdateItemRequest, WsMessage,
+        CreateItemRequest, CreateListRequest, CreateTokenRequest, CreateTokenResponse, DbItem, DbList, SyncRequest,
+        SyncResponse, TokenInfoResponse, UpdateItemRequest, WsMessage,
     },
     state::AppState,
 };
@@ -116,10 +113,7 @@ pub async fn create_item(
     // Log mutation and broadcast using unified mutation system
     let mutation = Mutation::ItemAdd(item.to_item());
     let timestamp = chrono::Utc::now().timestamp_millis();
-    state
-        .db
-        .log_unified_mutation(&mutation, timestamp, "api", 0)
-        .await?;
+    state.db.log_unified_mutation(&mutation, timestamp, "api", 0).await?;
     state.broadcast_mutation(mutation);
 
     Ok(Json(item))
@@ -162,10 +156,7 @@ pub async fn update_item(
 
     // Log and broadcast mutations using unified mutation system
     for (idx, mutation) in mutations.iter().enumerate() {
-        state
-            .db
-            .log_unified_mutation(mutation, now, "api", idx as i64)
-            .await?;
+        state.db.log_unified_mutation(mutation, now, "api", idx as i64).await?;
         state.broadcast_mutation(mutation.clone());
     }
 
@@ -173,19 +164,13 @@ pub async fn update_item(
 }
 
 /// DELETE /api/items/:id - Delete an item
-pub async fn delete_item(
-    State(state): State<AppState>,
-    Path(id): Path<Uuid>,
-) -> Result<StatusCode, ApiError> {
+pub async fn delete_item(State(state): State<AppState>, Path(id): Path<Uuid>) -> Result<StatusCode, ApiError> {
     state.db.delete_item(id).await?;
 
     // Log mutation and broadcast using unified mutation system
     let mutation = Mutation::ItemDelete(id);
     let timestamp = chrono::Utc::now().timestamp_millis();
-    state
-        .db
-        .log_unified_mutation(&mutation, timestamp, "api", 0)
-        .await?;
+    state.db.log_unified_mutation(&mutation, timestamp, "api", 0).await?;
     state.broadcast_mutation(mutation);
 
     Ok(StatusCode::NO_CONTENT)
@@ -267,10 +252,7 @@ pub async fn sync_mutations(
         last_sync
     );
 
-    Ok(Json(SyncResponse {
-        mutations,
-        timestamp,
-    }))
+    Ok(Json(SyncResponse { mutations, timestamp }))
 }
 
 /// GET /api/ws - WebSocket endpoint for real-time sync
@@ -437,11 +419,7 @@ pub async fn create_list_token(
     Json(req): Json<CreateTokenRequest>,
 ) -> Result<Json<CreateTokenResponse>, ApiError> {
     // Verify list exists
-    let _list = state
-        .db
-        .get_list(list_id)
-        .await?
-        .ok_or(ApiError::NotFound)?;
+    let _list = state.db.get_list(list_id).await?.ok_or(ApiError::NotFound)?;
 
     // Parse permission
     let permission = shared::Permission::from_str(&req.permission)

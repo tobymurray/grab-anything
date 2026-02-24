@@ -434,11 +434,10 @@ impl Database {
     }
 
     pub async fn is_list_deleted(&self, list_id: Uuid) -> Result<bool> {
-        let result: Option<(i64,)> =
-            sqlx::query_as("SELECT deleted_at FROM deleted_lists WHERE list_id = ?")
-                .bind(list_id.to_string())
-                .fetch_optional(&self.pool)
-                .await?;
+        let result: Option<(i64,)> = sqlx::query_as("SELECT deleted_at FROM deleted_lists WHERE list_id = ?")
+            .bind(list_id.to_string())
+            .fetch_optional(&self.pool)
+            .await?;
 
         Ok(result.is_some())
     }
@@ -567,10 +566,7 @@ impl Database {
                 .execute(&mut *tx)
                 .await?;
 
-                tracing::info!(
-                    "🗑️  Deleted list {} with CASCADE (tombstone created)",
-                    list_id
-                );
+                tracing::info!("🗑️  Deleted list {} with CASCADE (tombstone created)", list_id);
             }
 
             Mutation::ItemAdd(item) => {
@@ -582,18 +578,14 @@ impl Database {
                         .await?;
 
                 if is_deleted.is_some() {
-                    return Err(anyhow::anyhow!(
-                        "Cannot add item to deleted list {}",
-                        item.list_id
-                    ));
+                    return Err(anyhow::anyhow!("Cannot add item to deleted list {}", item.list_id));
                 }
 
                 // Verify list exists
-                let list_exists: Option<(String,)> =
-                    sqlx::query_as("SELECT id FROM lists WHERE id = ?")
-                        .bind(item.list_id.to_string())
-                        .fetch_optional(&mut *tx)
-                        .await?;
+                let list_exists: Option<(String,)> = sqlx::query_as("SELECT id FROM lists WHERE id = ?")
+                    .bind(item.list_id.to_string())
+                    .fetch_optional(&mut *tx)
+                    .await?;
 
                 if list_exists.is_none() {
                     return Err(anyhow::anyhow!("List {} does not exist", item.list_id));
@@ -742,10 +734,7 @@ impl Database {
     /// Get mutations since a given timestamp, ordered by (timestamp, device_id, sequence_number)
     /// Part of the multi-list migration plan - not yet wired to handlers
     #[allow(dead_code)]
-    pub async fn get_mutations_since_unified(
-        &self,
-        timestamp: i64,
-    ) -> Result<Vec<(Mutation, i64, String, i64)>> {
+    pub async fn get_mutations_since_unified(&self, timestamp: i64) -> Result<Vec<(Mutation, i64, String, i64)>> {
         let records = sqlx::query(
             r#"
             SELECT data, timestamp, device_id, sequence_number
@@ -781,9 +770,7 @@ mod tests {
 
     /// Helper to create an in-memory SQLite database for testing
     async fn create_test_db() -> Database {
-        Database::new(":memory:")
-            .await
-            .expect("Failed to create test database")
+        Database::new(":memory:").await.expect("Failed to create test database")
     }
 
     #[tokio::test]
@@ -802,9 +789,7 @@ mod tests {
             updated_at: 100,
         });
 
-        let result = db
-            .apply_mutation(&item_mutation, 100, "test-device", 0)
-            .await;
+        let result = db.apply_mutation(&item_mutation, 100, "test-device", 0).await;
 
         // Should fail with foreign key error
         assert!(
@@ -866,9 +851,7 @@ mod tests {
         // Apply mutations in order (simulating sync handler)
         for (idx, mutation) in mutations.iter().enumerate() {
             let timestamp = 100 + idx as i64;
-            let result = db
-                .apply_mutation(mutation, timestamp, "test-device", idx as i64)
-                .await;
+            let result = db.apply_mutation(mutation, timestamp, "test-device", idx as i64).await;
 
             assert!(
                 result.is_ok(),
@@ -881,11 +864,7 @@ mod tests {
 
         // Verify final state
         let lists = db.get_all_lists().await.unwrap();
-        assert_eq!(
-            lists.len(),
-            1,
-            "Should have 1 list (no default list auto-created)"
-        );
+        assert_eq!(lists.len(), 1, "Should have 1 list (no default list auto-created)");
 
         let list = db.get_list(list_id).await.unwrap();
         assert!(list.is_some(), "List should exist");
@@ -924,10 +903,7 @@ mod tests {
         // Apply item BEFORE list exists - should FAIL
         let result = db.apply_mutation(&item_add, 100, "test-device", 0).await;
 
-        assert!(
-            result.is_err(),
-            "Out-of-order sync should fail with foreign key error"
-        );
+        assert!(result.is_err(), "Out-of-order sync should fail with foreign key error");
 
         // Now add the list
         let list_add = Mutation::ListAdd(List {
@@ -944,11 +920,7 @@ mod tests {
 
         // But the item was never created
         let items = db.get_items_for_list(list_id).await.unwrap();
-        assert_eq!(
-            items.len(),
-            0,
-            "Item should not exist due to failed insertion"
-        );
+        assert_eq!(items.len(), 0, "Item should not exist due to failed insertion");
     }
 
     #[tokio::test]
@@ -967,9 +939,7 @@ mod tests {
 
         // Apply the same mutation 3 times
         for i in 0..3 {
-            let result = db
-                .apply_mutation(&list_mutation, 100, "test-device", i)
-                .await;
+            let result = db.apply_mutation(&list_mutation, 100, "test-device", i).await;
             assert!(result.is_ok(), "Idempotent mutation {} should succeed", i);
         }
 
@@ -1025,10 +995,7 @@ mod tests {
             .unwrap();
 
         // List should be deleted
-        assert!(
-            db.get_list(list_id).await.unwrap().is_none(),
-            "List should be deleted"
-        );
+        assert!(db.get_list(list_id).await.unwrap().is_none(), "List should be deleted");
 
         // Items should be CASCADE deleted
         assert_eq!(

@@ -58,12 +58,7 @@ impl Item {
         Self::new_with_timestamp(list_id, title, position, current_timestamp_ms())
     }
 
-    pub fn new_with_timestamp(
-        list_id: Uuid,
-        title: impl Into<String>,
-        position: f64,
-        updated_at: i64,
-    ) -> Self {
+    pub fn new_with_timestamp(list_id: Uuid, title: impl Into<String>, position: f64, updated_at: i64) -> Self {
         Self {
             id: Uuid::now_v7(),
             list_id,
@@ -286,18 +281,14 @@ impl Mutation {
             // List mutations
             (ListAdd(list_a), ListAdd(list_b)) => list_a.id == list_b.id,
             (ListUpdateName { id: id_a, .. }, ListUpdateName { id: id_b, .. }) => id_a == id_b,
-            (ListUpdatePosition { id: id_a, .. }, ListUpdatePosition { id: id_b, .. }) => {
-                id_a == id_b
-            }
+            (ListUpdatePosition { id: id_a, .. }, ListUpdatePosition { id: id_b, .. }) => id_a == id_b,
             (ListDelete(id_a), ListDelete(id_b)) => id_a == id_b,
 
             // Item mutations
             (ItemAdd(item_a), ItemAdd(item_b)) => item_a.id == item_b.id,
             (ItemUpdateTitle { id: id_a, .. }, ItemUpdateTitle { id: id_b, .. }) => id_a == id_b,
             (ItemSetComplete { id: id_a, .. }, ItemSetComplete { id: id_b, .. }) => id_a == id_b,
-            (ItemUpdatePosition { id: id_a, .. }, ItemUpdatePosition { id: id_b, .. }) => {
-                id_a == id_b
-            }
+            (ItemUpdatePosition { id: id_a, .. }, ItemUpdatePosition { id: id_b, .. }) => id_a == id_b,
             (ItemDelete(id_a), ItemDelete(id_b)) => id_a == id_b,
 
             // Different types are not equal
@@ -321,8 +312,7 @@ pub fn dedup_item_mutations(mutations: Vec<Mutation>, existing_item_ids: &[Uuid]
     // item are treated as distinct entries (different fields), while two
     // `ItemUpdateTitle` mutations for the same item correctly collapse to one
     // (last-write-wins within the batch).
-    let mut latest: std::collections::HashMap<(&'static str, Uuid), Mutation> =
-        std::collections::HashMap::new();
+    let mut latest: std::collections::HashMap<(&'static str, Uuid), Mutation> = std::collections::HashMap::new();
 
     for mutation in mutations {
         match &mutation {
@@ -353,11 +343,7 @@ pub fn dedup_item_mutations(mutations: Vec<Mutation>, existing_item_ids: &[Uuid]
 ///
 /// Returns `Some((item_id, new_position))`, or `None` if the move is a no-op
 /// (`old_idx == new_idx`) or `old_idx` is out of bounds.
-pub fn calculate_reorder_position(
-    list_items: &[Item],
-    old_idx: usize,
-    new_idx: usize,
-) -> Option<(Uuid, f64)> {
+pub fn calculate_reorder_position(list_items: &[Item], old_idx: usize, new_idx: usize) -> Option<(Uuid, f64)> {
     if old_idx == new_idx {
         return None;
     }
@@ -457,14 +443,8 @@ mod tests {
         // 8. ListDelete (priority 4.1)
 
         assert_eq!(types[0], "ListAdd", "ListAdd should be first");
-        assert_eq!(
-            types[1], "ListUpdateName",
-            "ListUpdateName should be second"
-        );
-        assert_eq!(
-            types[2], "ListUpdatePosition",
-            "ListUpdatePosition should be third"
-        );
+        assert_eq!(types[1], "ListUpdateName", "ListUpdateName should be second");
+        assert_eq!(types[2], "ListUpdatePosition", "ListUpdatePosition should be third");
 
         // ItemAdd mutations (order among same priority is preserved)
         assert!(
@@ -472,18 +452,9 @@ mod tests {
             "ItemAdd mutations should come after list operations"
         );
 
-        assert_eq!(
-            types[5], "ItemUpdateTitle",
-            "ItemUpdateTitle should come after ItemAdd"
-        );
-        assert_eq!(
-            types[6], "ItemSetComplete",
-            "ItemSetComplete should come after updates"
-        );
-        assert_eq!(
-            types[7], "ItemDelete",
-            "ItemDelete should come before ListDelete"
-        );
+        assert_eq!(types[5], "ItemUpdateTitle", "ItemUpdateTitle should come after ItemAdd");
+        assert_eq!(types[6], "ItemSetComplete", "ItemSetComplete should come after updates");
+        assert_eq!(types[7], "ItemDelete", "ItemDelete should come before ListDelete");
         assert_eq!(types[8], "ListDelete", "ListDelete should be last");
     }
 
@@ -519,11 +490,7 @@ mod tests {
             "ListAdd",
             "List must come before items that reference it"
         );
-        assert_eq!(
-            mutations[1].mutation_type(),
-            "ItemAdd",
-            "Item must come after its list"
-        );
+        assert_eq!(mutations[1].mutation_type(), "ItemAdd", "Item must come after its list");
     }
 
     #[test]
@@ -836,7 +803,11 @@ mod tests {
 
         let result = dedup_item_mutations(mutations, &[]);
 
-        assert_eq!(result.len(), 1, "Two title updates for the same item should collapse to one");
+        assert_eq!(
+            result.len(),
+            1,
+            "Two title updates for the same item should collapse to one"
+        );
         match &result[0] {
             Mutation::ItemUpdateTitle { title, .. } => {
                 assert_eq!(title, "Second title", "Last mutation wins within a batch");
@@ -917,7 +888,11 @@ mod tests {
 
         let result = dedup_item_mutations(mutations, &[]);
 
-        assert_eq!(result.len(), 1, "Duplicate position updates for same item collapse to one");
+        assert_eq!(
+            result.len(),
+            1,
+            "Duplicate position updates for same item collapse to one"
+        );
         match &result[0] {
             Mutation::ItemUpdatePosition { position, .. } => {
                 assert_eq!(*position, 5.0, "Last position update wins");
@@ -985,14 +960,9 @@ mod tests {
             make_item(Uuid::now_v7(), list_id, 2.0),
             make_item(id0, list_id, 3.0), // this item moves to position 0
         ];
-        let (moved_id, pos) = calculate_reorder_position(&items, 2, 0)
-            .expect("Should return a result");
+        let (moved_id, pos) = calculate_reorder_position(&items, 2, 0).expect("Should return a result");
         assert_eq!(moved_id, id0, "Should identify the dragged item");
-        assert!(
-            pos < 1.0,
-            "Position before first item ({}) should be < 1.0",
-            pos
-        );
+        assert!(pos < 1.0, "Position before first item ({}) should be < 1.0", pos);
     }
 
     #[test]
@@ -1004,14 +974,9 @@ mod tests {
             make_item(Uuid::now_v7(), list_id, 2.0),
             make_item(Uuid::now_v7(), list_id, 3.0),
         ];
-        let (moved_id, pos) = calculate_reorder_position(&items, 0, 2)
-            .expect("Should return a result");
+        let (moved_id, pos) = calculate_reorder_position(&items, 0, 2).expect("Should return a result");
         assert_eq!(moved_id, id0, "Should identify the dragged item");
-        assert!(
-            pos > 3.0,
-            "Position after last item ({}) should be > 3.0",
-            pos
-        );
+        assert!(pos > 3.0, "Position after last item ({}) should be > 3.0", pos);
     }
 
     #[test]
@@ -1027,8 +992,7 @@ mod tests {
         // new_idx=2 is the last position (len-1 = 2), so it goes to end
         // Instead test: move last item (idx=2) to between first two (new_idx=1)
         let id_last = items[2].id;
-        let (moved_id, pos) = calculate_reorder_position(&items, 2, 1)
-            .expect("Should return a result");
+        let (moved_id, pos) = calculate_reorder_position(&items, 2, 1).expect("Should return a result");
         assert_eq!(moved_id, id_last, "Should identify the dragged item");
         // Midpoint of items[0].position=1.0 and items[1].position=3.0 = 2.0
         assert_eq!(pos, 2.0, "Position should be midpoint of neighbours");
@@ -1062,8 +1026,7 @@ mod tests {
             make_item(b2_id, list_b_id, 2.0),
         ];
 
-        let (moved_id, _) = calculate_reorder_position(&all_items, 0, 1)
-            .expect("Should return a result");
+        let (moved_id, _) = calculate_reorder_position(&all_items, 0, 1).expect("Should return a result");
 
         // BUG: this returns a1_id (from list A) instead of b1_id (from list B).
         // The test asserts the *observed buggy behaviour* to document the problem.
@@ -1098,18 +1061,10 @@ mod tests {
         ];
 
         // Fix: filter to current list before passing to calculate_reorder_position.
-        let mut list_b_items: Vec<Item> = all_items
-            .into_iter()
-            .filter(|i| i.list_id == list_b_id)
-            .collect();
-        list_b_items.sort_by(|a, b| {
-            a.position
-                .partial_cmp(&b.position)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
+        let mut list_b_items: Vec<Item> = all_items.into_iter().filter(|i| i.list_id == list_b_id).collect();
+        list_b_items.sort_by(|a, b| a.position.partial_cmp(&b.position).unwrap_or(std::cmp::Ordering::Equal));
 
-        let (moved_id, pos) =
-            calculate_reorder_position(&list_b_items, 0, 1).expect("Should return a result");
+        let (moved_id, pos) = calculate_reorder_position(&list_b_items, 0, 1).expect("Should return a result");
 
         // Fix: returns the correct item from list B.
         assert_eq!(moved_id, b1_id, "Should move b1 (the item the user dragged)");

@@ -4,9 +4,7 @@ use uuid::Uuid;
 
 /// Helper to create an in-memory SQLite database for testing
 async fn create_test_db() -> Database {
-    let db = Database::new(":memory:")
-        .await
-        .expect("Failed to create test database");
+    let db = Database::new(":memory:").await.expect("Failed to create test database");
     db
 }
 
@@ -26,9 +24,7 @@ async fn test_list_must_exist_before_items() {
         updated_at: 100,
     });
 
-    let result = db
-        .apply_mutation(&item_mutation, 100, "test-device", 0)
-        .await;
+    let result = db.apply_mutation(&item_mutation, 100, "test-device", 0).await;
 
     // Should fail with foreign key error
     assert!(
@@ -90,9 +86,7 @@ async fn test_dependency_ordered_sync_succeeds() {
     // Apply mutations in order (simulating sync handler)
     for (idx, mutation) in mutations.iter().enumerate() {
         let timestamp = 100 + idx as i64;
-        let result = db
-            .apply_mutation(mutation, timestamp, "test-device", idx as i64)
-            .await;
+        let result = db.apply_mutation(mutation, timestamp, "test-device", idx as i64).await;
 
         assert!(
             result.is_ok(),
@@ -105,11 +99,7 @@ async fn test_dependency_ordered_sync_succeeds() {
 
     // Verify final state
     let lists = db.get_all_lists().await.unwrap();
-    assert_eq!(
-        lists.len(),
-        1,
-        "Should have 1 list (no default list auto-created)"
-    );
+    assert_eq!(lists.len(), 1, "Should have 1 list (no default list auto-created)");
 
     let list = db.get_list(list_id).await.unwrap();
     assert!(list.is_some(), "List should exist");
@@ -158,29 +148,18 @@ async fn test_out_of_order_mutations_fail() {
     ];
 
     // Apply mutations in this wrong order
-    let result = db
-        .apply_mutation(&mutations[0], 100, "test-device", 0)
-        .await;
+    let result = db.apply_mutation(&mutations[0], 100, "test-device", 0).await;
 
     // First mutation (ItemAdd) should FAIL
-    assert!(
-        result.is_err(),
-        "Out-of-order sync should fail with foreign key error"
-    );
+    assert!(result.is_err(), "Out-of-order sync should fail with foreign key error");
 
     // Second mutation (ListAdd) would succeed if we tried it
-    let result = db
-        .apply_mutation(&mutations[1], 101, "test-device", 1)
-        .await;
+    let result = db.apply_mutation(&mutations[1], 101, "test-device", 1).await;
     assert!(result.is_ok(), "List creation should succeed");
 
     // But the item was never created
     let items = db.get_items_for_list(list_id).await.unwrap();
-    assert_eq!(
-        items.len(),
-        0,
-        "Item should not exist due to failed insertion"
-    );
+    assert_eq!(items.len(), 0, "Item should not exist due to failed insertion");
 }
 
 #[tokio::test]
@@ -199,9 +178,7 @@ async fn test_idempotent_mutations() {
 
     // Apply the same mutation 3 times
     for i in 0..3 {
-        let result = db
-            .apply_mutation(&list_mutation, 100, "test-device", i)
-            .await;
+        let result = db.apply_mutation(&list_mutation, 100, "test-device", i).await;
         assert!(result.is_ok(), "Idempotent mutation {} should succeed", i);
     }
 
@@ -257,10 +234,7 @@ async fn test_delete_list_cascades_to_items() {
         .unwrap();
 
     // List should be deleted
-    assert!(
-        db.get_list(list_id).await.unwrap().is_none(),
-        "List should be deleted"
-    );
+    assert!(db.get_list(list_id).await.unwrap().is_none(), "List should be deleted");
 
     // Items should be CASCADE deleted
     assert_eq!(
@@ -310,9 +284,7 @@ async fn test_tombstone_prevents_resurrection() {
         updated_at: 200,
     });
 
-    let result = db
-        .apply_mutation(&item_mutation, 200, "test-device", 2)
-        .await;
+    let result = db.apply_mutation(&item_mutation, 200, "test-device", 2).await;
 
     // Should fail due to tombstone check
     assert!(result.is_err(), "Adding item to deleted list should fail");

@@ -224,13 +224,11 @@ impl<'r> sqlx::FromRow<'r, sqlx::sqlite::SqliteRow> for TokenRecord {
         use sqlx::Row;
 
         let list_id_str: String = row.try_get("list_id")?;
-        let list_id =
-            Uuid::parse_str(&list_id_str).map_err(|e| sqlx::Error::Decode(Box::new(e)))?;
+        let list_id = Uuid::parse_str(&list_id_str).map_err(|e| sqlx::Error::Decode(Box::new(e)))?;
 
         let permission_str: String = row.try_get("permission")?;
-        let permission = Permission::from_str(&permission_str).ok_or_else(|| {
-            sqlx::Error::Decode(format!("Invalid permission: {}", permission_str).into())
-        })?;
+        let permission = Permission::from_str(&permission_str)
+            .ok_or_else(|| sqlx::Error::Decode(format!("Invalid permission: {}", permission_str).into()))?;
 
         Ok(TokenRecord {
             id: row.try_get("id")?,
@@ -341,17 +339,9 @@ impl IntoResponse for AuthError {
                 StatusCode::UNAUTHORIZED,
                 "Missing capability token. Provide via ?token=<token> or Authorization: Bearer <token>",
             ),
-            AuthError::InvalidToken => (
-                StatusCode::FORBIDDEN,
-                "Invalid, expired, or revoked capability token",
-            ),
-            AuthError::InsufficientPermission => (
-                StatusCode::FORBIDDEN,
-                "Insufficient permissions for this operation",
-            ),
-            AuthError::InternalError => {
-                (StatusCode::INTERNAL_SERVER_ERROR, "Internal server error")
-            }
+            AuthError::InvalidToken => (StatusCode::FORBIDDEN, "Invalid, expired, or revoked capability token"),
+            AuthError::InsufficientPermission => (StatusCode::FORBIDDEN, "Insufficient permissions for this operation"),
+            AuthError::InternalError => (StatusCode::INTERNAL_SERVER_ERROR, "Internal server error"),
         };
 
         (status, message).into_response()

@@ -74,10 +74,7 @@ impl SyncError {
                 format!("Sync conflict: {}", message)
             }
             SyncError::TokenAuthenticationFailed { message } => {
-                format!(
-                    "Sync disabled: {}. Local edits will continue working.",
-                    message
-                )
+                format!("Sync disabled: {}. Local edits will continue working.", message)
             }
         }
     }
@@ -120,10 +117,7 @@ impl SyncError {
                     retriable,
                 }
             }
-            500..=599 => SyncError::ServerError {
-                status,
-                message: body,
-            },
+            500..=599 => SyncError::ServerError { status, message: body },
             _ => SyncError::ClientError {
                 status,
                 message: body,
@@ -214,10 +208,7 @@ impl SyncService {
 
                             match &result {
                                 Ok(items) => {
-                                    debug_log!(
-                                        "✅ Successfully received {} items from server",
-                                        items.len()
-                                    );
+                                    debug_log!("✅ Successfully received {} items from server", items.len());
                                     // Update last_sync_timestamp to now so subsequent syncs
                                     // only fetch new mutations
                                     let now = shared::current_timestamp_ms();
@@ -225,11 +216,7 @@ impl SyncService {
                                     debug_log!("Updated last_sync_timestamp to {}", now);
                                 }
                                 Err(e) => {
-                                    debug_log!(
-                                        "❌ ERROR fetching items: {} (retriable: {})",
-                                        e,
-                                        e.is_retriable()
-                                    );
+                                    debug_log!("❌ ERROR fetching items: {} (retriable: {})", e, e.is_retriable());
                                 }
                             }
 
@@ -250,17 +237,12 @@ impl SyncService {
                                     last_sync_timestamp.set(Some(*new_timestamp));
                                 }
                                 Err(e) => {
-                                    debug_log!(
-                                        "❌ Sync failed: {} (retriable: {})",
-                                        e,
-                                        e.is_retriable()
-                                    );
+                                    debug_log!("❌ Sync failed: {} (retriable: {})", e, e.is_retriable());
                                 }
                             }
 
-                            let _ = resp_tx.unbounded_send(SyncResponse::Mutations(
-                                result.map(|(mutations, _)| mutations),
-                            ));
+                            let _ =
+                                resp_tx.unbounded_send(SyncResponse::Mutations(result.map(|(mutations, _)| mutations)));
                         }
                     }
                 }
@@ -311,24 +293,18 @@ async fn fetch_all_items() -> Result<Vec<Item>, SyncError> {
     let config = FrontendConfig::get();
     let url = config.api_endpoint("items");
 
-    let response = gloo_net::http::Request::get(&url)
-        .send()
-        .await
-        .map_err(|e| {
-            let error = format!(
-                "Failed to fetch items from {}: {:?}. Make sure the backend is running at: {}",
-                url, e, config.api_url
-            );
-            console::error_1(&error.clone().into());
-            SyncError::Network(error)
-        })?;
+    let response = gloo_net::http::Request::get(&url).send().await.map_err(|e| {
+        let error = format!(
+            "Failed to fetch items from {}: {:?}. Make sure the backend is running at: {}",
+            url, e, config.api_url
+        );
+        console::error_1(&error.clone().into());
+        SyncError::Network(error)
+    })?;
 
     if !response.ok() {
         let status = response.status();
-        let body = response
-            .text()
-            .await
-            .unwrap_or_else(|_| format!("HTTP {}", status));
+        let body = response.text().await.unwrap_or_else(|_| format!("HTTP {}", status));
         console::error_1(&format!("❌ HTTP error: {}", body).into());
         return Err(SyncError::from_http_error(status, body));
     }

@@ -16,14 +16,10 @@ impl FrontendConfig {
     pub fn get() -> Self {
         // These are set at compile time via build script or environment variables
         let api_url = option_env!("API_URL").unwrap_or("http://localhost:3000");
-        let ws_url = option_env!("WS_URL")
-            .map(|s| s.to_string())
-            .unwrap_or_else(|| {
-                // Derive WebSocket URL from API URL
-                api_url
-                    .replace("http://", "ws://")
-                    .replace("https://", "wss://")
-            });
+        let ws_url = option_env!("WS_URL").map(|s| s.to_string()).unwrap_or_else(|| {
+            // Derive WebSocket URL from API URL
+            api_url.replace("http://", "ws://").replace("https://", "wss://")
+        });
         let environment = option_env!("ENVIRONMENT").unwrap_or("development");
 
         Self {

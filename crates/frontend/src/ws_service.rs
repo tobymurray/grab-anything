@@ -75,9 +75,7 @@ impl WebSocketService {
             loop {
                 debug_log!("🔌 Attempting WebSocket connection...");
 
-                match Self::connect_impl(connected, on_unified_mutation.clone(), &mut rx, sender)
-                    .await
-                {
+                match Self::connect_impl(connected, on_unified_mutation.clone(), &mut rx, sender).await {
                     Ok(_) => {
                         debug_log!("✅ WebSocket session completed");
                     }
@@ -224,13 +222,7 @@ impl WebSocketService {
     }
 
     /// Send a unified mutation to the server with metadata
-    pub fn send_mutation(
-        &self,
-        mutation: Mutation,
-        timestamp: i64,
-        device_id: String,
-        sequence_number: i64,
-    ) {
+    pub fn send_mutation(&self, mutation: Mutation, timestamp: i64, device_id: String, sequence_number: i64) {
         self.sender.with_value(|tx| {
             let _ = tx.unbounded_send(MutationWithMetadata {
                 mutation,

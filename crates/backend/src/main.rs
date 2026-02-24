@@ -31,17 +31,14 @@ async fn main() -> anyhow::Result<()> {
 
     // Load and validate configuration
     let config = Config::from_env().context("Failed to load configuration")?;
-    config
-        .validate()
-        .context("Configuration validation failed")?;
+    config.validate().context("Configuration validation failed")?;
     config.print_summary();
 
     // Initialize database
     info!("📦 Initializing database...");
-    let db = Database::new(&config.database_url).await.context(format!(
-        "Failed to connect to database at: {}",
-        config.database_url
-    ))?;
+    let db = Database::new(&config.database_url)
+        .await
+        .context(format!("Failed to connect to database at: {}", config.database_url))?;
     info!("✅ Database initialized successfully");
 
     // Create app state
@@ -60,10 +57,7 @@ async fn main() -> anyhow::Result<()> {
         );
     }
 
-    let cors = CorsLayer::new()
-        .allow_origin(Any)
-        .allow_methods(Any)
-        .allow_headers(Any);
+    let cors = CorsLayer::new().allow_origin(Any).allow_methods(Any).allow_headers(Any);
 
     // Build router
     let app = Router::new()
@@ -71,27 +65,18 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/items", get(handlers::get_items))
         .route("/api/items", post(handlers::create_item))
         .route("/api/items/{id}", post(handlers::update_item))
-        .route(
-            "/api/items/{id}",
-            axum::routing::delete(handlers::delete_item),
-        )
+        .route("/api/items/{id}", axum::routing::delete(handlers::delete_item))
         .route("/api/lists", get(handlers::get_lists))
         .route("/api/lists", post(handlers::create_list))
         .route("/api/sync", post(handlers::sync_mutations))
         .route("/api/ws", get(handlers::websocket_handler))
         // Capability token management
-        .route(
-            "/api/lists/{list_id}/tokens",
-            post(handlers::create_list_token),
-        )
+        .route("/api/lists/{list_id}/tokens", post(handlers::create_list_token))
         .route(
             "/api/lists/{list_id}/tokens/authorized",
             post(handlers::create_list_token_authenticated),
         )
-        .route(
-            "/api/tokens/revoke",
-            axum::routing::delete(handlers::revoke_list_token),
-        )
+        .route("/api/tokens/revoke", axum::routing::delete(handlers::revoke_list_token))
         .route("/api/tokens/info", get(handlers::get_token_info))
         // Health check
         .route("/health", get(|| async { "OK" }))
@@ -99,18 +84,13 @@ async fn main() -> anyhow::Result<()> {
         .layer(TraceLayer::new_for_http())
         .with_state(state)
         // Serve static files - must be last
-        .fallback_service(
-            ServeDir::new(&config.static_files_path).append_index_html_on_directories(true),
-        );
+        .fallback_service(ServeDir::new(&config.static_files_path).append_index_html_on_directories(true));
 
     info!("🌐 Starting server on {}", config.bind_address);
 
     let listener = tokio::net::TcpListener::bind(config.bind_address)
         .await
-        .context(format!(
-            "Failed to bind to address: {}",
-            config.bind_address
-        ))?;
+        .context(format!("Failed to bind to address: {}", config.bind_address))?;
 
     info!("✅ Server running at http://{}", config.bind_address);
     info!("📡 WebSocket endpoint: ws://{}/api/ws", config.bind_address);

@@ -58,10 +58,7 @@ impl DbService {
             // Bump version to 5 to add tokens object store
             let db: Database<()> = factory
                 .open("database", 5, |evt| async move {
-                    debug_log!(
-                        "🔨 Database upgrade triggered (old version: {})",
-                        evt.old_version()
-                    );
+                    debug_log!("🔨 Database upgrade triggered (old version: {})", evt.old_version());
                     let db = evt.database();
 
                     // Delete old store if it exists
@@ -81,11 +78,7 @@ impl DbService {
                     }
 
                     // Create pending mutations store if it doesn't exist
-                    if !db
-                        .object_store_names()
-                        .iter()
-                        .any(|name| name == "pending_mutations")
-                    {
+                    if !db.object_store_names().iter().any(|name| name == "pending_mutations") {
                         debug_log!("✨ Creating pending_mutations store");
                         db.build_object_store("pending_mutations").create()?;
                         debug_log!("✅ Pending mutations store created");
@@ -101,9 +94,7 @@ impl DbService {
                     // Create tokens store if it doesn't exist (version 5+)
                     if !db.object_store_names().iter().any(|name| name == "tokens") {
                         debug_log!("✨ Creating tokens store with 'list_id' key path");
-                        db.build_object_store("tokens")
-                            .key_path("list_id")
-                            .create()?;
+                        db.build_object_store("tokens").key_path("list_id").create()?;
                         debug_log!("✅ Tokens store created");
                     }
 
@@ -163,32 +154,22 @@ impl DbService {
                             .run(|tx| async move {
                                 debug_log!("📖 Loading all items from IndexedDB...");
 
-                                let entries = tx
-                                    .object_store("store")?
-                                    .get_all(None)
-                                    .await
-                                    .unwrap_or_default();
+                                let entries = tx.object_store("store")?.get_all(None).await.unwrap_or_default();
 
                                 debug_log!("📦 Raw entries count: {}", entries.len());
 
                                 let items: Vec<Item> = entries
                                     .into_iter()
-                                    .filter_map(|v| {
-                                        match serde_wasm_bindgen::from_value::<Item>(v.clone()) {
-                                            Ok(item) => {
-                                                debug_log!(
-                                                    "✅ Loaded: {} (pos: {})",
-                                                    item.title,
-                                                    item.position
-                                                );
-                                                Some(item)
-                                            }
-                                            Err(e) => {
-                                                debug_log!("❌ Failed to deserialize: {:?}", e);
-                                                debug_log!("Failed value:");
-                                                debug_log!("{:?}", v);
-                                                None
-                                            }
+                                    .filter_map(|v| match serde_wasm_bindgen::from_value::<Item>(v.clone()) {
+                                        Ok(item) => {
+                                            debug_log!("✅ Loaded: {} (pos: {})", item.title, item.position);
+                                            Some(item)
+                                        }
+                                        Err(e) => {
+                                            debug_log!("❌ Failed to deserialize: {:?}", e);
+                                            debug_log!("Failed value:");
+                                            debug_log!("{:?}", v);
+                                            None
                                         }
                                     })
                                     .collect();
@@ -201,10 +182,7 @@ impl DbService {
                             .await;
                     }
                     DbRequest::SavePendingMutations(mutations) => {
-                        debug_log!(
-                            "💾 Saving {} pending mutations to IndexedDB",
-                            mutations.len()
-                        );
+                        debug_log!("💾 Saving {} pending mutations to IndexedDB", mutations.len());
                         let _ = db
                             .transaction(&["pending_mutations"])
                             .rw()
@@ -232,14 +210,9 @@ impl DbService {
                                 let mutations = match result {
                                     Ok(Some(js_val)) => {
                                         // Try loading as unified Mutation first
-                                        match serde_wasm_bindgen::from_value::<Vec<Mutation>>(
-                                            js_val.clone(),
-                                        ) {
+                                        match serde_wasm_bindgen::from_value::<Vec<Mutation>>(js_val.clone()) {
                                             Ok(m) => {
-                                                debug_log!(
-                                                    "📦 Loaded {} pending mutations (unified format)",
-                                                    m.len()
-                                                );
+                                                debug_log!("📦 Loaded {} pending mutations (unified format)", m.len());
                                                 m
                                             }
                                             Err(e) => {
@@ -303,33 +276,20 @@ impl DbService {
                             .run(|tx| async move {
                                 debug_log!("📖 Loading lists from IndexedDB...");
 
-                                let entries = tx
-                                    .object_store("lists")?
-                                    .get_all(None)
-                                    .await
-                                    .unwrap_or_default();
+                                let entries = tx.object_store("lists")?.get_all(None).await.unwrap_or_default();
 
                                 debug_log!("📦 Raw list entries count: {}", entries.len());
 
                                 let lists: Vec<List> = entries
                                     .into_iter()
-                                    .filter_map(|v| {
-                                        match serde_wasm_bindgen::from_value::<List>(v.clone()) {
-                                            Ok(list) => {
-                                                debug_log!(
-                                                    "✅ Loaded list: {} (pos: {})",
-                                                    list.name,
-                                                    list.position
-                                                );
-                                                Some(list)
-                                            }
-                                            Err(e) => {
-                                                debug_log!(
-                                                    "❌ Failed to deserialize list: {:?}",
-                                                    e
-                                                );
-                                                None
-                                            }
+                                    .filter_map(|v| match serde_wasm_bindgen::from_value::<List>(v.clone()) {
+                                        Ok(list) => {
+                                            debug_log!("✅ Loaded list: {} (pos: {})", list.name, list.position);
+                                            Some(list)
+                                        }
+                                        Err(e) => {
+                                            debug_log!("❌ Failed to deserialize list: {:?}", e);
+                                            None
                                         }
                                     })
                                     .collect();
@@ -378,25 +338,16 @@ impl DbService {
                                 let result = tx.object_store("tokens")?.get(&key).await;
 
                                 match result {
-                                    Ok(Some(js_val)) => {
-                                        match serde_wasm_bindgen::from_value::<StoredToken>(js_val)
-                                        {
-                                            Ok(token) => {
-                                                debug_log!(
-                                                    "✅ Token found for list {}",
-                                                    list_id_clone
-                                                );
-                                                Ok(Some(token))
-                                            }
-                                            Err(e) => {
-                                                debug_log!(
-                                                    "❌ Failed to deserialize token: {:?}",
-                                                    e
-                                                );
-                                                Ok(None)
-                                            }
+                                    Ok(Some(js_val)) => match serde_wasm_bindgen::from_value::<StoredToken>(js_val) {
+                                        Ok(token) => {
+                                            debug_log!("✅ Token found for list {}", list_id_clone);
+                                            Ok(Some(token))
                                         }
-                                    }
+                                        Err(e) => {
+                                            debug_log!("❌ Failed to deserialize token: {:?}", e);
+                                            Ok(None)
+                                        }
+                                    },
                                     Ok(None) => {
                                         debug_log!("ℹ️  No token found for list {}", list_id_clone);
                                         Ok(None)

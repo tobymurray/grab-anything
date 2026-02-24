@@ -76,10 +76,7 @@ impl AppConfig {
         self.enable_server_sync.update(|enabled| {
             *enabled = !*enabled;
             self.save_sync_preference(*enabled);
-            debug_log!(
-                "🔄 Server sync toggled: {}",
-                if *enabled { "ON" } else { "OFF" },
-            );
+            debug_log!("🔄 Server sync toggled: {}", if *enabled { "ON" } else { "OFF" },);
         });
     }
 

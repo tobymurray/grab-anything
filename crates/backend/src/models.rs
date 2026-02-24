@@ -55,8 +55,7 @@ impl<'r> sqlx::FromRow<'r, sqlx::sqlite::SqliteRow> for DbItem {
         let id = Uuid::parse_str(&id_str).map_err(|e| sqlx::Error::Decode(Box::new(e)))?;
 
         let list_id_str: String = row.try_get("list_id")?;
-        let list_id =
-            Uuid::parse_str(&list_id_str).map_err(|e| sqlx::Error::Decode(Box::new(e)))?;
+        let list_id = Uuid::parse_str(&list_id_str).map_err(|e| sqlx::Error::Decode(Box::new(e)))?;
 
         let completed_int: i64 = row.try_get("completed")?;
 
@@ -146,13 +145,10 @@ impl<'r> sqlx::FromRow<'r, sqlx::sqlite::SqliteRow> for MutationRecord {
         use sqlx::Row;
 
         let target_id_str: String = row.try_get("target_id")?;
-        let target_id =
-            Uuid::parse_str(&target_id_str).map_err(|e| sqlx::Error::Decode(Box::new(e)))?;
+        let target_id = Uuid::parse_str(&target_id_str).map_err(|e| sqlx::Error::Decode(Box::new(e)))?;
 
         let list_id = match row.try_get::<Option<String>, _>("list_id")? {
-            Some(id_str) => {
-                Some(Uuid::parse_str(&id_str).map_err(|e| sqlx::Error::Decode(Box::new(e)))?)
-            }
+            Some(id_str) => Some(Uuid::parse_str(&id_str).map_err(|e| sqlx::Error::Decode(Box::new(e)))?),
             None => None,
         };
 

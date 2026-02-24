@@ -1,7 +1,4 @@
-use crate::{
-    ENTER_KEY, app_config::FrontendConfig, components::item_view::ItemView, models::Mode,
-    store::ItemStore,
-};
+use crate::{ENTER_KEY, app_config::FrontendConfig, components::item_view::ItemView, models::Mode, store::ItemStore};
 use leptos::prelude::*;
 use leptos_router::hooks::{use_navigate, use_params_map};
 use shared::{Item, calculate_reorder_position};
@@ -159,15 +156,9 @@ pub fn ItemListView(store: ItemStore) -> impl IntoView {
                             Mode::Completed => i.completed,
                         })
                         .collect();
-                    list_items.sort_by(|a, b| {
-                        a.position
-                            .partial_cmp(&b.position)
-                            .unwrap_or(std::cmp::Ordering::Equal)
-                    });
+                    list_items.sort_by(|a, b| a.position.partial_cmp(&b.position).unwrap_or(std::cmp::Ordering::Equal));
 
-                    if let Some((item_id, new_position)) =
-                        calculate_reorder_position(&list_items, old_idx, new_idx)
-                    {
+                    if let Some((item_id, new_position)) = calculate_reorder_position(&list_items, old_idx, new_idx) {
                         store_clone.update_position(item_id, new_position);
                     }
                 }

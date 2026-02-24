@@ -27,10 +27,7 @@ impl AppState {
         // Buffer size of 100 mutations
         let (tx, _) = broadcast::channel(100);
 
-        Self {
-            db,
-            mutation_tx: tx,
-        }
+        Self { db, mutation_tx: tx }
     }
 
     /// Broadcast a unified mutation to all connected WebSocket clients

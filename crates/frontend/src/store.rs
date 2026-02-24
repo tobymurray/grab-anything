@@ -111,8 +111,8 @@ impl ItemStore {
                         Mutation::ItemUpdateTitle { id, .. }
                         | Mutation::ItemSetComplete { id, .. }
                         | Mutation::ItemUpdatePosition { id, .. } => {
-                            if let Some(item) = items
-                                .with_untracked(|items| items.iter().find(|i| i.id == *id).cloned())
+                            if let Some(item) =
+                                items.with_untracked(|items| items.iter().find(|i| i.id == *id).cloned())
                             {
                                 db.update(item);
                             }
@@ -197,13 +197,8 @@ impl ItemStore {
                                 }
 
                                 // Find default list from backend
-                                if let Some(default_list) =
-                                    backend_lists.iter().find(|l| l.is_default)
-                                {
-                                    debug_log!(
-                                        "📋 Default list ID from backend: {}",
-                                        default_list.id
-                                    );
+                                if let Some(default_list) = backend_lists.iter().find(|l| l.is_default) {
+                                    debug_log!("📋 Default list ID from backend: {}", default_list.id);
                                     current_list_id.set(default_list.id);
                                     Self::cache_default_list_id(default_list.id);
                                 }
@@ -215,8 +210,7 @@ impl ItemStore {
                                         merged_lists.push(local_list.clone());
                                     }
                                 }
-                                merged_lists
-                                    .sort_by(|a, b| a.position.partial_cmp(&b.position).unwrap());
+                                merged_lists.sort_by(|a, b| a.position.partial_cmp(&b.position).unwrap());
 
                                 // Update lists signal with merged data
                                 lists.set(merged_lists.clone());
@@ -227,10 +221,7 @@ impl ItemStore {
                                 });
                             }
                             Err(e) => {
-                                debug_log!(
-                                    "⚠️ Failed to fetch lists from backend: {}. Using local data.",
-                                    e
-                                );
+                                debug_log!("⚠️ Failed to fetch lists from backend: {}. Using local data.", e);
                             }
                         }
                     });
@@ -281,15 +272,9 @@ impl ItemStore {
                                     }
 
                                     // Re-sort by position after merge
-                                    local_items.sort_by(|a, b| {
-                                        a.position.partial_cmp(&b.position).unwrap()
-                                    });
+                                    local_items.sort_by(|a, b| a.position.partial_cmp(&b.position).unwrap());
 
-                                    debug_log!(
-                                        "Merged server data: {} new items, {} existing items",
-                                        added,
-                                        updated
-                                    );
+                                    debug_log!("Merged server data: {} new items, {} existing items", added, updated);
                                 });
                             }
                             Err(e) => {
@@ -343,10 +328,7 @@ impl ItemStore {
     /// - Everything works offline
     /// - IndexedDB is source of truth
     pub fn apply_unified_mutation(&self, mutation: Mutation) {
-        debug_log!(
-            "🔧 Applying unified mutation: {:?}",
-            mutation.mutation_type()
-        );
+        debug_log!("🔧 Applying unified mutation: {:?}", mutation.mutation_type());
 
         // STEP 1: Apply to local state IMMEDIATELY (local-first principle)
         // UI updates instantly without waiting for network
@@ -420,8 +402,7 @@ impl ItemStore {
 
             // Send via WebSocket with metadata
             self.device_id.with_value(|device_id| {
-                self.ws
-                    .send_mutation(mutation, timestamp, device_id.clone(), seq);
+                self.ws.send_mutation(mutation, timestamp, device_id.clone(), seq);
             });
 
             debug_log!("📤 Sent mutation via WebSocket (seq: {})", seq);
@@ -473,9 +454,7 @@ impl ItemStore {
 
         // Deduplicate item mutations: keep only the latest mutation per
         // (mutation_type, item_id) pair; discard ItemAdd for items already present.
-        let existing_ids: Vec<uuid::Uuid> = self
-            .items
-            .with_untracked(|items| items.iter().map(|i| i.id).collect());
+        let existing_ids: Vec<uuid::Uuid> = self.items.with_untracked(|items| items.iter().map(|i| i.id).collect());
         let deduped = shared::dedup_item_mutations(item_mutations, &existing_ids);
 
         debug_log!("  Applying {} unique item mutations", deduped.len());
@@ -538,27 +517,23 @@ impl ItemStore {
         // Set up online event listener
         let store_for_online = *self;
         let network_signal = self.network_online;
-        let online_callback =
-            Closure::<dyn FnMut(web_sys::Event)>::new(move |_event: web_sys::Event| {
-                debug_log!("🌐 Network: ONLINE - triggering immediate sync");
-                network_signal.set(true);
-                store_for_online.trigger_immediate_sync();
-            });
+        let online_callback = Closure::<dyn FnMut(web_sys::Event)>::new(move |_event: web_sys::Event| {
+            debug_log!("🌐 Network: ONLINE - triggering immediate sync");
+            network_signal.set(true);
+            store_for_online.trigger_immediate_sync();
+        });
 
-        let _ = window
-            .add_event_listener_with_callback("online", online_callback.as_ref().unchecked_ref());
+        let _ = window.add_event_listener_with_callback("online", online_callback.as_ref().unchecked_ref());
         online_callback.forget(); // Keep alive for lifetime of app
 
         // Set up offline event listener
         let network_signal_offline = self.network_online;
-        let offline_callback =
-            Closure::<dyn FnMut(web_sys::Event)>::new(move |_event: web_sys::Event| {
-                debug_log!("🌐 Network: OFFLINE - mutations will be queued");
-                network_signal_offline.set(false);
-            });
+        let offline_callback = Closure::<dyn FnMut(web_sys::Event)>::new(move |_event: web_sys::Event| {
+            debug_log!("🌐 Network: OFFLINE - mutations will be queued");
+            network_signal_offline.set(false);
+        });
 
-        let _ = window
-            .add_event_listener_with_callback("offline", offline_callback.as_ref().unchecked_ref());
+        let _ = window.add_event_listener_with_callback("offline", offline_callback.as_ref().unchecked_ref());
         offline_callback.forget(); // Keep alive for lifetime of app
     }
 
@@ -593,19 +568,12 @@ impl ItemStore {
                     });
 
                     if !server_mutations.is_empty() {
-                        debug_log!(
-                            "📥 Applying {} mutations from server",
-                            server_mutations.len()
-                        );
+                        debug_log!("📥 Applying {} mutations from server", server_mutations.len());
                         store_copy.apply_server_mutations(server_mutations);
                     }
                 }
                 Err(e) => {
-                    debug_log!(
-                        "❌ Immediate sync failed: {} (retriable: {})",
-                        e,
-                        e.is_retriable()
-                    );
+                    debug_log!("❌ Immediate sync failed: {} (retriable: {})", e, e.is_retriable());
 
                     // Classify error and handle accordingly
                     if !e.is_retriable() {
@@ -620,10 +588,7 @@ impl ItemStore {
                         db.with_value(|db| {
                             db.clear_pending_mutations();
                         });
-                        debug_log!(
-                            "⚠️  Moved {} mutations to failed queue (non-retriable)",
-                            pending.len()
-                        );
+                        debug_log!("⚠️  Moved {} mutations to failed queue (non-retriable)", pending.len());
                     }
                     // For retriable errors, mutations stay in pending queue and will retry
                 }
@@ -674,19 +639,12 @@ impl ItemStore {
                             });
 
                             if !server_mutations.is_empty() {
-                                debug_log!(
-                                    "📥 Applying {} mutations from server",
-                                    server_mutations.len()
-                                );
+                                debug_log!("📥 Applying {} mutations from server", server_mutations.len());
                                 store_copy.apply_server_mutations(server_mutations);
                             }
                         }
                         Err(e) => {
-                            debug_log!(
-                                "❌ Periodic sync failed: {} (retriable: {})",
-                                e,
-                                e.is_retriable()
-                            );
+                            debug_log!("❌ Periodic sync failed: {} (retriable: {})", e, e.is_retriable());
 
                             // Classify error and handle accordingly
                             if !e.is_retriable() {
@@ -777,9 +735,7 @@ impl ItemStore {
                     let mut updated = 0;
 
                     for server_item in server_items {
-                        if let Some(_local_item) =
-                            local_items.iter_mut().find(|i| i.id == server_item.id)
-                        {
+                        if let Some(_local_item) = local_items.iter_mut().find(|i| i.id == server_item.id) {
                             // Item exists locally - could implement LWW (Last Write Wins) here
                             // For now, keep local version to avoid overwriting user changes
                             updated += 1;
@@ -793,11 +749,7 @@ impl ItemStore {
                     // Re-sort by position after merge
                     local_items.sort_by(|a, b| a.position.partial_cmp(&b.position).unwrap());
 
-                    debug_log!(
-                        "✅ Sync complete: {} new items, {} existing items",
-                        added,
-                        updated
-                    );
+                    debug_log!("✅ Sync complete: {} new items, {} existing items", added, updated);
                 });
             }
             Err(e) => {
@@ -846,10 +798,7 @@ impl ItemStore {
 
     /// Helper to apply a position update to an item
     fn apply_position_update(&self, item_id: Uuid, position: f64) {
-        self.apply_unified_mutation(Mutation::ItemUpdatePosition {
-            id: item_id,
-            position,
-        });
+        self.apply_unified_mutation(Mutation::ItemUpdatePosition { id: item_id, position });
     }
 
     /// Public method to update an item's position
@@ -990,9 +939,7 @@ impl ItemStore {
 
         // Clean up ALL pending mutations that reference this deleted list
         // This prevents foreign key errors when syncing after offline list deletion
-        let original_len = self
-            .pending_mutations
-            .with_untracked(|mutations| mutations.len());
+        let original_len = self.pending_mutations.with_untracked(|mutations| mutations.len());
 
         // Get snapshot of current items to check list_id for update/delete mutations
         let items_snapshot = self.items.get_untracked();
@@ -1027,10 +974,7 @@ impl ItemStore {
             });
         });
 
-        let cleaned_count = original_len
-            - self
-                .pending_mutations
-                .with_untracked(|mutations| mutations.len());
+        let cleaned_count = original_len - self.pending_mutations.with_untracked(|mutations| mutations.len());
 
         if cleaned_count > 0 {
             debug_log!(
@@ -1180,31 +1124,18 @@ impl ItemStore {
             Mutation::ItemAdd(item) => Some(item.list_id),
             Mutation::ItemUpdateTitle { id, .. } => {
                 // Look up item's list_id from current state
-                self.items.with_untracked(|items| {
-                    items
-                        .iter()
-                        .find(|item| item.id == *id)
-                        .map(|item| item.list_id)
-                })
+                self.items
+                    .with_untracked(|items| items.iter().find(|item| item.id == *id).map(|item| item.list_id))
             }
-            Mutation::ItemSetComplete { id, .. } => self.items.with_untracked(|items| {
-                items
-                    .iter()
-                    .find(|item| item.id == *id)
-                    .map(|item| item.list_id)
-            }),
-            Mutation::ItemUpdatePosition { id, .. } => self.items.with_untracked(|items| {
-                items
-                    .iter()
-                    .find(|item| item.id == *id)
-                    .map(|item| item.list_id)
-            }),
-            Mutation::ItemDelete(id) => self.items.with_untracked(|items| {
-                items
-                    .iter()
-                    .find(|item| item.id == *id)
-                    .map(|item| item.list_id)
-            }),
+            Mutation::ItemSetComplete { id, .. } => self
+                .items
+                .with_untracked(|items| items.iter().find(|item| item.id == *id).map(|item| item.list_id)),
+            Mutation::ItemUpdatePosition { id, .. } => self
+                .items
+                .with_untracked(|items| items.iter().find(|item| item.id == *id).map(|item| item.list_id)),
+            Mutation::ItemDelete(id) => self
+                .items
+                .with_untracked(|items| items.iter().find(|item| item.id == *id).map(|item| item.list_id)),
         });
 
         if let Some(list_id) = list_id {
@@ -1217,10 +1148,7 @@ impl ItemStore {
                     if token.is_some() {
                         debug_log!("🔑 Loaded token for list {}", list_id);
                     } else {
-                        debug_log!(
-                            "⚠️  No token found for list {} - syncing without auth",
-                            list_id
-                        );
+                        debug_log!("⚠️  No token found for list {} - syncing without auth", list_id);
                     }
                     // Now sync with the token (or None if not found)
                     sync.sync(mutations, token, callback);
@@ -1255,11 +1183,7 @@ async fn create_bootstrap_token(
         .map_err(|e| format!("Network error: {:?}", e))?;
 
     if !response.ok() {
-        return Err(format!(
-            "HTTP error {}: {}",
-            response.status(),
-            response.status_text()
-        ));
+        return Err(format!("HTTP error {}: {}", response.status(), response.status_text()));
     }
 
     response
@@ -1304,11 +1228,7 @@ mod tests {
         pending.retain(|m: &Mutation| !m.equals_for_dedup(&new_mutation));
         pending.push(new_mutation.clone());
 
-        assert_eq!(
-            pending.len(),
-            1,
-            "Should only have one mutation after dedup"
-        );
+        assert_eq!(pending.len(), 1, "Should only have one mutation after dedup");
 
         // Verify the new mutation replaced the old one
         match &pending[0] {
@@ -1430,11 +1350,7 @@ mod tests {
         pending.retain(|m: &Mutation| !m.equals_for_dedup(&mutation3));
         pending.push(mutation3.clone());
 
-        assert_eq!(
-            pending.len(),
-            3,
-            "Should have 3 mutations (2 adds + 1 update)"
-        );
+        assert_eq!(pending.len(), 3, "Should have 3 mutations (2 adds + 1 update)");
 
         // Step 4: Update first item title again (should dedupe previous update)
         let mutation4 = Mutation::ItemUpdateTitle {
