@@ -74,7 +74,7 @@ crates/backend/               — Axum 0.8 server
 
 | # | Risk | Location | Detail |
 |---|------|----------|--------|
-| 7 | Memory leak in ApiError | `handlers.rs:50` | `msg.leak()` permanently allocates per unique error. |
+| ~~7~~ | ~~Memory leak in ApiError~~ | ~~`handlers.rs:50`~~ | **Fixed**: each match arm calls `.into_response()` directly; `BadRequest` uses owned `String`. 4 handler unit tests added. |
 | 8 | Auth not enforced | `main.rs:69-81` | Capability tokens exist but no middleware guards data endpoints or WebSocket. |
 | 9 | Broadcast channel overflow | `state.rs:28` | Buffer=100. Slow clients silently lose mutations. |
 | 10 | No WS reconnect sync | `ws_service.rs` | After reconnect, missed mutations only recovered via HTTP periodic sync (up to 5s). |

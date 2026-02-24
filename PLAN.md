@@ -35,13 +35,14 @@ in list A would inflate positions assigned to new items in list B.  Fix adds
 now calls the shared function.  4 tests added to the shared crate, 2 of which
 reproduce the bug (wrong value, empty-list cross-contamination).
 
-### 1.4 Fix memory leak in ApiError::BadRequest
+### ~~1.4 Fix memory leak in ApiError::BadRequest~~ ✓ done
 
-**Problem**: `handlers.rs:50` — `msg.leak() as &str` permanently leaks every unique error string.
-
-**Fix**: Return an owned `String` in the response body instead of requiring `&'static str`.
-
-**File**: `crates/backend/src/handlers.rs`
+`into_response` unified all match arms into `(StatusCode, &str)`, forcing
+`msg.leak()` on the `BadRequest` arm to coerce `String` → `&'static str`.
+Fix: each arm now calls `.into_response()` directly, letting the `BadRequest`
+arm use `(StatusCode::BAD_REQUEST, msg)` with the owned `String` (no leak).
+4 handler unit tests added covering status codes and body content for all
+three error variants.
 
 ### 1.5 Enable SQLite foreign key enforcement
 

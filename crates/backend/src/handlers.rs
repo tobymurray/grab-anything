@@ -38,16 +38,14 @@ pub enum ApiError {
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        let (status, message) = match self {
+        match self {
             ApiError::Database(e) => {
                 error!("Database error: {}", e);
-                (StatusCode::INTERNAL_SERVER_ERROR, "Database error")
+                (StatusCode::INTERNAL_SERVER_ERROR, "Database error").into_response()
             }
-            ApiError::NotFound => (StatusCode::NOT_FOUND, "Not found"),
-            ApiError::BadRequest(msg) => (StatusCode::BAD_REQUEST, msg.leak() as &str),
-        };
-
-        (status, message).into_response()
+            ApiError::NotFound => (StatusCode::NOT_FOUND, "Not found").into_response(),
+            ApiError::BadRequest(msg) => (StatusCode::BAD_REQUEST, msg).into_response(),
+        }
     }
 }
 
@@ -564,4 +562,51 @@ pub async fn get_token_info(
         created_at: token_info.created_at,
         expires_at: token_info.expires_at,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::to_bytes;
+
+    /// `BadRequest` must produce HTTP 400 with the exact caller-supplied message
+    /// in the response body.
+    ///
+    /// Before the fix this path called `msg.leak()` to coerce the owned `String`
+    /// into `&'static str`, permanently leaking the allocation.  The observable
+    /// status and body were correct but every unique error string leaked memory.
+    /// After the fix the owned `String` is used directly and is properly freed.
+    #[tokio::test]
+    async fn test_api_error_bad_request_status_and_body() {
+        let response = ApiError::BadRequest("invalid input".to_string()).into_response();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        assert_eq!(&body[..], b"invalid input");
+    }
+
+    /// A distinct message must produce a distinct body — this catches any
+    /// accidental static-string substitution that would hide per-call messages.
+    #[tokio::test]
+    async fn test_api_error_bad_request_preserves_message() {
+        let msg = "list_id must be a valid UUID".to_string();
+        let response = ApiError::BadRequest(msg.clone()).into_response();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        assert_eq!(body, msg.as_bytes());
+    }
+
+    #[tokio::test]
+    async fn test_api_error_not_found_status() {
+        let response = ApiError::NotFound.into_response();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn test_api_error_database_status() {
+        let response =
+            ApiError::Database(anyhow::anyhow!("connection refused")).into_response();
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    }
 }
