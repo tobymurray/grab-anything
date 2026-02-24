@@ -26,13 +26,14 @@ different mutation types for different items are treated as distinct entries.
 `store.rs::apply_server_mutations` now calls the shared function.
 7 tests added to the shared crate, 3 of which reproduce the bug and drove the fix.
 
-### 1.3 Fix add_item position scoping
+### ~~1.3 Fix add_item position scoping~~ ✓ done
 
-**Problem**: `store.rs:838` — `items.iter().map(|i| i.position).fold(0.0, f64::max)` considers items from all lists. New items get positions based on the global max, not the current list's max.
-
-**Fix**: Filter to `items.iter().filter(|i| i.list_id == current_list_id)` before computing max.
-
-**File**: `crates/frontend/src/store.rs`
+Extracted position logic into `shared::next_item_position(items, list_id)`.
+The old code folded over all items regardless of list; a high-positioned item
+in list A would inflate positions assigned to new items in list B.  Fix adds
+`.filter(|i| i.list_id == list_id)` before the fold.  `store.rs::add_item`
+now calls the shared function.  4 tests added to the shared crate, 2 of which
+reproduce the bug (wrong value, empty-list cross-contamination).
 
 ### 1.4 Fix memory leak in ApiError::BadRequest
 

@@ -333,6 +333,20 @@ pub fn dedup_item_mutations(mutations: Vec<Mutation>, existing_item_ids: &[Uuid]
     latest.into_values().collect()
 }
 
+/// Return the position a newly added item should receive so it sorts last
+/// within `list_id`.
+///
+/// Items from other lists are ignored; only items belonging to `list_id`
+/// contribute to the maximum.  Returns `1.0` when the list is empty.
+pub fn next_item_position(items: &[Item], list_id: Uuid) -> f64 {
+    items
+        .iter()
+        .filter(|i| i.list_id == list_id)
+        .map(|i| i.position)
+        .fold(0.0, f64::max)
+        + 1.0
+}
+
 /// Calculate the new position for a drag-reordered item.
 ///
 /// `list_items` must contain **only** the items visible in the drag list —
@@ -909,6 +923,78 @@ mod tests {
     fn test_dedup_empty_input() {
         let result = dedup_item_mutations(vec![], &[]);
         assert_eq!(result.len(), 0);
+    }
+
+    // ── next_item_position ────────────────────────────────────────────────────
+
+    /// Regression test: a high-positioned item in another list must not inflate
+    /// the position assigned to a new item in the target list.
+    ///
+    /// Before the fix, `next_item_position` folded over *all* items regardless
+    /// of list, so list A's item at 100.0 would cause the result to be 101.0
+    /// instead of the correct 3.0.
+    #[test]
+    fn test_next_item_position_not_inflated_by_other_list() {
+        let list_a = Uuid::now_v7();
+        let list_b = Uuid::now_v7();
+
+        let all_items = vec![
+            make_item(Uuid::now_v7(), list_a, 100.0), // list A — high position
+            make_item(Uuid::now_v7(), list_b, 1.0),
+            make_item(Uuid::now_v7(), list_b, 2.0),
+        ];
+
+        let pos = next_item_position(&all_items, list_b);
+
+        assert_eq!(
+            pos, 3.0,
+            "New item in list B must be placed at 3.0, not inflated by list A's position 100.0"
+        );
+    }
+
+    /// After the fix, next_item_position must use only the target list's items.
+    #[test]
+    fn test_next_item_position_uses_current_list_only() {
+        let list_a = Uuid::now_v7();
+        let list_b = Uuid::now_v7();
+
+        let all_items = vec![
+            make_item(Uuid::now_v7(), list_a, 100.0),
+            make_item(Uuid::now_v7(), list_b, 1.0),
+            make_item(Uuid::now_v7(), list_b, 2.0),
+        ];
+
+        let pos = next_item_position(&all_items, list_b);
+
+        assert_eq!(
+            pos, 3.0,
+            "New item in list B should be placed at 3.0 (list B max 2.0 + 1)"
+        );
+    }
+
+    /// Empty list: should return 1.0 (the conventional first position).
+    #[test]
+    fn test_next_item_position_empty_list() {
+        let list_id = Uuid::now_v7();
+        let other_list = Uuid::now_v7();
+
+        // Items exist in a different list, but the target list is empty.
+        let items = vec![make_item(Uuid::now_v7(), other_list, 5.0)];
+
+        let pos = next_item_position(&items, list_id);
+
+        assert_eq!(pos, 1.0, "Empty list should yield position 1.0");
+    }
+
+    /// Single existing item: new item should be placed directly after it.
+    #[test]
+    fn test_next_item_position_single_item() {
+        let list_id = Uuid::now_v7();
+        let items = vec![make_item(Uuid::now_v7(), list_id, 7.5)];
+
+        let pos = next_item_position(&items, list_id);
+
+        assert_eq!(pos, 8.5, "Position after a single item at 7.5 should be 8.5");
     }
 
     // ── calculate_reorder_position ────────────────────────────────────────────

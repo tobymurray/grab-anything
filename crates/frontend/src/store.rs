@@ -760,17 +760,17 @@ impl ItemStore {
 
     /// Helper methods for common operations
     pub fn add_item(&self, title: String) {
-        // Get the highest position
-        let max_position = self
+        let current_list_id = self.current_list_id.get();
+        let position = self
             .items
-            .with(|items| items.iter().map(|i| i.position).fold(0.0, f64::max));
+            .with(|items| shared::next_item_position(items, current_list_id));
 
         let item = Item {
             id: Uuid::now_v7(),
-            list_id: self.current_list_id.get(),
+            list_id: current_list_id,
             title,
             completed: false,
-            position: max_position + 1.0,
+            position,
             updated_at: shared::current_timestamp_ms(),
         };
         self.apply_unified_mutation(Mutation::ItemAdd(item));

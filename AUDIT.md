@@ -86,7 +86,7 @@ crates/backend/               — Axum 0.8 server
 | 11 | `device_id: None` in HTTP sync | `sync_service.rs:361` | All HTTP-synced mutations unattributed server-side. |
 | 12 | `sequence_number` not persisted | `store.rs` | Resets to 0 on reload. No server dependency today. |
 | 13 | SortableJS `.forget()` leak | `item_list_view.rs` | One closure leaked per mount. Negligible. |
-| 14 | `add_item` position across all lists | `store.rs:838` | New items get positions from all lists, not current. Cosmetic. |
+| ~~14~~ | ~~`add_item` position across all lists~~ | ~~`store.rs:838`~~ | **Fixed**: `shared::next_item_position()` filters by `list_id` before folding. 4 tests in shared crate. |
 
 ## Dead Code
 
