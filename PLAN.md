@@ -6,13 +6,15 @@ Ordered work items to take grab-anything from late prototype to beta-ready. Each
 
 These are bugs that cause wrong behavior or data loss today.
 
-### 1.1 Fix SortableJS position calculation for multi-list
+### ~~1.1 Fix SortableJS position calculation for multi-list~~ ✓ done (ef8f535)
 
-**Problem**: The drag-end handler in `item_list_view.rs:140-164` calls `store_clone.items().get()` which returns ALL items across every list. SortableJS gives DOM indices (which only reflect the current list's visible items), so indexing into the full array calculates wrong positions.
-
-**Fix**: Filter items to the current list before indexing.
-
-**File**: `crates/frontend/src/components/item_list_view.rs`
+Extracted `calculate_reorder_position()` to `shared/src/lib.rs`. Component
+now filters items to current list_id + active display mode and sorts by
+position before passing the slice to the function. 8 tests added to shared,
+including `test_reorder_unfiltered_items_returns_item_from_wrong_list`
+(documents the bug) and `test_reorder_filtered_items_returns_item_from_current_list`
+(validates the fix). Also fixed pre-existing broken tests that used
+`Uuid::new_v4()` — replaced with `Uuid::now_v7()` throughout.
 
 ### 1.2 Fix server mutation dedup bug in apply_server_mutations
 
