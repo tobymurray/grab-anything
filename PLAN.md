@@ -1,0 +1,218 @@
+# Implementation Plan
+
+Ordered work items to take grab-anything from late prototype to beta-ready. Each task is scoped to a single commit. Work top to bottom — later tasks may depend on earlier ones.
+
+## Phase 1: Fix correctness bugs
+
+These are bugs that cause wrong behavior or data loss today.
+
+### 1.1 Fix SortableJS position calculation for multi-list
+
+**Problem**: The drag-end handler in `item_list_view.rs:140-164` calls `store_clone.items().get()` which returns ALL items across every list. SortableJS gives DOM indices (which only reflect the current list's visible items), so indexing into the full array calculates wrong positions.
+
+**Fix**: Filter items to the current list before indexing.
+
+**File**: `crates/frontend/src/components/item_list_view.rs`
+
+### 1.2 Fix server mutation dedup bug in apply_server_mutations
+
+**Problem**: In `store.rs:498`, `apply_server_mutations` builds a HashMap to deduplicate incoming mutations. Non-positional, non-add mutations use `None` as the key, so if the server sends an `ItemUpdateTitle` and `ItemSetComplete` for different items in the same batch, one gets dropped.
+
+**Fix**: Use `(mutation_type, target_id)` as the dedup key instead of the current scheme.
+
+**File**: `crates/frontend/src/store.rs`
+
+### 1.3 Fix add_item position scoping
+
+**Problem**: `store.rs:838` — `items.iter().map(|i| i.position).fold(0.0, f64::max)` considers items from all lists. New items get positions based on the global max, not the current list's max.
+
+**Fix**: Filter to `items.iter().filter(|i| i.list_id == current_list_id)` before computing max.
+
+**File**: `crates/frontend/src/store.rs`
+
+### 1.4 Fix memory leak in ApiError::BadRequest
+
+**Problem**: `handlers.rs:50` — `msg.leak() as &str` permanently leaks every unique error string.
+
+**Fix**: Return an owned `String` in the response body instead of requiring `&'static str`.
+
+**File**: `crates/backend/src/handlers.rs`
+
+### 1.5 Enable SQLite foreign key enforcement
+
+**Problem**: `PRAGMA foreign_keys = ON` is never set. All FK constraints and `ON DELETE CASCADE` rules in the schema are inert. The code compensates with manual checks, but this is fragile.
+
+**Fix**: Run `PRAGMA foreign_keys = ON` after pool creation (via `after_connect` callback on `SqlitePoolOptions`).
+
+**File**: `crates/backend/src/db.rs`
+
+## Phase 2: Fix offline reliability
+
+### 2.1 Persist list mutations to IndexedDB individually
+
+**Problem**: `store.rs:100-106, 364-369` — List mutations log "not persisting to IndexedDB yet". Lists are only bulk-saved after backend fetch. If user creates a list offline and closes the browser before sync, the list UI state is lost (though the pending mutation survives).
+
+**Fix**: Add `DbRequest` variants for individual list CRUD (`AddList`, `UpdateList`, `DeleteList`). Call them from `apply_unified_mutation()` the same way item mutations are handled.
+
+**Files**: `crates/frontend/src/db_service.rs`, `crates/frontend/src/store.rs`
+
+### 2.2 Route create_list and delete_list through apply_unified_mutation
+
+**Problem**: `store.rs:921` (`create_list`) and `store.rs:984` (`delete_list`) bypass the unified mutation pipeline. They manually update signals, save to IndexedDB, and push to pending_mutations. This creates two code paths for mutations.
+
+**Fix**: Refactor both methods to construct the appropriate `Mutation` variants and call `apply_unified_mutation()`. Move any extra logic (cascade delete cleanup, token bootstrap) to run after the mutation is applied.
+
+**File**: `crates/frontend/src/store.rs`
+
+### 2.3 Pass device_id through to HTTP sync
+
+**Problem**: `sync_service.rs:361` — `device_id: None`. The device_id exists in `ItemStore` but is never passed to `SyncService`, so all HTTP-synced mutations are unattributed.
+
+**Fix**: Accept `device_id` as a parameter in `SyncService::new()` or in the sync request construction.
+
+**Files**: `crates/frontend/src/sync_service.rs`, `crates/frontend/src/store.rs`
+
+## Phase 3: Fix conflict resolution
+
+### 3.1 Carry mutation timestamps through apply methods
+
+**Problem**: `shared/src/lib.rs` — `apply_to_items` and `apply_to_lists` call `current_timestamp_ms()` when applying update mutations, replacing the original mutation timestamp with the local client's current time. This destroys the information needed for LWW.
+
+**Fix**: Add a timestamp parameter to update mutations (or carry it in the mutation variants). The `apply_to_*` methods should use the mutation's timestamp, not regenerate one.
+
+**File**: `crates/shared/src/lib.rs`
+
+### 3.2 Implement LWW comparison in initial sync merge
+
+**Problem**: `store.rs:271-282, 800-816` — When fetching items/lists from the backend during initial load, existing local items are kept unconditionally. Server versions are silently ignored. Comment says "could implement LWW here."
+
+**Fix**: Compare `updated_at` timestamps. Keep whichever version (local or server) has the later timestamp.
+
+**File**: `crates/frontend/src/store.rs`
+
+### 3.3 Implement LWW comparison in apply_server_mutations
+
+**Problem**: `apply_server_mutations` applies incoming mutations unconditionally. If a local mutation is newer than a server mutation for the same field, the local change gets overwritten.
+
+**Fix**: Before applying a server mutation, check if the local item's `updated_at` is newer. Skip the server mutation if so.
+
+**File**: `crates/frontend/src/store.rs`
+
+## Phase 4: Remove dead code
+
+### 4.1 Clean up backend dead code
+
+Remove:
+- `MutationWithMetadata` in `backend/src/state.rs`
+- `update_list()`, `delete_list()` standalone functions in `backend/src/db.rs`
+- `DbList::new()`, `DbItem::new()` in `backend/src/models.rs`
+- `WsMessage::Sync` variant in `backend/src/models.rs`
+- `RequireCapability` struct in `backend/src/capability.rs`
+- `AuthError::MissingToken` variant in `backend/src/capability.rs`
+- Remove `#[allow(dead_code)]` from `apply_mutation()` and `get_mutations_since_unified()` if they are actually used
+
+### 4.2 Move WsMessage to shared crate
+
+**Problem**: `WsMessage` enum is defined in `backend/src/models.rs` and duplicated in `frontend/src/ws_service.rs`. Changes to the protocol require updating both.
+
+**Fix**: Move `WsMessage` and `MutationWithMetadata` to `shared/src/lib.rs`. Remove the duplicates.
+
+**Files**: `crates/shared/src/lib.rs`, `crates/backend/src/models.rs`, `crates/frontend/src/ws_service.rs`
+
+### 4.3 Remove duplicate DbItem in sync_service
+
+**Problem**: `sync_service.rs:156-163` defines a local `DbItem` struct just for deserializing `/api/items` responses. Should use `shared::Item`.
+
+**Fix**: Adjust the deserialization to use the shared type or adapt the backend response format.
+
+**File**: `crates/frontend/src/sync_service.rs`
+
+## Phase 5: Harden sync
+
+### 5.1 Fix CORS configuration
+
+**Problem**: `main.rs:63-67` — CORS config is parsed and logged but always overridden with `allow_origin(Any)`.
+
+**Fix**: Actually use the parsed origins. When `CORS_ORIGINS=*`, use `Any`. Otherwise, parse the comma-separated list and use `AllowOrigin::list()`.
+
+**File**: `crates/backend/src/main.rs`
+
+### 5.2 Add exponential backoff to WebSocket reconnection
+
+**Problem**: `ws_service.rs` — Hardcoded 2-second reconnect delay. Rapid reconnection wastes bandwidth and battery on mobile.
+
+**Fix**: Start at 1s, double on each failure, cap at 30s, reset on successful connection.
+
+**File**: `crates/frontend/src/ws_service.rs`
+
+### 5.3 Trigger HTTP sync on WebSocket reconnect
+
+**Problem**: When WebSocket reconnects, the client just starts receiving new broadcasts. Mutations that occurred during disconnection are only recovered via the 5-second periodic HTTP sync.
+
+**Fix**: On WebSocket reconnect, immediately trigger an HTTP sync with `last_sync_timestamp` to catch up on missed mutations.
+
+**Files**: `crates/frontend/src/ws_service.rs`, `crates/frontend/src/store.rs`
+
+### 5.4 Increase broadcast channel buffer or handle overflow
+
+**Problem**: `state.rs:28` — `broadcast::channel(100)`. If a slow client falls behind by 100+ mutations, they silently lose data.
+
+**Fix**: Either increase to 1000 (simple) or handle `RecvError::Lagged` in the WebSocket handler by triggering a full resync for that client.
+
+**File**: `crates/backend/src/state.rs`, `crates/backend/src/handlers.rs`
+
+## Phase 6: Decide on capability auth
+
+The token system is built across 4 files but enforces nothing. Pick one:
+
+### Option A: Enforce it
+
+- Add Axum middleware that extracts token from query param or header
+- Apply to all data endpoints (items, lists, sync, WebSocket)
+- Write integration tests for auth enforcement
+- Update openapi.yaml with security schemes
+
+### Option B: Remove it (recommended if single-user)
+
+- Delete `capability.rs`
+- Remove token endpoints from `handlers.rs` and `main.rs`
+- Remove `share_tokens` table from migrations
+- Remove `Permission` from shared crate
+- Remove token storage from `db_service.rs` and `store.rs`
+- Remove token logic from `sync_service.rs`
+
+Either option is better than the current state of "built but not enforced."
+
+## Phase 7: Testing and observability
+
+### 7.1 Add frontend unit tests
+
+Currently zero. Priority areas:
+- `Mutation::apply_to_items` / `apply_to_lists` (shared crate, testable natively)
+- Position calculation in reorder operations
+- Deduplication logic
+- Merge logic for initial sync
+
+### 7.2 Fix deployment path mismatches
+
+- `deployment/grab-anything.service` ExecStart path doesn't match what `deploy.sh` installs
+- Caddyfile `root` directive doesn't match deploy.sh's `REMOTE_PATH`
+- Reconcile and test a full deployment cycle
+
+### 7.3 Add structured logging
+
+- Replace `debug_log!` macros with structured tracing spans
+- Add request ID propagation
+- Add a `/metrics` endpoint or structured JSON log output for sync health
+
+---
+
+## Quick reference: what NOT to change
+
+These are the strongest parts of the architecture. Protect them:
+
+1. **Unified `Mutation` enum** in shared crate
+2. **`Mutation::sort_by_dependency()`** — correct, well-tested
+3. **Dual-channel sync** (WS primary, HTTP fallback)
+4. **Integration tests** in `sync_integration_test.rs`
+5. **Actor pattern** in `db_service.rs` and `sync_service.rs`
