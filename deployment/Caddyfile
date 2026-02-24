@@ -1,0 +1,69 @@
+pack.technicallyrural.com {
+        handle /privacy-policy.html {
+                root * /home/toby
+                file_server
+        }
+
+        reverse_proxy localhost:4000
+}
+
+faktory.technicallyrural.com {
+        reverse_proxy localhost:7420
+}
+
+grabanything.technicallyrural.com {
+        log {
+                output file /var/lib/caddy/logs/grabanything.log
+                format json
+        }
+
+        root * /var/lib/caddy/grab-anything/frontend
+
+        handle /health {
+                reverse_proxy 127.0.0.1:5000
+        }
+
+        header /service-worker.js {
+                Cache-Control "no-cache, no-store, must-revalidate"
+                Pragma "no-cache"
+                Expires "0"
+        }
+
+        header /public/manifest.json {
+                Cache-Control "public, max-age=3600"
+        }
+
+        @versioned {
+                path_regexp versioned ^/frontend-[a-f0-9]+\.(js|wasm)$
+        }
+        header @versioned {
+                Cache-Control "public, max-age=31536000, immutable"
+        }
+
+        header /public/* {
+                Cache-Control "public, max-age=86400"
+        }
+
+        handle /api/* {
+                reverse_proxy 127.0.0.1:5000
+        }
+
+        handle /api/ws {
+                reverse_proxy 127.0.0.1:5000
+        }
+
+        handle {
+                try_files {path} /index.html
+                file_server
+        }
+
+        header {
+                X-Frame-Options "SAMEORIGIN"
+                X-Content-Type-Options "nosniff"
+                X-XSS-Protection "1; mode=block"
+                Referrer-Policy "strict-origin-when-cross-origin"
+                -Server
+        }
+
+        encode zstd gzip br
+}

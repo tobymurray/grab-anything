@@ -1,0 +1,20 @@
+[Unit]
+Description=Grab Anything Backend API
+After=network.target
+
+[Service]
+Type=simple
+User=toby
+WorkingDirectory=/home/toby/grab-anything/backend
+Environment="BIND_ADDRESS=127.0.0.1:5000"
+Environment="DATABASE_URL=sqlite:/home/toby/grab-anything/data/grocery_list.db"
+Environment="CORS_ORIGINS=https://grabanything.technicallyrural.com"
+Environment="RUST_LOG=backend=info,tower_http=info"
+ExecStart=/home/toby/grab-anything/backend/backend
+Restart=always
+RestartSec=5
+StandardOutput=append:/home/toby/grab-anything/logs/backend.log
+StandardError=append:/home/toby/grab-anything/logs/backend-error.log
+
+[Install]
+WantedBy=multi-user.target

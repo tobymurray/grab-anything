@@ -37,6 +37,10 @@ pub enum SyncError {
         message: String,
         missing_list_id: Option<Uuid>,
     },
+
+    /// Token authentication failure (revoked, expired, or invalid)
+    /// Sync will fail but local operations continue
+    TokenAuthenticationFailed { message: String },
 }
 
 impl SyncError {
@@ -50,6 +54,8 @@ impl SyncError {
             // Foreign key violations are NOT retriable until we implement auto-fix (Step 6)
             // They need manual intervention or the auto-fix logic to inject missing list mutations
             SyncError::ForeignKeyViolation { .. } => false,
+            // Token auth failures are NOT retriable - user needs new token
+            SyncError::TokenAuthenticationFailed { .. } => false,
         }
     }
 
@@ -67,11 +73,28 @@ impl SyncError {
             SyncError::ForeignKeyViolation { message, .. } => {
                 format!("Sync conflict: {}", message)
             }
+            SyncError::TokenAuthenticationFailed { message } => {
+                format!(
+                    "Sync disabled: {}. Local edits will continue working.",
+                    message
+                )
+            }
         }
     }
 
     /// Parse HTTP status and body into appropriate error type
     fn from_http_error(status: u16, body: String) -> Self {
+        // Check for token authentication failure
+        if status == 403 {
+            return SyncError::TokenAuthenticationFailed {
+                message: if body.is_empty() {
+                    "Token revoked or expired".to_string()
+                } else {
+                    body
+                },
+            };
+        }
+
         // Check for foreign key violation (list doesn't exist)
         if status == 400 && body.contains("list") && body.contains("does not exist") {
             // Try to extract list ID from error message
@@ -153,7 +176,10 @@ impl From<DbItem> for Item {
 }
 
 pub enum SyncRequest {
-    Sync(Vec<Mutation>),
+    Sync {
+        mutations: Vec<Mutation>,
+        token: Option<String>,
+    },
     GetAll,
 }
 
@@ -209,11 +235,11 @@ impl SyncService {
 
                             let _ = resp_tx.unbounded_send(SyncResponse::AllItems(result));
                         }
-                        SyncRequest::Sync(mutations) => {
+                        SyncRequest::Sync { mutations, token } => {
                             debug_log!("Syncing {} mutations to server...", mutations.len());
 
                             let last_sync = last_sync_timestamp.get_untracked();
-                            let result = sync_mutations(mutations, last_sync).await;
+                            let result = sync_mutations(mutations, last_sync, token).await;
 
                             match &result {
                                 Ok((server_mutations, new_timestamp)) => {
@@ -264,13 +290,14 @@ impl SyncService {
     pub fn sync(
         &self,
         mutations: Vec<Mutation>,
+        token: Option<String>,
         callback: impl FnOnce(Result<Vec<Mutation>, SyncError>) + 'static,
     ) {
         self.sender.with_value(|tx| {
             let tx = tx.clone();
             spawn_local(async move {
                 let (resp_tx, mut resp_rx) = mpsc::unbounded();
-                let _ = tx.unbounded_send((SyncRequest::Sync(mutations), resp_tx));
+                let _ = tx.unbounded_send((SyncRequest::Sync { mutations, token }, resp_tx));
 
                 if let Some(SyncResponse::Mutations(result)) = resp_rx.next().await {
                     callback(result);
@@ -317,9 +344,16 @@ async fn fetch_all_items() -> Result<Vec<Item>, SyncError> {
 async fn sync_mutations(
     mutations: Vec<Mutation>,
     last_sync_timestamp: Option<i64>,
+    token: Option<String>,
 ) -> Result<(Vec<Mutation>, i64), SyncError> {
     let config = FrontendConfig::get();
-    let url = config.api_endpoint("sync");
+    let mut url = config.api_endpoint("sync");
+
+    // Append token as query parameter if provided
+    if let Some(token) = token {
+        url = format!("{}?token={}", url, token);
+        debug_log!("🔑 Including token in sync request");
+    }
 
     let request = SyncRequestPayload {
         mutations,

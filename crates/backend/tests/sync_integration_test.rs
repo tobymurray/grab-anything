@@ -105,7 +105,11 @@ async fn test_dependency_ordered_sync_succeeds() {
 
     // Verify final state
     let lists = db.get_all_lists().await.unwrap();
-    assert_eq!(lists.len(), 1, "Should have 1 list (no default list auto-created)");
+    assert_eq!(
+        lists.len(),
+        1,
+        "Should have 1 list (no default list auto-created)"
+    );
 
     let list = db.get_list(list_id).await.unwrap();
     assert!(list.is_some(), "List should exist");

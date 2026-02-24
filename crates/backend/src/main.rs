@@ -79,6 +79,20 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/lists", post(handlers::create_list))
         .route("/api/sync", post(handlers::sync_mutations))
         .route("/api/ws", get(handlers::websocket_handler))
+        // Capability token management
+        .route(
+            "/api/lists/{list_id}/tokens",
+            post(handlers::create_list_token),
+        )
+        .route(
+            "/api/lists/{list_id}/tokens/authorized",
+            post(handlers::create_list_token_authenticated),
+        )
+        .route(
+            "/api/tokens/revoke",
+            axum::routing::delete(handlers::revoke_list_token),
+        )
+        .route("/api/tokens/info", get(handlers::get_token_info))
         // Health check
         .route("/health", get(|| async { "OK" }))
         .layer(cors)

@@ -224,3 +224,31 @@ pub enum WsMessage {
     Ping,
     Pong,
 }
+
+/// Request to create a capability token
+#[derive(Debug, Deserialize)]
+pub struct CreateTokenRequest {
+    pub permission: String, // "read" or "write"
+    pub expires_at: Option<i64>,
+    pub device_id: Option<String>,
+}
+
+/// Response containing a new capability token
+#[derive(Debug, Serialize)]
+pub struct CreateTokenResponse {
+    pub token: String,
+    pub list_id: Uuid,
+    pub permission: String,
+    pub created_at: i64,
+    pub expires_at: Option<i64>,
+}
+
+/// Response containing token information (for share link preview)
+#[derive(Debug, Serialize)]
+pub struct TokenInfoResponse {
+    pub list_id: Uuid,
+    pub list_name: String,
+    pub permission: String,
+    pub created_at: i64,
+    pub expires_at: Option<i64>,
+}

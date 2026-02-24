@@ -1,24 +1,35 @@
 use axum::{
     Json,
     extract::{
-        Path, State, WebSocketUpgrade,
+        Path, Query, State, WebSocketUpgrade,
         ws::{Message, WebSocket},
     },
     http::StatusCode,
     response::{IntoResponse, Response},
 };
 use futures::{sink::SinkExt, stream::StreamExt};
+use serde::Deserialize;
 use shared::Mutation;
 use tracing::{debug, error, info, warn};
 use uuid::Uuid;
 
 use crate::{
+    capability::{
+        AuthError, create_token, list_tokens_for_list, require_write, revoke_token,
+        verify_token_string,
+    },
     models::{
-        CreateItemRequest, CreateListRequest, DbItem, DbList, SyncRequest, SyncResponse,
-        UpdateItemRequest, WsMessage,
+        CreateItemRequest, CreateListRequest, CreateTokenRequest, CreateTokenResponse, DbItem,
+        DbList, SyncRequest, SyncResponse, TokenInfoResponse, UpdateItemRequest, WsMessage,
     },
     state::AppState,
 };
+
+/// Query parameter for token extraction
+#[derive(Deserialize)]
+pub struct TokenQuery {
+    pub token: String,
+}
 
 /// Error type for handlers
 #[derive(Debug)]
@@ -409,4 +420,167 @@ async fn process_unified_mutation(
     );
 
     Ok(())
+}
+
+// ============================================================================
+// Capability Token Management Handlers
+// ============================================================================
+
+/// POST /api/lists/{list_id}/tokens - Create a new capability token for a list
+///
+/// Bootstrap behavior: If NO tokens exist for the list yet, this endpoint allows
+/// unauthenticated token creation (giving the list creator their first token).
+/// After the first token exists, only write tokens can create additional tokens.
+pub async fn create_list_token(
+    State(state): State<AppState>,
+    Path(list_id): Path<Uuid>,
+    Json(req): Json<CreateTokenRequest>,
+) -> Result<Json<CreateTokenResponse>, ApiError> {
+    // Verify list exists
+    let _list = state
+        .db
+        .get_list(list_id)
+        .await?
+        .ok_or(ApiError::NotFound)?;
+
+    // Parse permission
+    let permission = shared::Permission::from_str(&req.permission)
+        .ok_or_else(|| ApiError::BadRequest("Invalid permission".to_string()))?;
+
+    // Check if any tokens exist for this list
+    let existing_tokens = list_tokens_for_list(state.db.pool(), list_id).await?;
+
+    if !existing_tokens.is_empty() {
+        // Tokens exist - require authentication with write permission
+        // This prevents unauthorized token creation after bootstrap
+        return Err(ApiError::BadRequest(
+            "Tokens already exist. Use authenticated endpoint with write permission.".to_string(),
+        ));
+    }
+
+    // Bootstrap case: create first token without authentication
+    tracing::info!(
+        list_id = %list_id,
+        permission = %permission.as_str(),
+        "Creating bootstrap token (first token for list)"
+    );
+
+    let token = create_token(
+        state.db.pool(),
+        list_id,
+        permission,
+        req.expires_at,
+        req.device_id.clone(),
+    )
+    .await?;
+
+    Ok(Json(CreateTokenResponse {
+        token: token.token,
+        list_id,
+        permission: permission.as_str().to_string(),
+        created_at: shared::current_timestamp_ms(),
+        expires_at: req.expires_at,
+    }))
+}
+
+/// POST /api/lists/{list_id}/tokens/authorized - Create token with authentication
+///
+/// Requires an existing write token for the list.
+pub async fn create_list_token_authenticated(
+    State(state): State<AppState>,
+    Path(list_id): Path<Uuid>,
+    Query(token_query): Query<TokenQuery>,
+    Json(req): Json<CreateTokenRequest>,
+) -> Result<Json<CreateTokenResponse>, AuthError> {
+    // Verify token
+    let token_info = verify_token_string(&token_query.token, state.db.pool()).await?;
+
+    // Verify the token grants access to this list
+    if token_info.list_id != list_id {
+        return Err(AuthError::InvalidToken);
+    }
+
+    // Require write permission to create new tokens
+    require_write(&token_info)?;
+
+    // Parse permission for new token
+    let permission = shared::Permission::from_str(&req.permission).ok_or_else(|| {
+        AuthError::InternalError // Invalid permission in request
+    })?;
+
+    tracing::info!(
+        list_id = %list_id,
+        permission = %permission.as_str(),
+        "Creating new token (authenticated)"
+    );
+
+    let token = create_token(
+        state.db.pool(),
+        list_id,
+        permission,
+        req.expires_at,
+        req.device_id.clone(),
+    )
+    .await
+    .map_err(|_| AuthError::InternalError)?;
+
+    Ok(Json(CreateTokenResponse {
+        token: token.token,
+        list_id,
+        permission: permission.as_str().to_string(),
+        created_at: shared::current_timestamp_ms(),
+        expires_at: req.expires_at,
+    }))
+}
+
+/// DELETE /api/tokens/revoke - Revoke a capability token
+///
+/// The token to revoke is passed via query parameter.
+/// This allows self-revocation (useful for "sign out" or security purposes).
+pub async fn revoke_list_token(
+    State(state): State<AppState>,
+    Query(token_query): Query<TokenQuery>,
+) -> Result<StatusCode, AuthError> {
+    // Verify token
+    let token_info = verify_token_string(&token_query.token, state.db.pool()).await?;
+
+    // Require write permission to revoke tokens
+    require_write(&token_info)?;
+
+    // Revoke the token
+    revoke_token(state.db.pool(), &token_query.token)
+        .await
+        .map_err(|_| AuthError::InternalError)?;
+
+    tracing::info!(list_id = %token_info.list_id, "Token revoked");
+
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// GET /api/tokens/info - Get information about a capability token
+///
+/// Used for share link previews - shows which list the token grants access to.
+/// The token itself is passed via query parameter.
+pub async fn get_token_info(
+    State(state): State<AppState>,
+    Query(token_query): Query<TokenQuery>,
+) -> Result<Json<TokenInfoResponse>, AuthError> {
+    // Verify token
+    let token_info = verify_token_string(&token_query.token, state.db.pool()).await?;
+
+    // Get list details
+    let list = state
+        .db
+        .get_list(token_info.list_id)
+        .await
+        .map_err(|_| AuthError::InternalError)?
+        .ok_or(AuthError::InvalidToken)?;
+
+    Ok(Json(TokenInfoResponse {
+        list_id: token_info.list_id,
+        list_name: list.name,
+        permission: token_info.permission.as_str().to_string(),
+        created_at: token_info.created_at,
+        expires_at: token_info.expires_at,
+    }))
 }

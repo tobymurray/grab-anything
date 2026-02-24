@@ -1,6 +1,46 @@
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+/// Permission level for capability tokens
+/// This is capability-based security: possession of a token grants the specified permission
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub enum Permission {
+    /// Read-only access: can fetch list metadata, items, and sync down mutations
+    Read,
+    /// Write access: can read AND write (includes all read permissions)
+    Write,
+}
+
+impl Permission {
+    /// Check if this permission grants write access
+    pub fn can_write(&self) -> bool {
+        matches!(self, Permission::Write)
+    }
+
+    /// Check if this permission grants read access
+    pub fn can_read(&self) -> bool {
+        // Both Read and Write grant read access
+        true
+    }
+
+    /// Parse permission from string (for database storage)
+    pub fn from_str(s: &str) -> Option<Self> {
+        match s.to_lowercase().as_str() {
+            "read" => Some(Permission::Read),
+            "write" => Some(Permission::Write),
+            _ => None,
+        }
+    }
+
+    /// Convert permission to string (for database storage)
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Permission::Read => "read",
+            Permission::Write => "write",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Item {
     pub id: Uuid,

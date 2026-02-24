@@ -601,13 +601,12 @@ impl ItemStore {
             Mutation::sort_by_dependency(&mut pending);
             debug_log!("📋 Sorted mutations by dependency (lists first)");
 
-            let sync = self.sync;
             let store_copy = *self;
             let pending_mutations = self.pending_mutations;
             let failed_mutations = self.failed_mutations;
             let db = self.db;
 
-            sync.sync(pending.clone(), move |result| match result {
+            store_copy.sync_with_token(pending.clone(), move |result| match result {
                 Ok(server_mutations) => {
                     // HTTP sync successful - clear pending queue
                     pending_mutations.set(Vec::new());
@@ -658,7 +657,6 @@ impl ItemStore {
     }
 
     fn start_periodic_sync(&self) {
-        let sync = self.sync;
         let pending_mutations = self.pending_mutations;
         let failed_mutations = self.failed_mutations;
         let store_copy = *self;
@@ -688,8 +686,8 @@ impl ItemStore {
                         mutations.len()
                     );
 
-                    // Sync with server
-                    sync.sync(mutations.clone(), move |result| match result {
+                    // Sync with server (with token authentication)
+                    store_copy.sync_with_token(mutations.clone(), move |result| match result {
                         Ok(server_mutations) => {
                             // HTTP sync successful - clear pending queue
                             pending_mutations.set(Vec::new());
@@ -957,6 +955,29 @@ impl ItemStore {
         });
 
         debug_log!("📋 List will sync via mutation queue (dependency-ordered)");
+
+        // Create bootstrap token for the new list
+        let db = self.db;
+        let config = crate::app_config::FrontendConfig::get();
+        leptos::task::spawn_local(async move {
+            match create_bootstrap_token(list_id, &config).await {
+                Ok(token_response) => {
+                    debug_log!(
+                        "🔑 Bootstrap token created for list {} (permission: {})",
+                        list_id,
+                        token_response.permission
+                    );
+                    // Store token in IndexedDB
+                    db.with_value(|db| {
+                        db.save_token(list_id, token_response.token, token_response.permission);
+                    });
+                }
+                Err(e) => {
+                    debug_log!("❌ Failed to create bootstrap token: {:?}", e);
+                    // Continue in offline mode - user can still use list locally
+                }
+            }
+        });
     }
 
     /// Delete a list (cannot delete default list)
@@ -1156,6 +1177,120 @@ impl ItemStore {
         debug_log!("⚠️  No cached default list ID, using nil (will fetch from backend)");
         Uuid::nil()
     }
+}
+
+/// Response from bootstrap token creation API
+#[derive(Debug, Clone, serde::Deserialize)]
+struct TokenResponse {
+    token: String,
+    permission: String,
+}
+
+impl ItemStore {
+    /// Helper method to load token for a list and sync mutations
+    /// Extracts list_id from first mutation, loads token, then syncs
+    fn sync_with_token(
+        &self,
+        mutations: Vec<Mutation>,
+        callback: impl FnOnce(Result<Vec<Mutation>, crate::sync_service::SyncError>) + 'static,
+    ) {
+        use shared::Mutation;
+
+        // Extract list_id from first mutation
+        let list_id = mutations.first().and_then(|m| match m {
+            Mutation::ListAdd(list) => Some(list.id),
+            Mutation::ListUpdateName { id, .. } => Some(*id),
+            Mutation::ListUpdatePosition { id, .. } => Some(*id),
+            Mutation::ListDelete(id) => Some(*id),
+            Mutation::ItemAdd(item) => Some(item.list_id),
+            Mutation::ItemUpdateTitle { id, .. } => {
+                // Look up item's list_id from current state
+                self.items.with_untracked(|items| {
+                    items
+                        .iter()
+                        .find(|item| item.id == *id)
+                        .map(|item| item.list_id)
+                })
+            }
+            Mutation::ItemSetComplete { id, .. } => self.items.with_untracked(|items| {
+                items
+                    .iter()
+                    .find(|item| item.id == *id)
+                    .map(|item| item.list_id)
+            }),
+            Mutation::ItemUpdatePosition { id, .. } => self.items.with_untracked(|items| {
+                items
+                    .iter()
+                    .find(|item| item.id == *id)
+                    .map(|item| item.list_id)
+            }),
+            Mutation::ItemDelete(id) => self.items.with_untracked(|items| {
+                items
+                    .iter()
+                    .find(|item| item.id == *id)
+                    .map(|item| item.list_id)
+            }),
+        });
+
+        if let Some(list_id) = list_id {
+            // Load token from IndexedDB
+            let db = self.db;
+            let sync = self.sync;
+            db.with_value(|db| {
+                db.load_token(list_id, move |stored_token| {
+                    let token = stored_token.map(|t| t.token);
+                    if token.is_some() {
+                        debug_log!("🔑 Loaded token for list {}", list_id);
+                    } else {
+                        debug_log!(
+                            "⚠️  No token found for list {} - syncing without auth",
+                            list_id
+                        );
+                    }
+                    // Now sync with the token (or None if not found)
+                    sync.sync(mutations, token, callback);
+                });
+            });
+        } else {
+            // No list_id found (shouldn't happen, but handle gracefully)
+            debug_log!("⚠️  No list_id found in mutations - syncing without token");
+            self.sync.sync(mutations, None, callback);
+        }
+    }
+}
+
+/// Create a bootstrap token for a newly created list
+async fn create_bootstrap_token(
+    list_id: Uuid,
+    config: &crate::app_config::FrontendConfig,
+) -> Result<TokenResponse, String> {
+    let url = format!("{}/api/lists/{}/tokens", config.api_url, list_id);
+
+    let request_body = serde_json::json!({
+        "permission": "write",
+        "expires_at": null,
+        "device_id": crate::device_id::get_or_create_device_id()
+    });
+
+    let response = gloo_net::http::Request::post(&url)
+        .json(&request_body)
+        .map_err(|e| format!("Failed to serialize request: {:?}", e))?
+        .send()
+        .await
+        .map_err(|e| format!("Network error: {:?}", e))?;
+
+    if !response.ok() {
+        return Err(format!(
+            "HTTP error {}: {}",
+            response.status(),
+            response.status_text()
+        ));
+    }
+
+    response
+        .json::<TokenResponse>()
+        .await
+        .map_err(|e| format!("Failed to parse response: {:?}", e))
 }
 
 #[cfg(test)]

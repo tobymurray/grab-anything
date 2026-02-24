@@ -6,6 +6,15 @@ use shared::{Item, List, Mutation};
 use uuid::Uuid;
 use web_sys::wasm_bindgen::JsValue;
 
+/// Stored capability token with metadata
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct StoredToken {
+    pub list_id: String, // UUID as string for IndexedDB key
+    pub token: String,
+    pub permission: String, // "read" or "write"
+    pub created_at: i64,
+}
+
 /// Requests for the DB task
 #[derive(Clone)]
 pub enum DbRequest {
@@ -23,6 +32,12 @@ pub enum DbRequest {
     SaveLists(Vec<List>),
     /// Load lists from IndexedDB
     LoadLists(mpsc::UnboundedSender<Vec<List>>),
+    /// Save capability token for a list
+    SaveToken(StoredToken),
+    /// Load token for a specific list
+    LoadToken(Uuid, mpsc::UnboundedSender<Option<StoredToken>>),
+    /// Delete token for a list (after revocation)
+    DeleteToken(Uuid),
 }
 
 #[derive(Clone)]
@@ -40,9 +55,9 @@ impl DbService {
 
             let factory = Factory::<()>::get().unwrap();
 
-            // Bump version to 4 to add lists object store
+            // Bump version to 5 to add tokens object store
             let db: Database<()> = factory
-                .open("database", 4, |evt| async move {
+                .open("database", 5, |evt| async move {
                     debug_log!(
                         "🔨 Database upgrade triggered (old version: {})",
                         evt.old_version()
@@ -81,6 +96,15 @@ impl DbService {
                         debug_log!("✨ Creating lists store with 'id' key path");
                         db.build_object_store("lists").key_path("id").create()?;
                         debug_log!("✅ Lists store created");
+                    }
+
+                    // Create tokens store if it doesn't exist (version 5+)
+                    if !db.object_store_names().iter().any(|name| name == "tokens") {
+                        debug_log!("✨ Creating tokens store with 'list_id' key path");
+                        db.build_object_store("tokens")
+                            .key_path("list_id")
+                            .create()?;
+                        debug_log!("✅ Tokens store created");
                     }
 
                     Ok::<(), DbError<()>>(())
@@ -326,6 +350,88 @@ impl DbService {
                             }
                         }
                     }
+                    DbRequest::SaveToken(stored_token) => {
+                        debug_log!(
+                            "🔑 Saving token for list {} (permission: {})",
+                            stored_token.list_id,
+                            stored_token.permission
+                        );
+                        let _ = db
+                            .transaction(&["tokens"])
+                            .rw()
+                            .run(|tx| async move {
+                                let js_val = serde_wasm_bindgen::to_value(&stored_token).unwrap();
+                                tx.object_store("tokens")?.put(&js_val).await?;
+                                debug_log!("✅ Token saved");
+                                Ok::<(), DbError<()>>(())
+                            })
+                            .await;
+                    }
+                    DbRequest::LoadToken(list_id, resp_tx) => {
+                        debug_log!("🔍 Loading token for list {}", list_id);
+                        let list_id_str = list_id.to_string();
+                        let list_id_clone = list_id;
+                        match db
+                            .transaction(&["tokens"])
+                            .run(move |tx| async move {
+                                let key = JsValue::from_str(&list_id_str);
+                                let result = tx.object_store("tokens")?.get(&key).await;
+
+                                match result {
+                                    Ok(Some(js_val)) => {
+                                        match serde_wasm_bindgen::from_value::<StoredToken>(js_val)
+                                        {
+                                            Ok(token) => {
+                                                debug_log!(
+                                                    "✅ Token found for list {}",
+                                                    list_id_clone
+                                                );
+                                                Ok(Some(token))
+                                            }
+                                            Err(e) => {
+                                                debug_log!(
+                                                    "❌ Failed to deserialize token: {:?}",
+                                                    e
+                                                );
+                                                Ok(None)
+                                            }
+                                        }
+                                    }
+                                    Ok(None) => {
+                                        debug_log!("ℹ️  No token found for list {}", list_id_clone);
+                                        Ok(None)
+                                    }
+                                    Err(e) => {
+                                        debug_log!("❌ Error loading token: {:?}", e);
+                                        Ok(None)
+                                    }
+                                }
+                            })
+                            .await
+                        {
+                            Ok(token) => {
+                                let _ = resp_tx.unbounded_send(token);
+                            }
+                            Err(e) => {
+                                debug_log!("❌ Transaction error: {:?}", e);
+                                let _ = resp_tx.unbounded_send(None);
+                            }
+                        }
+                    }
+                    DbRequest::DeleteToken(list_id) => {
+                        debug_log!("🗑️  Deleting token for list {}", list_id);
+                        let list_id_str = list_id.to_string();
+                        let _ = db
+                            .transaction(&["tokens"])
+                            .rw()
+                            .run(move |tx| async move {
+                                let key = JsValue::from_str(&list_id_str);
+                                tx.object_store("tokens")?.delete(&key).await?;
+                                debug_log!("✅ Token deleted");
+                                Ok::<(), DbError<()>>(())
+                            })
+                            .await;
+                    }
                 }
             }
         });
@@ -410,6 +516,40 @@ impl DbService {
             if let Some(lists) = resp_rx.next().await {
                 callback(lists);
             }
+        });
+    }
+
+    /// Save capability token for a list
+    pub fn save_token(&self, list_id: Uuid, token: String, permission: String) {
+        let tx = self.sender.clone();
+        spawn_local(async move {
+            let stored_token = StoredToken {
+                list_id: list_id.to_string(),
+                token,
+                permission,
+                created_at: shared::current_timestamp_ms(),
+            };
+            let _ = tx.unbounded_send(DbRequest::SaveToken(stored_token));
+        });
+    }
+
+    /// Load capability token for a list
+    pub fn load_token(&self, list_id: Uuid, callback: impl FnOnce(Option<StoredToken>) + 'static) {
+        let tx = self.sender.clone();
+        spawn_local(async move {
+            let (resp_tx, mut resp_rx) = mpsc::unbounded();
+            let _ = tx.unbounded_send(DbRequest::LoadToken(list_id, resp_tx));
+            if let Some(token) = resp_rx.next().await {
+                callback(token);
+            }
+        });
+    }
+
+    /// Delete token for a list (after revocation)
+    pub fn delete_token(&self, list_id: Uuid) {
+        let tx = self.sender.clone();
+        spawn_local(async move {
+            let _ = tx.unbounded_send(DbRequest::DeleteToken(list_id));
         });
     }
 }

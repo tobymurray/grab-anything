@@ -11,6 +11,12 @@ pub struct Database {
 }
 
 impl Database {
+    /// Get a reference to the underlying SQLite pool
+    /// Used by capability verification to access the database
+    pub fn pool(&self) -> &SqlitePool {
+        &self.pool
+    }
+
     pub async fn new(database_url: &str) -> Result<Self> {
         let pool = SqlitePoolOptions::new()
             .max_connections(5)
@@ -119,6 +125,46 @@ impl Database {
                 list_id TEXT PRIMARY KEY,
                 deleted_at INTEGER NOT NULL
             )
+            "#,
+        )
+        .execute(&self.pool)
+        .await?;
+
+        // Capability tokens table: stores hashed tokens for list access control
+        // This enables capability-based security: possession of a token grants access
+        sqlx::query(
+            r#"
+            CREATE TABLE IF NOT EXISTS share_tokens (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                token_hash TEXT NOT NULL UNIQUE,
+                list_id TEXT NOT NULL,
+                permission TEXT NOT NULL CHECK(permission IN ('read', 'write')),
+                created_at INTEGER NOT NULL,
+                expires_at INTEGER,
+                revoked_at INTEGER,
+                created_by_device_id TEXT,
+                FOREIGN KEY (list_id) REFERENCES lists(id) ON DELETE CASCADE
+            )
+            "#,
+        )
+        .execute(&self.pool)
+        .await?;
+
+        // Index for fast token lookup (used on every authenticated request)
+        sqlx::query(
+            r#"
+            CREATE INDEX IF NOT EXISTS idx_share_tokens_hash
+            ON share_tokens (token_hash)
+            "#,
+        )
+        .execute(&self.pool)
+        .await?;
+
+        // Index for listing tokens by list_id
+        sqlx::query(
+            r#"
+            CREATE INDEX IF NOT EXISTS idx_share_tokens_list_id
+            ON share_tokens (list_id)
             "#,
         )
         .execute(&self.pool)
@@ -835,7 +881,11 @@ mod tests {
 
         // Verify final state
         let lists = db.get_all_lists().await.unwrap();
-        assert_eq!(lists.len(), 1, "Should have 1 list (no default list auto-created)");
+        assert_eq!(
+            lists.len(),
+            1,
+            "Should have 1 list (no default list auto-created)"
+        );
 
         let list = db.get_list(list_id).await.unwrap();
         assert!(list.is_some(), "List should exist");
