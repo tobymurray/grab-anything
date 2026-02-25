@@ -76,10 +76,12 @@ async fn test_dependency_ordered_sync_succeeds() {
         Mutation::ItemSetComplete {
             id: item1_id,
             completed: true,
+            updated_at: 103,
         },
         Mutation::ItemUpdateTitle {
             id: item2_id,
             title: "Dozen Eggs".to_string(),
+            updated_at: 104,
         },
     ];
 
@@ -345,11 +347,13 @@ async fn test_real_world_offline_scenario() {
         Mutation::ItemSetComplete {
             id: milk_id,
             completed: true,
+            updated_at: 1004,
         },
         // User updates list name
         Mutation::ListUpdateName {
             id: list_id,
             name: "Weekend Shopping (Updated)".to_string(),
+            updated_at: 1005,
         },
     ];
 

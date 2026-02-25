@@ -119,15 +119,15 @@ pub fn current_timestamp_ms() -> i64 {
 pub enum Mutation {
     // List mutations
     ListAdd(List),
-    ListUpdateName { id: Uuid, name: String },
-    ListUpdatePosition { id: Uuid, position: f64 },
+    ListUpdateName { id: Uuid, name: String, updated_at: i64 },
+    ListUpdatePosition { id: Uuid, position: f64, updated_at: i64 },
     ListDelete(Uuid),
 
     // Item mutations
     ItemAdd(Item),
-    ItemUpdateTitle { id: Uuid, title: String },
-    ItemSetComplete { id: Uuid, completed: bool },
-    ItemUpdatePosition { id: Uuid, position: f64 },
+    ItemUpdateTitle { id: Uuid, title: String, updated_at: i64 },
+    ItemSetComplete { id: Uuid, completed: bool, updated_at: i64 },
+    ItemUpdatePosition { id: Uuid, position: f64, updated_at: i64 },
     ItemDelete(Uuid),
 }
 
@@ -143,16 +143,16 @@ impl Mutation {
                     lists.sort_by(|a, b| a.position.partial_cmp(&b.position).unwrap());
                 }
             }
-            Mutation::ListUpdateName { id, name } => {
+            Mutation::ListUpdateName { id, name, updated_at } => {
                 if let Some(list) = lists.iter_mut().find(|l| l.id == *id) {
                     list.name = name.clone();
-                    list.updated_at = current_timestamp_ms();
+                    list.updated_at = *updated_at;
                 }
             }
-            Mutation::ListUpdatePosition { id, position } => {
+            Mutation::ListUpdatePosition { id, position, updated_at } => {
                 if let Some(list) = lists.iter_mut().find(|l| l.id == *id) {
                     list.position = *position;
-                    list.updated_at = current_timestamp_ms();
+                    list.updated_at = *updated_at;
                     // Re-sort by position
                     lists.sort_by(|a, b| a.position.partial_cmp(&b.position).unwrap());
                 }
@@ -175,22 +175,22 @@ impl Mutation {
                     items.sort_by(|a, b| a.position.partial_cmp(&b.position).unwrap());
                 }
             }
-            Mutation::ItemUpdateTitle { id, title } => {
+            Mutation::ItemUpdateTitle { id, title, updated_at } => {
                 if let Some(item) = items.iter_mut().find(|i| i.id == *id) {
                     item.title = title.clone();
-                    item.updated_at = current_timestamp_ms();
+                    item.updated_at = *updated_at;
                 }
             }
-            Mutation::ItemSetComplete { id, completed } => {
+            Mutation::ItemSetComplete { id, completed, updated_at } => {
                 if let Some(item) = items.iter_mut().find(|i| i.id == *id) {
                     item.completed = *completed;
-                    item.updated_at = current_timestamp_ms();
+                    item.updated_at = *updated_at;
                 }
             }
-            Mutation::ItemUpdatePosition { id, position } => {
+            Mutation::ItemUpdatePosition { id, position, updated_at } => {
                 if let Some(item) = items.iter_mut().find(|i| i.id == *id) {
                     item.position = *position;
-                    item.updated_at = current_timestamp_ms();
+                    item.updated_at = *updated_at;
                     // Re-sort by position
                     items.sort_by(|a, b| a.position.partial_cmp(&b.position).unwrap());
                 }
@@ -404,6 +404,7 @@ mod tests {
             Mutation::ItemSetComplete {
                 id: item1_id,
                 completed: true,
+                updated_at: 100,
             },
             // List deletion (should be last)
             Mutation::ListDelete(list_id),
@@ -411,6 +412,7 @@ mod tests {
             Mutation::ItemUpdateTitle {
                 id: item2_id,
                 title: "Updated".to_string(),
+                updated_at: 100,
             },
             // List creation (should be first!)
             Mutation::ListAdd(List {
@@ -434,10 +436,12 @@ mod tests {
             Mutation::ListUpdateName {
                 id: list_id,
                 name: "Updated List".to_string(),
+                updated_at: 100,
             },
             Mutation::ListUpdatePosition {
                 id: list_id,
                 position: 5.0,
+                updated_at: 100,
             },
             // Item deletion (should be before list deletion)
             Mutation::ItemDelete(item1_id),
@@ -657,11 +661,13 @@ mod tests {
         let mutation1 = Mutation::ItemUpdateTitle {
             id: item_id,
             title: "Title 1".to_string(),
+            updated_at: 100,
         };
 
         let mutation2 = Mutation::ItemUpdateTitle {
             id: item_id,
             title: "Title 2".to_string(), // Different title, but same target ID
+            updated_at: 200,
         };
 
         assert!(
@@ -677,11 +683,13 @@ mod tests {
         let mutation1 = Mutation::ItemUpdateTitle {
             id: item_id,
             title: "Title".to_string(),
+            updated_at: 100,
         };
 
         let mutation2 = Mutation::ItemSetComplete {
             id: item_id,
             completed: true,
+            updated_at: 100,
         };
 
         assert!(
@@ -697,11 +705,13 @@ mod tests {
         let mutation1 = Mutation::ListUpdateName {
             id: list_id,
             name: "Name 1".to_string(),
+            updated_at: 100,
         };
 
         let mutation2 = Mutation::ListUpdateName {
             id: list_id,
             name: "Name 2".to_string(),
+            updated_at: 200,
         };
 
         assert!(
@@ -753,10 +763,12 @@ mod tests {
             Mutation::ItemUpdateTitle {
                 id: item_a,
                 title: "Updated A".to_string(),
+                updated_at: 100,
             },
             Mutation::ItemSetComplete {
                 id: item_b,
                 completed: true,
+                updated_at: 100,
             },
         ];
 
@@ -784,10 +796,12 @@ mod tests {
             Mutation::ItemUpdateTitle {
                 id: item_a,
                 title: "A title".to_string(),
+                updated_at: 100,
             },
             Mutation::ItemSetComplete {
                 id: item_b,
                 completed: true,
+                updated_at: 100,
             },
             Mutation::ItemDelete(item_c),
         ];
@@ -811,10 +825,12 @@ mod tests {
             Mutation::ItemUpdateTitle {
                 id: item_id,
                 title: "First title".to_string(),
+                updated_at: 100,
             },
             Mutation::ItemUpdateTitle {
                 id: item_id,
                 title: "Second title".to_string(),
+                updated_at: 200,
             },
         ];
 
@@ -843,10 +859,12 @@ mod tests {
             Mutation::ItemUpdateTitle {
                 id: item_id,
                 title: "Title".to_string(),
+                updated_at: 100,
             },
             Mutation::ItemSetComplete {
                 id: item_id,
                 completed: true,
+                updated_at: 100,
             },
         ];
 
@@ -896,10 +914,12 @@ mod tests {
             Mutation::ItemUpdatePosition {
                 id: item_id,
                 position: 1.0,
+                updated_at: 100,
             },
             Mutation::ItemUpdatePosition {
                 id: item_id,
                 position: 5.0,
+                updated_at: 200,
             },
         ];
 
@@ -923,6 +943,156 @@ mod tests {
     fn test_dedup_empty_input() {
         let result = dedup_item_mutations(vec![], &[]);
         assert_eq!(result.len(), 0);
+    }
+
+    // ── apply_to_items / apply_to_lists: timestamp preservation ──────────────
+    //
+    // Before fix: apply_to_items and apply_to_lists called current_timestamp_ms()
+    // when applying update mutations, overwriting the mutation's own timestamp
+    // with the local clock. This destroys the information needed for LWW.
+    //
+    // After fix: update mutation variants carry `updated_at: i64`. The apply
+    // methods copy that field to the item/list, preserving the original timestamp.
+    //
+    // These tests will fail to compile until `updated_at` is added to the update
+    // variants, and fail at runtime until apply_to_items/apply_to_lists use it.
+
+    #[test]
+    fn test_apply_item_update_title_uses_mutation_timestamp() {
+        let list_id = Uuid::now_v7();
+        let item_id = Uuid::now_v7();
+        let mutation_ts = 42_000i64; // sentinel: far in the past, never returned by current_timestamp_ms
+        let mut items = vec![Item {
+            id: item_id,
+            list_id,
+            title: "Old".to_string(),
+            completed: false,
+            position: 1.0,
+            updated_at: 1_000,
+        }];
+
+        Mutation::ItemUpdateTitle {
+            id: item_id,
+            title: "New".to_string(),
+            updated_at: mutation_ts,
+        }
+        .apply_to_items(&mut items);
+
+        assert_eq!(items[0].title, "New");
+        assert_eq!(
+            items[0].updated_at, mutation_ts,
+            "apply_to_items must use the mutation's timestamp, not current_timestamp_ms()"
+        );
+    }
+
+    #[test]
+    fn test_apply_item_set_complete_uses_mutation_timestamp() {
+        let list_id = Uuid::now_v7();
+        let item_id = Uuid::now_v7();
+        let mutation_ts = 43_000i64;
+        let mut items = vec![Item {
+            id: item_id,
+            list_id,
+            title: "Task".to_string(),
+            completed: false,
+            position: 1.0,
+            updated_at: 1_000,
+        }];
+
+        Mutation::ItemSetComplete {
+            id: item_id,
+            completed: true,
+            updated_at: mutation_ts,
+        }
+        .apply_to_items(&mut items);
+
+        assert!(items[0].completed);
+        assert_eq!(
+            items[0].updated_at, mutation_ts,
+            "apply_to_items must use the mutation's timestamp, not current_timestamp_ms()"
+        );
+    }
+
+    #[test]
+    fn test_apply_item_update_position_uses_mutation_timestamp() {
+        let list_id = Uuid::now_v7();
+        let item_id = Uuid::now_v7();
+        let mutation_ts = 44_000i64;
+        let mut items = vec![Item {
+            id: item_id,
+            list_id,
+            title: "Item".to_string(),
+            completed: false,
+            position: 1.0,
+            updated_at: 1_000,
+        }];
+
+        Mutation::ItemUpdatePosition {
+            id: item_id,
+            position: 5.0,
+            updated_at: mutation_ts,
+        }
+        .apply_to_items(&mut items);
+
+        assert_eq!(items[0].position, 5.0);
+        assert_eq!(
+            items[0].updated_at, mutation_ts,
+            "apply_to_items must use the mutation's timestamp, not current_timestamp_ms()"
+        );
+    }
+
+    #[test]
+    fn test_apply_list_update_name_uses_mutation_timestamp() {
+        let list_id = Uuid::now_v7();
+        let mutation_ts = 45_000i64;
+        let mut lists = vec![List {
+            id: list_id,
+            name: "Old Name".to_string(),
+            created_at: 1_000,
+            updated_at: 1_000,
+            position: 1.0,
+            is_default: false,
+        }];
+
+        Mutation::ListUpdateName {
+            id: list_id,
+            name: "New Name".to_string(),
+            updated_at: mutation_ts,
+        }
+        .apply_to_lists(&mut lists);
+
+        assert_eq!(lists[0].name, "New Name");
+        assert_eq!(
+            lists[0].updated_at, mutation_ts,
+            "apply_to_lists must use the mutation's timestamp, not current_timestamp_ms()"
+        );
+    }
+
+    #[test]
+    fn test_apply_list_update_position_uses_mutation_timestamp() {
+        let list_id = Uuid::now_v7();
+        let mutation_ts = 46_000i64;
+        let mut lists = vec![List {
+            id: list_id,
+            name: "List".to_string(),
+            created_at: 1_000,
+            updated_at: 1_000,
+            position: 1.0,
+            is_default: false,
+        }];
+
+        Mutation::ListUpdatePosition {
+            id: list_id,
+            position: 99.0,
+            updated_at: mutation_ts,
+        }
+        .apply_to_lists(&mut lists);
+
+        assert_eq!(lists[0].position, 99.0);
+        assert_eq!(
+            lists[0].updated_at, mutation_ts,
+            "apply_to_lists must use the mutation's timestamp, not current_timestamp_ms()"
+        );
     }
 
     // ── next_item_position ────────────────────────────────────────────────────

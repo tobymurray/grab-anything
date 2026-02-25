@@ -131,7 +131,7 @@ pub async fn update_item(
     if let Some(title) = req.title {
         item.title = title.clone();
         item.updated_at = now;
-        mutations.push(Mutation::ItemUpdateTitle { id, title });
+        mutations.push(Mutation::ItemUpdateTitle { id, title, updated_at: now });
     }
 
     if let Some(completed) = req.completed
@@ -139,7 +139,7 @@ pub async fn update_item(
     {
         item.completed = completed;
         item.updated_at = now;
-        mutations.push(Mutation::ItemSetComplete { id, completed });
+        mutations.push(Mutation::ItemSetComplete { id, completed, updated_at: now });
     }
 
     if let Some(position) = req.position
@@ -147,7 +147,7 @@ pub async fn update_item(
     {
         item.position = position;
         item.updated_at = now;
-        mutations.push(Mutation::ItemUpdatePosition { id, position });
+        mutations.push(Mutation::ItemUpdatePosition { id, position, updated_at: now });
     }
 
     state.db.update_item(&item).await?;

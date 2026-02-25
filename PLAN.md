@@ -107,13 +107,24 @@ In `store.rs::sync_with_token`, `device_id` is extracted via
 
 ## Phase 3: Fix conflict resolution
 
-### 3.1 Carry mutation timestamps through apply methods
+### ~~3.1 Carry mutation timestamps through apply methods~~ ✓ done
 
-**Problem**: `shared/src/lib.rs` — `apply_to_items` and `apply_to_lists` call `current_timestamp_ms()` when applying update mutations, replacing the original mutation timestamp with the local client's current time. This destroys the information needed for LWW.
+Added `updated_at: i64` to all five update mutation variants:
+`ListUpdateName`, `ListUpdatePosition`, `ItemUpdateTitle`, `ItemSetComplete`,
+`ItemUpdatePosition`. The `apply_to_lists` and `apply_to_items` methods now copy
+`*updated_at` from the mutation onto the target instead of calling
+`current_timestamp_ms()`. The backend `apply_mutation()` SQL also uses the
+mutation's timestamp rather than the external `timestamp` parameter.
 
-**Fix**: Add a timestamp parameter to update mutations (or carry it in the mutation variants). The `apply_to_*` methods should use the mutation's timestamp, not regenerate one.
+Construction sites updated: frontend `update_title()`, `toggle_complete()`,
+`apply_position_update()` pass `current_timestamp_ms()`; the backend
+`update_item` handler passes the already-captured `now`.
 
-**File**: `crates/shared/src/lib.rs`
+5 tests added to the shared crate (one per variant), each asserting that after
+`apply_to_items` / `apply_to_lists`, the item/list's `updated_at` equals the
+mutation's sentinel value — a value that `current_timestamp_ms()` would never
+return. Tests fail to compile before the field exists, and at runtime before the
+apply methods use it.
 
 ### 3.2 Implement LWW comparison in initial sync merge
 

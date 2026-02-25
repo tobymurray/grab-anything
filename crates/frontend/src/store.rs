@@ -791,7 +791,11 @@ impl ItemStore {
     }
 
     pub fn update_title(&self, id: Uuid, title: String) {
-        self.apply_unified_mutation(Mutation::ItemUpdateTitle { id, title });
+        self.apply_unified_mutation(Mutation::ItemUpdateTitle {
+            id,
+            title,
+            updated_at: shared::current_timestamp_ms(),
+        });
     }
 
     pub fn toggle_complete(&self, id: Uuid) {
@@ -807,12 +811,17 @@ impl ItemStore {
         self.apply_unified_mutation(Mutation::ItemSetComplete {
             id,
             completed: new_state,
+            updated_at: shared::current_timestamp_ms(),
         });
     }
 
     /// Helper to apply a position update to an item
     fn apply_position_update(&self, item_id: Uuid, position: f64) {
-        self.apply_unified_mutation(Mutation::ItemUpdatePosition { id: item_id, position });
+        self.apply_unified_mutation(Mutation::ItemUpdatePosition {
+            id: item_id,
+            position,
+            updated_at: shared::current_timestamp_ms(),
+        });
     }
 
     /// Public method to update an item's position
@@ -1233,10 +1242,12 @@ mod tests {
             Mutation::ItemUpdateTitle {
                 id: item_id,
                 title: "Title 1".to_string(),
+                updated_at: 101,
             },
             Mutation::ItemSetComplete {
                 id: item_id,
                 completed: true,
+                updated_at: 102,
             },
         ];
 
@@ -1244,6 +1255,7 @@ mod tests {
         let new_mutation = Mutation::ItemUpdateTitle {
             id: item_id,
             title: "Title 2".to_string(),
+            updated_at: 103,
         };
 
         pending.retain(|m: &Mutation| !m.equals_for_dedup(&new_mutation));
@@ -1320,6 +1332,7 @@ mod tests {
         let mutation3 = Mutation::ItemUpdateTitle {
             id: item1_id,
             title: "Milk (2L)".to_string(),
+            updated_at: 102,
         };
 
         pending.retain(|m: &Mutation| !m.equals_for_dedup(&mutation3));
@@ -1331,6 +1344,7 @@ mod tests {
         let mutation4 = Mutation::ItemUpdateTitle {
             id: item1_id,
             title: "Milk (Organic 2L)".to_string(),
+            updated_at: 103,
         };
 
         pending.retain(|m: &Mutation| !m.equals_for_dedup(&mutation4));
@@ -1346,7 +1360,7 @@ mod tests {
         let title_updates: Vec<_> = pending
             .iter()
             .filter_map(|m| match m {
-                Mutation::ItemUpdateTitle { id, title } if *id == item1_id => Some(title.clone()),
+                Mutation::ItemUpdateTitle { id, title, .. } if *id == item1_id => Some(title.clone()),
                 _ => None,
             })
             .collect();

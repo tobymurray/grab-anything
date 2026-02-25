@@ -500,7 +500,7 @@ impl Database {
                 .await?;
             }
 
-            Mutation::ListUpdateName { id, name } => {
+            Mutation::ListUpdateName { id, name, updated_at } => {
                 sqlx::query(
                     r#"
                     UPDATE lists
@@ -509,13 +509,13 @@ impl Database {
                     "#,
                 )
                 .bind(name)
-                .bind(timestamp)
+                .bind(updated_at)
                 .bind(id.to_string())
                 .execute(&mut *tx)
                 .await?;
             }
 
-            Mutation::ListUpdatePosition { id, position } => {
+            Mutation::ListUpdatePosition { id, position, updated_at } => {
                 sqlx::query(
                     r#"
                     UPDATE lists
@@ -524,7 +524,7 @@ impl Database {
                     "#,
                 )
                 .bind(position)
-                .bind(timestamp)
+                .bind(updated_at)
                 .bind(id.to_string())
                 .execute(&mut *tx)
                 .await?;
@@ -616,7 +616,7 @@ impl Database {
                 .await?;
             }
 
-            Mutation::ItemUpdateTitle { id, title } => {
+            Mutation::ItemUpdateTitle { id, title, updated_at } => {
                 sqlx::query(
                     r#"
                     UPDATE items
@@ -625,13 +625,13 @@ impl Database {
                     "#,
                 )
                 .bind(title)
-                .bind(timestamp)
+                .bind(updated_at)
                 .bind(id.to_string())
                 .execute(&mut *tx)
                 .await?;
             }
 
-            Mutation::ItemSetComplete { id, completed } => {
+            Mutation::ItemSetComplete { id, completed, updated_at } => {
                 sqlx::query(
                     r#"
                     UPDATE items
@@ -640,13 +640,13 @@ impl Database {
                     "#,
                 )
                 .bind(*completed as i64)
-                .bind(timestamp)
+                .bind(updated_at)
                 .bind(id.to_string())
                 .execute(&mut *tx)
                 .await?;
             }
 
-            Mutation::ItemUpdatePosition { id, position } => {
+            Mutation::ItemUpdatePosition { id, position, updated_at } => {
                 sqlx::query(
                     r#"
                     UPDATE items
@@ -655,7 +655,7 @@ impl Database {
                     "#,
                 )
                 .bind(position)
-                .bind(timestamp)
+                .bind(updated_at)
                 .bind(id.to_string())
                 .execute(&mut *tx)
                 .await?;
@@ -848,10 +848,12 @@ mod tests {
             Mutation::ItemSetComplete {
                 id: item1_id,
                 completed: true,
+                updated_at: 103,
             },
             Mutation::ItemUpdateTitle {
                 id: item2_id,
                 title: "Dozen Eggs".to_string(),
+                updated_at: 104,
             },
         ];
 
