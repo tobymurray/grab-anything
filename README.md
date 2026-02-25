@@ -60,7 +60,6 @@ See [CLAUDE.md](./CLAUDE.md) for full architectural details.
 - Conflict resolution is "last mutation processed wins", not true timestamp-based LWW
 - List mutations not individually persisted to IndexedDB (offline list creation has a gap)
 - Capability token auth system is built but not enforced on data endpoints
-- No frontend unit tests
 - CORS is hardcoded to allow all origins
 
 See [AUDIT.md](./AUDIT.md) for the complete risk assessment and roadmap.

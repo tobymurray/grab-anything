@@ -1402,6 +1402,209 @@ mod tests {
         );
     }
 
+    #[test]
+    fn test_list_update_name_dedup() {
+        let list_id = Uuid::new_v4();
+
+        let mut pending = vec![Mutation::ListUpdateName {
+            id: list_id,
+            name: "Old Name".to_string(),
+            updated_at: 100,
+        }];
+
+        let new_mutation = Mutation::ListUpdateName {
+            id: list_id,
+            name: "New Name".to_string(),
+            updated_at: 200,
+        };
+
+        pending.retain(|m: &Mutation| !m.equals_for_dedup(&new_mutation));
+        pending.push(new_mutation);
+
+        assert_eq!(pending.len(), 1, "ListUpdateName should dedup for same list id");
+        match &pending[0] {
+            Mutation::ListUpdateName { name, .. } => assert_eq!(name, "New Name"),
+            _ => panic!("expected ListUpdateName"),
+        }
+    }
+
+    #[test]
+    fn test_list_update_position_dedup() {
+        let list_id = Uuid::new_v4();
+
+        let mut pending = vec![Mutation::ListUpdatePosition {
+            id: list_id,
+            position: 1.0,
+            updated_at: 100,
+        }];
+
+        let new_mutation = Mutation::ListUpdatePosition {
+            id: list_id,
+            position: 5.0,
+            updated_at: 200,
+        };
+
+        pending.retain(|m: &Mutation| !m.equals_for_dedup(&new_mutation));
+        pending.push(new_mutation);
+
+        assert_eq!(pending.len(), 1, "ListUpdatePosition should dedup for same list id");
+        match &pending[0] {
+            Mutation::ListUpdatePosition { position, .. } => {
+                assert_eq!(*position, 5.0)
+            }
+            _ => panic!("expected ListUpdatePosition"),
+        }
+    }
+
+    #[test]
+    fn test_different_update_types_for_same_item_are_not_deduped() {
+        // ItemUpdateTitle and ItemSetComplete for the same item ID must NOT collapse —
+        // they update different fields.
+        let item_id = Uuid::new_v4();
+
+        let title_mutation = Mutation::ItemUpdateTitle {
+            id: item_id,
+            title: "Eggs".to_string(),
+            updated_at: 100,
+        };
+        let complete_mutation = Mutation::ItemSetComplete {
+            id: item_id,
+            completed: true,
+            updated_at: 101,
+        };
+
+        assert!(
+            !title_mutation.equals_for_dedup(&complete_mutation),
+            "ItemUpdateTitle and ItemSetComplete must not dedup even for the same item id"
+        );
+
+        let mut pending = vec![title_mutation.clone()];
+        pending.retain(|m| !m.equals_for_dedup(&complete_mutation));
+        pending.push(complete_mutation);
+
+        assert_eq!(
+            pending.len(),
+            2,
+            "both mutations should survive since they target different fields"
+        );
+    }
+
+    #[test]
+    fn test_dedup_does_not_affect_different_list_ids() {
+        let list_a = Uuid::new_v4();
+        let list_b = Uuid::new_v4();
+
+        let mut pending = vec![
+            Mutation::ListUpdateName {
+                id: list_a,
+                name: "List A".to_string(),
+                updated_at: 100,
+            },
+            Mutation::ListUpdateName {
+                id: list_b,
+                name: "List B".to_string(),
+                updated_at: 100,
+            },
+        ];
+
+        // Dedup a new name update for list_a only
+        let new_mutation = Mutation::ListUpdateName {
+            id: list_a,
+            name: "List A Renamed".to_string(),
+            updated_at: 200,
+        };
+        pending.retain(|m| !m.equals_for_dedup(&new_mutation));
+        pending.push(new_mutation);
+
+        assert_eq!(pending.len(), 2, "list_b mutation should remain untouched");
+
+        let list_b_entry = pending
+            .iter()
+            .find(|m| matches!(m, Mutation::ListUpdateName { id, .. } if *id == list_b));
+        assert!(list_b_entry.is_some(), "list_b entry must still be present");
+    }
+
+    #[test]
+    fn test_dependency_sort_covers_all_mutation_types() {
+        let list_id = Uuid::new_v4();
+        let item_id = Uuid::new_v4();
+        let now = 100i64;
+
+        let mut mutations = vec![
+            Mutation::ItemDelete(item_id),
+            Mutation::ListDelete(list_id),
+            Mutation::ItemUpdatePosition {
+                id: item_id,
+                position: 3.0,
+                updated_at: now,
+            },
+            Mutation::ItemSetComplete {
+                id: item_id,
+                completed: true,
+                updated_at: now,
+            },
+            Mutation::ItemUpdateTitle {
+                id: item_id,
+                title: "Updated".to_string(),
+                updated_at: now,
+            },
+            Mutation::ItemAdd(Item {
+                id: item_id,
+                list_id,
+                title: "Item".to_string(),
+                completed: false,
+                position: 1.0,
+                updated_at: now,
+            }),
+            Mutation::ListUpdatePosition {
+                id: list_id,
+                position: 2.0,
+                updated_at: now,
+            },
+            Mutation::ListUpdateName {
+                id: list_id,
+                name: "Updated".to_string(),
+                updated_at: now,
+            },
+            Mutation::ListAdd(shared::List {
+                id: list_id,
+                name: "New List".to_string(),
+                created_at: now,
+                updated_at: now,
+                position: 1.0,
+                is_default: false,
+            }),
+        ];
+
+        Mutation::sort_by_dependency(&mut mutations);
+
+        let types: Vec<_> = mutations.iter().map(|m| m.mutation_type()).collect();
+
+        // ListAdd must be first
+        assert_eq!(types[0], "ListAdd");
+
+        // Both deletes must be last (positions 7 and 8)
+        let delete_positions: Vec<usize> = types
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| **t == "ItemDelete" || **t == "ListDelete")
+            .map(|(i, _)| i)
+            .collect();
+        assert!(
+            delete_positions.iter().all(|&pos| pos >= 7),
+            "deletes should come after all other mutations, positions: {:?}",
+            delete_positions
+        );
+
+        // ItemAdd must come before any ItemUpdate*
+        let item_add_pos = types.iter().position(|t| *t == "ItemAdd").unwrap();
+        let first_item_update_pos = types
+            .iter()
+            .position(|t| *t == "ItemUpdateTitle" || *t == "ItemSetComplete" || *t == "ItemUpdatePosition")
+            .unwrap();
+        assert!(item_add_pos < first_item_update_pos, "ItemAdd must precede ItemUpdate*");
+    }
+
     // Before fix: DbRequest had no list CRUD variants, so list mutations hit a
     // dead no-op match arm ("not persisting to IndexedDB yet").
     // After fix: AddList/UpdateList/DeleteList exist and the routing code calls them.

@@ -574,3 +574,67 @@ impl DbService {
         });
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_stored_token_round_trips_via_json() {
+        let token = StoredToken {
+            list_id: "018f4e6b-0000-7000-8000-000000000001".to_string(),
+            token: "super-secret-token".to_string(),
+            permission: "write".to_string(),
+            created_at: 1_700_000_000_000,
+        };
+
+        let json = serde_json::to_string(&token).expect("serialize StoredToken");
+        let back: StoredToken = serde_json::from_str(&json).expect("deserialize StoredToken");
+
+        assert_eq!(back.list_id, token.list_id);
+        assert_eq!(back.token, token.token);
+        assert_eq!(back.permission, token.permission);
+        assert_eq!(back.created_at, token.created_at);
+    }
+
+    #[test]
+    fn test_stored_token_read_permission_round_trips() {
+        let token = StoredToken {
+            list_id: "018f4e6b-0000-7000-8000-000000000002".to_string(),
+            token: "read-only-token".to_string(),
+            permission: "read".to_string(),
+            created_at: 0,
+        };
+
+        let json = serde_json::to_string(&token).unwrap();
+        let back: StoredToken = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.permission, "read");
+    }
+
+    #[test]
+    fn test_db_request_token_variants_constructible() {
+        use uuid::Uuid;
+
+        let list_id = Uuid::new_v4();
+        let token = StoredToken {
+            list_id: list_id.to_string(),
+            token: "tok".to_string(),
+            permission: "write".to_string(),
+            created_at: 42,
+        };
+
+        let save_req = DbRequest::SaveToken(token.clone());
+        let delete_req = DbRequest::DeleteToken(list_id);
+
+        assert!(matches!(save_req, DbRequest::SaveToken(_)));
+        assert!(matches!(delete_req, DbRequest::DeleteToken(_)));
+
+        match save_req {
+            DbRequest::SaveToken(t) => {
+                assert_eq!(t.list_id, list_id.to_string());
+                assert_eq!(t.permission, "write");
+            }
+            _ => panic!("expected SaveToken"),
+        }
+    }
+}

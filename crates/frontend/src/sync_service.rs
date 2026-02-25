@@ -361,6 +361,156 @@ async fn sync_mutations(
 mod tests {
     use super::*;
 
+    // --- SyncError::is_retriable ---
+
+    #[test]
+    fn test_network_error_is_retriable() {
+        let err = SyncError::Network("connection refused".to_string());
+        assert!(err.is_retriable());
+    }
+
+    #[test]
+    fn test_server_error_is_retriable() {
+        let err = SyncError::ServerError {
+            status: 503,
+            message: "service unavailable".to_string(),
+        };
+        assert!(err.is_retriable());
+    }
+
+    #[test]
+    fn test_serialization_error_not_retriable() {
+        let err = SyncError::SerializationError("unexpected token".to_string());
+        assert!(!err.is_retriable());
+    }
+
+    #[test]
+    fn test_fk_violation_not_retriable() {
+        let err = SyncError::ForeignKeyViolation {
+            message: "list X does not exist".to_string(),
+            missing_list_id: None,
+        };
+        assert!(!err.is_retriable());
+    }
+
+    #[test]
+    fn test_token_auth_failed_not_retriable() {
+        let err = SyncError::TokenAuthenticationFailed {
+            message: "revoked".to_string(),
+        };
+        assert!(!err.is_retriable());
+    }
+
+    #[test]
+    fn test_client_error_respects_retriable_flag() {
+        let retriable = SyncError::ClientError {
+            status: 429,
+            message: "rate limited".to_string(),
+            retriable: true,
+        };
+        let permanent = SyncError::ClientError {
+            status: 400,
+            message: "bad request".to_string(),
+            retriable: false,
+        };
+        assert!(retriable.is_retriable());
+        assert!(!permanent.is_retriable());
+    }
+
+    // --- SyncError::from_http_error ---
+
+    #[test]
+    fn test_from_http_error_403_is_token_auth_failed() {
+        let err = SyncError::from_http_error(403, "Token revoked".to_string());
+        assert!(
+            matches!(err, SyncError::TokenAuthenticationFailed { .. }),
+            "403 should produce TokenAuthenticationFailed"
+        );
+    }
+
+    #[test]
+    fn test_from_http_error_403_empty_body_uses_default_message() {
+        let err = SyncError::from_http_error(403, "".to_string());
+        match err {
+            SyncError::TokenAuthenticationFailed { message } => {
+                assert_eq!(message, "Token revoked or expired");
+            }
+            _ => panic!("expected TokenAuthenticationFailed"),
+        }
+    }
+
+    #[test]
+    fn test_from_http_error_400_fk_violation_detected() {
+        let body = "list 018f4e6b-0000-7000-8000-000000000001 does not exist".to_string();
+        let err = SyncError::from_http_error(400, body);
+        assert!(
+            matches!(err, SyncError::ForeignKeyViolation { .. }),
+            "400 with FK language should produce ForeignKeyViolation"
+        );
+    }
+
+    #[test]
+    fn test_from_http_error_400_fk_violation_extracts_uuid() {
+        let list_id = uuid::Uuid::parse_str("018f4e6b-0000-7000-8000-000000000001").unwrap();
+        let body = format!("list {} does not exist", list_id);
+        let err = SyncError::from_http_error(400, body);
+        match err {
+            SyncError::ForeignKeyViolation { missing_list_id, .. } => {
+                assert_eq!(missing_list_id, Some(list_id));
+            }
+            _ => panic!("expected ForeignKeyViolation"),
+        }
+    }
+
+    #[test]
+    fn test_from_http_error_408_is_retriable() {
+        let err = SyncError::from_http_error(408, "request timeout".to_string());
+        assert!(err.is_retriable(), "408 Request Timeout should be retriable");
+    }
+
+    #[test]
+    fn test_from_http_error_429_is_retriable() {
+        let err = SyncError::from_http_error(429, "too many requests".to_string());
+        assert!(err.is_retriable(), "429 Too Many Requests should be retriable");
+    }
+
+    #[test]
+    fn test_from_http_error_400_not_retriable() {
+        let err = SyncError::from_http_error(400, "bad request".to_string());
+        assert!(!err.is_retriable(), "plain 400 should not be retriable");
+    }
+
+    #[test]
+    fn test_from_http_error_500_is_server_error_and_retriable() {
+        let err = SyncError::from_http_error(500, "internal server error".to_string());
+        assert!(matches!(err, SyncError::ServerError { status: 500, .. }));
+        assert!(err.is_retriable());
+    }
+
+    // --- SyncError::user_message and Display ---
+
+    #[test]
+    fn test_network_error_user_message_contains_detail() {
+        let err = SyncError::Network("DNS failure".to_string());
+        assert!(err.user_message().contains("DNS failure"));
+    }
+
+    #[test]
+    fn test_server_error_user_message_contains_status() {
+        let err = SyncError::ServerError {
+            status: 502,
+            message: "bad gateway".to_string(),
+        };
+        assert!(err.user_message().contains("502"));
+    }
+
+    #[test]
+    fn test_display_delegates_to_user_message() {
+        let err = SyncError::Network("timeout".to_string());
+        let display = format!("{}", err);
+        assert_eq!(display, err.user_message());
+    }
+
     // Before fix: sync_mutations always set device_id: None in SyncRequestPayload,
     // so the server could not attribute HTTP-synced mutations to a specific client.
     // After fix: device_id is threaded through SyncService::sync() → SyncRequest::Sync
