@@ -50,6 +50,12 @@ cargo check --workspace
 # Run tests
 cargo test --workspace
 
+# Lint (matches CI exactly — -D warnings turns warnings into errors)
+cargo clippy --workspace --all-targets --all-features -- -D warnings
+
+# Format check (matches CI)
+cargo fmt --all -- --check
+
 # Clean build artifacts
 cargo clean
 ```
@@ -153,7 +159,7 @@ pub fn apply_unified_mutation(&self, mutation: Mutation) {
 }
 ```
 
-**Important**: `create_list()` and `delete_list()` currently bypass `apply_unified_mutation()` and manage state manually. This is a known inconsistency.
+**Important**: `create_list()` and `delete_list()` now route through `apply_unified_mutation()` (fixed in Phase 2.2).
 
 ### Database Layers
 
@@ -174,7 +180,7 @@ pub fn apply_unified_mutation(&self, mutation: Mutation) {
   - `mutations`: Unified audit log (mutation_type, target_id, list_id, data, timestamp, device_id, sequence_number)
   - `deleted_lists`: Tombstones to prevent resurrection
   - `share_tokens`: Capability token storage (hashed)
-- **Note**: `PRAGMA foreign_keys = ON` is not set — FK constraints are not enforced by SQLite. Code compensates with manual checks.
+- FK enforcement: `Database::new()` sets `.foreign_keys(true)` via `SqliteConnectOptions` (explicit since Phase 1.5)
 - Mutation logs enable sync: client sends `last_sync_timestamp`, gets all mutations since then
 
 ### Capability Token System
@@ -394,16 +400,17 @@ Integration tests in `tests/sync_integration_test.rs` cover FK ordering, idempot
 
 ### Frontend Tests
 
-No frontend unit tests exist currently.
+```bash
+cargo test -p frontend
+```
+Tests cover deduplication, offline mutation pipeline, IndexedDB request variants, and sync payload serialization.
 
 ## Known Issues
 
-See [AUDIT.md](./AUDIT.md) for the complete risk assessment. Key issues:
+See [AUDIT.md](./AUDIT.md) for the complete risk assessment. Key open issues:
 
-- LWW conflict resolution not implemented (timestamps regenerated on apply)
-- List offline persistence gap (lists not individually saved to IndexedDB)
-- SortableJS position calculation indexes into all items, not current list
-- ~~Server mutation dedup bug (HashMap key collision in `apply_server_mutations`)~~ — fixed: `shared::dedup_item_mutations()` uses `(mutation_type, target_id)` key
-- SQLite FK constraints not enforced (`PRAGMA foreign_keys = ON` missing)
-- CORS config ignored (always allows Any)
-- `create_list()`/`delete_list()` bypass unified mutation pipeline
+- CORS config ignored (always allows Any) — Phase 5.1
+- WebSocket reconnect uses fixed 2s delay, no backoff — Phase 5.2
+- No HTTP sync triggered on WebSocket reconnect — Phase 5.3
+- Broadcast channel buffer is 100; lagged clients silently lose mutations — Phase 5.4
+- Capability token system built but not enforced on data endpoints — Phase 6
