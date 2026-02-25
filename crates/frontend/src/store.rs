@@ -1233,7 +1233,7 @@ mod tests {
         match &pending[0] {
             Mutation::ItemAdd(item) => {
                 assert_eq!(item.title, "Updated");
-                assert_eq!(item.completed, true);
+                assert!(item.completed);
                 assert_eq!(item.position, 2.0);
             }
             _ => panic!("Expected ItemAdd mutation"),
@@ -1476,7 +1476,7 @@ mod tests {
         old_pending.push(Mutation::ItemAdd(item.clone()));
 
         // --- Simulate old delete_list: cascade cleanup + direct push ---
-        let items_snapshot = vec![item.clone()];
+        let items_snapshot = [item.clone()];
         old_pending.retain(|mutation| match mutation {
             Mutation::ListAdd(l) => l.id != list_id,
             Mutation::ListUpdateName { id, .. } => *id != list_id,
@@ -1528,9 +1528,10 @@ mod tests {
 
         // Key difference: the old create_list had no dedup at the point of pushing ListAdd.
         // Simulate old create_list called twice for the same list_id (e.g. a retry):
-        let mut dup_pending: Vec<Mutation> = Vec::new();
-        dup_pending.push(Mutation::ListAdd(list.clone()));
-        dup_pending.push(Mutation::ListAdd(list.clone())); // duplicate, old code allows this
+        let dup_pending: Vec<Mutation> = vec![
+            Mutation::ListAdd(list.clone()),
+            Mutation::ListAdd(list.clone()), // duplicate, old code allows this
+        ];
         assert_eq!(dup_pending.len(), 2, "old direct-push allows duplicates");
 
         // New code (apply_unified_mutation) deduplicates:
