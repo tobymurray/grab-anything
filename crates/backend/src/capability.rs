@@ -320,15 +320,9 @@ pub async fn verify_token_string(token: &str, pool: &SqlitePool) -> Result<Token
         .ok_or(AuthError::InvalidToken)
 }
 
-/// Axum extractor for capability-based authorization
-///
-/// This is a simpler wrapper around manual token extraction
-pub struct RequireCapability(pub TokenInfo);
-
 /// Authorization errors
 #[derive(Debug)]
 pub enum AuthError {
-    MissingToken,
     InvalidToken,
     InsufficientPermission,
     InternalError,
@@ -337,10 +331,6 @@ pub enum AuthError {
 impl IntoResponse for AuthError {
     fn into_response(self) -> Response {
         let (status, message) = match self {
-            AuthError::MissingToken => (
-                StatusCode::UNAUTHORIZED,
-                "Missing capability token. Provide via ?token=<token> or Authorization: Bearer <token>",
-            ),
             AuthError::InvalidToken => (StatusCode::FORBIDDEN, "Invalid, expired, or revoked capability token"),
             AuthError::InsufficientPermission => (StatusCode::FORBIDDEN, "Insufficient permissions for this operation"),
             AuthError::InternalError => (StatusCode::INTERNAL_SERVER_ERROR, "Internal server error"),

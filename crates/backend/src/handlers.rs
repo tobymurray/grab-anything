@@ -105,7 +105,16 @@ pub async fn create_item(
     let items = state.db.get_items_for_list(default_list.id).await?;
     let max_position = items.iter().map(|i| i.position).fold(0.0, f64::max);
 
-    let item = DbItem::new(default_list.id, req.title, max_position + 1.0);
+    let now = chrono::Utc::now().timestamp_millis();
+    let item = DbItem {
+        id: Uuid::new_v4(),
+        list_id: default_list.id,
+        title: req.title,
+        completed: false,
+        position: max_position + 1.0,
+        created_at: now,
+        updated_at: now,
+    };
     state.db.create_item(&item).await?;
 
     // Log mutation and broadcast using unified mutation system

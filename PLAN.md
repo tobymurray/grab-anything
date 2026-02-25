@@ -175,16 +175,23 @@ mutations must be dropped, not applied.
 
 ## Phase 4: Remove dead code
 
-### 4.1 Clean up backend dead code
+### ~~4.1 Clean up backend dead code~~ ✓ done
 
-Remove:
-- `MutationWithMetadata` in `backend/src/state.rs`
-- `update_list()`, `delete_list()` standalone functions in `backend/src/db.rs`
-- `DbList::new()`, `DbItem::new()` in `backend/src/models.rs`
-- `WsMessage::Sync` variant in `backend/src/models.rs`
-- `RequireCapability` struct in `backend/src/capability.rs`
-- `AuthError::MissingToken` variant in `backend/src/capability.rs`
-- Remove `#[allow(dead_code)]` from `apply_mutation()` and `get_mutations_since_unified()` if they are actually used
+Removed six dead items and two stale `#[allow(dead_code)]` attributes:
+- `MutationWithMetadata` struct in `backend/src/state.rs` — defined but never used
+- `update_list()`, `delete_list()` in `backend/src/db.rs` — superseded by `apply_mutation()`
+- `DbList::new()` in `backend/src/models.rs` — never called after unified mutation adoption
+- `DbItem::new()` in `backend/src/models.rs` — last call site in `handlers.rs::create_item`
+  updated to inline struct construction
+- `WsMessage::Sync` variant in `backend/src/models.rs` — never constructed or matched
+- `RequireCapability` struct in `backend/src/capability.rs` — unused extractor wrapper
+- `AuthError::MissingToken` variant in `backend/src/capability.rs` — never constructed;
+  removed variant and its `IntoResponse` match arm
+
+`apply_mutation()` and `get_mutations_since_unified()` confirmed live (called from
+`handlers.rs`); their `#[allow(dead_code)]` attributes and stale doc-comments removed.
+
+No new tests needed — existing 86 tests continue to pass.
 
 ### 4.2 Move WsMessage to shared crate
 

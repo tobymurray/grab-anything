@@ -387,59 +387,6 @@ impl Database {
         Ok(())
     }
 
-    /// Update an existing list (used by unified mutation system)
-    #[allow(dead_code)]
-    pub async fn update_list(&self, list: &crate::models::DbList) -> Result<()> {
-        sqlx::query(
-            r#"
-            UPDATE lists
-            SET name = ?, position = ?, updated_at = ?
-            WHERE id = ?
-            "#,
-        )
-        .bind(&list.name)
-        .bind(list.position)
-        .bind(list.updated_at)
-        .bind(list.id.to_string())
-        .execute(&self.pool)
-        .await?;
-
-        Ok(())
-    }
-
-    /// Delete a list with tombstone (used by unified mutation system)
-    #[allow(dead_code)]
-    pub async fn delete_list(&self, id: Uuid) -> Result<()> {
-        // Check if it's the default list
-        let list = self.get_list(id).await?;
-        if let Some(l) = list
-            && l.is_default
-        {
-            return Err(anyhow::anyhow!("Cannot delete default list"));
-        }
-
-        // Delete the list (CASCADE will handle items)
-        sqlx::query("DELETE FROM lists WHERE id = ?")
-            .bind(id.to_string())
-            .execute(&self.pool)
-            .await?;
-
-        // Create tombstone
-        let now = chrono::Utc::now().timestamp_millis();
-        sqlx::query(
-            r#"
-            INSERT INTO deleted_lists (list_id, deleted_at)
-            VALUES (?, ?)
-            "#,
-        )
-        .bind(id.to_string())
-        .bind(now)
-        .execute(&self.pool)
-        .await?;
-
-        Ok(())
-    }
-
     pub async fn is_list_deleted(&self, list_id: Uuid) -> Result<bool> {
         let result: Option<(i64,)> = sqlx::query_as("SELECT deleted_at FROM deleted_lists WHERE list_id = ?")
             .bind(list_id.to_string())
@@ -466,8 +413,6 @@ impl Database {
     }
 
     /// Apply a unified mutation with proper logging, cascade deletes, and tombstone checking
-    /// Part of the multi-list migration plan - not yet wired to handlers
-    #[allow(dead_code)]
     pub async fn apply_mutation(
         &self,
         mutation: &Mutation,
@@ -739,8 +684,6 @@ impl Database {
     }
 
     /// Get mutations since a given timestamp, ordered by (timestamp, device_id, sequence_number)
-    /// Part of the multi-list migration plan - not yet wired to handlers
-    #[allow(dead_code)]
     pub async fn get_mutations_since_unified(&self, timestamp: i64) -> Result<Vec<(Mutation, i64, String, i64)>> {
         let records = sqlx::query(
             r#"

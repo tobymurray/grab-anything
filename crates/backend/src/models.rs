@@ -72,19 +72,6 @@ impl<'r> sqlx::FromRow<'r, sqlx::sqlite::SqliteRow> for DbItem {
 }
 
 impl DbItem {
-    pub fn new(list_id: Uuid, title: String, position: f64) -> Self {
-        let now = chrono::Utc::now().timestamp_millis();
-        Self {
-            id: Uuid::new_v4(),
-            list_id,
-            title,
-            completed: false,
-            position,
-            created_at: now,
-            updated_at: now,
-        }
-    }
-
     pub fn to_item(&self) -> Item {
         Item {
             id: self.id,
@@ -106,22 +93,6 @@ impl DbItem {
             position: item.position,
             created_at: now,
             updated_at: item.updated_at, // Use the timestamp from the item
-        }
-    }
-}
-
-impl DbList {
-    /// Create a new list (used by unified mutation system)
-    #[allow(dead_code)]
-    pub fn new(name: String, position: f64, is_default: bool) -> Self {
-        let now = chrono::Utc::now().timestamp_millis();
-        Self {
-            id: Uuid::new_v4(),
-            name,
-            created_at: now,
-            updated_at: now,
-            position,
-            is_default,
         }
     }
 }
@@ -213,9 +184,6 @@ pub enum WsMessage {
         timestamp: i64,
         device_id: String,
         sequence_number: i64,
-    },
-    Sync {
-        timestamp: i64,
     },
     Ping,
     Pong,

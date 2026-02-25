@@ -3,17 +3,6 @@ use tokio::sync::broadcast;
 
 use crate::db::Database;
 
-/// Metadata for a mutation (timestamp, device_id, sequence_number)
-/// Reserved for future use when HTTP sync is migrated to unified mutations
-#[allow(dead_code)]
-#[derive(Clone, Debug)]
-pub struct MutationWithMetadata {
-    pub mutation: Mutation,
-    pub timestamp: i64,
-    pub device_id: String,
-    pub sequence_number: i64,
-}
-
 /// Shared application state
 #[derive(Clone)]
 pub struct AppState {
