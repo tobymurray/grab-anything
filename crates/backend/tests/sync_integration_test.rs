@@ -4,8 +4,7 @@ use uuid::Uuid;
 
 /// Helper to create an in-memory SQLite database for testing
 async fn create_test_db() -> Database {
-    let db = Database::new(":memory:").await.expect("Failed to create test database");
-    db
+    Database::new(":memory:").await.expect("Failed to create test database")
 }
 
 #[tokio::test]
@@ -45,7 +44,7 @@ async fn test_dependency_ordered_sync_succeeds() {
     let item2_id = Uuid::new_v4();
 
     // Simulate client sending dependency-ordered mutations
-    let mutations = vec![
+    let mutations = [
         // Step 1: Create the list FIRST
         Mutation::ListAdd(List {
             id: list_id,
@@ -128,7 +127,7 @@ async fn test_out_of_order_mutations_fail() {
     let item_id = Uuid::new_v4();
 
     // Simulate client sending mutations OUT OF ORDER (bug scenario)
-    let mutations = vec![
+    let mutations = [
         // WRONG: Item BEFORE list
         Mutation::ItemAdd(Item {
             id: item_id,
@@ -200,7 +199,7 @@ async fn test_delete_list_cascades_to_items() {
     let item_id = Uuid::new_v4();
 
     // Create list and item
-    let mutations = vec![
+    let mutations = [
         Mutation::ListAdd(List {
             id: list_id,
             name: "Shopping".to_string(),
@@ -258,7 +257,7 @@ async fn test_tombstone_prevents_resurrection() {
     let list_id = Uuid::new_v4();
 
     // Create and delete a list
-    let mutations = vec![
+    let mutations = [
         Mutation::ListAdd(List {
             id: list_id,
             name: "Deleted List".to_string(),
@@ -308,7 +307,7 @@ async fn test_real_world_offline_scenario() {
 
     // Simulate user creating a list and adding 3 items while offline,
     // then making edits. All mutations queued locally.
-    let offline_mutations = vec![
+    let offline_mutations = [
         // Create list
         Mutation::ListAdd(List {
             id: list_id,

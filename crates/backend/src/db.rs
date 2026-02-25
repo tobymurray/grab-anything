@@ -775,7 +775,7 @@ mod tests {
         let item2_id = Uuid::new_v4();
 
         // Simulate client sending dependency-ordered mutations
-        let mutations = vec![
+        let mutations = [
             // Step 1: Create the list FIRST
             Mutation::ListAdd(List {
                 id: list_id,
@@ -926,7 +926,7 @@ mod tests {
         let item_id = Uuid::new_v4();
 
         // Create list and item
-        let mutations = vec![
+        let mutations = [
             Mutation::ListAdd(List {
                 id: list_id,
                 name: "Shopping".to_string(),
