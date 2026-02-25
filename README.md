@@ -58,7 +58,7 @@ See [CLAUDE.md](./CLAUDE.md) for full architectural details.
 ## Known Limitations
 
 - Conflict resolution is "last mutation processed wins", not true timestamp-based LWW
-- List mutations not individually persisted to IndexedDB (offline list creation has a gap)
+- List changes received via HTTP sync are not written to IndexedDB; they are lost on reload if the backend is offline at that point (local list creation and WebSocket-received lists are persisted correctly)
 - Capability token auth system is built but not enforced on data endpoints
 - CORS is hardcoded to allow all origins
 
