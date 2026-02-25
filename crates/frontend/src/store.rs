@@ -444,8 +444,23 @@ impl ItemStore {
             }
         }
 
-        // Apply list mutations first
+        // Apply list mutations first (LWW-guarded for update variants)
         for mutation in list_mutations {
+            // For update mutations, skip if local list has a newer or equal timestamp.
+            let local_updated_at = match &mutation {
+                Mutation::ListUpdateName { id, .. } | Mutation::ListUpdatePosition { id, .. } => {
+                    self.lists.with_untracked(|lists| lists.iter().find(|l| l.id == *id).map(|l| l.updated_at))
+                }
+                _ => None,
+            };
+            if !shared::list_mutation_wins_lww(&mutation, local_updated_at) {
+                debug_log!(
+                    "⏭️  Skipping stale server list mutation (local is newer): {}",
+                    mutation.mutation_type()
+                );
+                continue;
+            }
+
             debug_log!("  Applying list mutation: {:?}", mutation);
             self.lists.update(|lists| {
                 mutation.apply_to_lists(lists);
@@ -459,8 +474,25 @@ impl ItemStore {
 
         debug_log!("  Applying {} unique item mutations", deduped.len());
 
-        // Apply the deduplicated item mutations
+        // Apply the deduplicated item mutations (LWW-guarded for update variants)
         for mutation in deduped {
+            // For update mutations, skip if local item has a newer or equal timestamp.
+            let local_updated_at = match &mutation {
+                Mutation::ItemUpdateTitle { id, .. }
+                | Mutation::ItemSetComplete { id, .. }
+                | Mutation::ItemUpdatePosition { id, .. } => {
+                    self.items.with_untracked(|items| items.iter().find(|i| i.id == *id).map(|i| i.updated_at))
+                }
+                _ => None,
+            };
+            if !shared::item_mutation_wins_lww(&mutation, local_updated_at) {
+                debug_log!(
+                    "⏭️  Skipping stale server item mutation (local is newer): {}",
+                    mutation.mutation_type()
+                );
+                continue;
+            }
+
             debug_log!("  Applying: {:?}", mutation);
 
             // Apply to local state (use tracked update to notify UI)

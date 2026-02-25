@@ -152,13 +152,26 @@ result-sorted-by-position. The two canonical regression cases
 document the exact bugs: the old items merge always kept local (server edit
 lost), and the old lists merge always kept server (local offline rename lost).
 
-### 3.3 Implement LWW comparison in apply_server_mutations
+### ~~3.3 Implement LWW comparison in apply_server_mutations~~ ✓ done
 
-**Problem**: `apply_server_mutations` applies incoming mutations unconditionally. If a local mutation is newer than a server mutation for the same field, the local change gets overwritten.
+Added `item_mutation_wins_lww(mutation, local_updated_at: Option<i64>) -> bool`
+and `list_mutation_wins_lww(mutation, local_updated_at: Option<i64>) -> bool` to
+`shared/src/lib.rs`. Both return `false` (skip) for update-type mutations when
+`mutation.updated_at <= local_updated_at`. Add/delete mutations always return
+`true`. `None` (item/list not found locally) also returns `true`.
 
-**Fix**: Before applying a server mutation, check if the local item's `updated_at` is newer. Skip the server mutation if so.
+`apply_server_mutations` in `store.rs` updated in both its loops:
+- List loop: look up `list.updated_at` by ID before calling `apply_to_lists`;
+  skip with debug log if `list_mutation_wins_lww` returns false.
+- Item loop (after dedup): look up `item.updated_at` by ID before calling
+  `apply_to_items`; skip if `item_mutation_wins_lww` returns false.
 
-**File**: `crates/frontend/src/store.rs`
+11 tests added to the shared crate — server-older-skipped,
+server-newer-applied, equal-timestamp-skipped, no-local-item-applies,
+add-always-applies, delete-always-applies (×items and ×lists). The two
+canonical regression cases (`test_item_mutation_wins_server_older_skipped`,
+`test_list_mutation_wins_server_older_skipped`) document the bug: stale server
+mutations must be dropped, not applied.
 
 ## Phase 4: Remove dead code
 

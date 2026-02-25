@@ -333,6 +333,44 @@ pub fn dedup_item_mutations(mutations: Vec<Mutation>, existing_item_ids: &[Uuid]
     latest.into_values().collect()
 }
 
+/// Returns `true` if a server-originating item mutation should be applied
+/// given the local item's current `updated_at`.
+///
+/// Pass `None` when the item does not exist locally — the mutation will no-op
+/// anyway, so `true` is safe.
+///
+/// Only the three update variants are gated. `ItemAdd` and `ItemDelete` always
+/// return `true`; they have their own idempotency guards elsewhere.
+///
+/// Ties (equal timestamps) return `false` so that local state is preserved,
+/// consistent with [`merge_items_lww`].
+pub fn item_mutation_wins_lww(mutation: &Mutation, local_updated_at: Option<i64>) -> bool {
+    let Some(local_ts) = local_updated_at else {
+        return true;
+    };
+    match mutation {
+        Mutation::ItemUpdateTitle { updated_at, .. }
+        | Mutation::ItemSetComplete { updated_at, .. }
+        | Mutation::ItemUpdatePosition { updated_at, .. } => *updated_at > local_ts,
+        _ => true,
+    }
+}
+
+/// Returns `true` if a server-originating list mutation should be applied
+/// given the local list's current `updated_at`.
+///
+/// Same rules as [`item_mutation_wins_lww`] but for lists.
+pub fn list_mutation_wins_lww(mutation: &Mutation, local_updated_at: Option<i64>) -> bool {
+    let Some(local_ts) = local_updated_at else {
+        return true;
+    };
+    match mutation {
+        Mutation::ListUpdateName { updated_at, .. }
+        | Mutation::ListUpdatePosition { updated_at, .. } => *updated_at > local_ts,
+        _ => true,
+    }
+}
+
 /// Merge local and server items using Last-Write-Wins (LWW) semantics.
 ///
 /// - Items present **only on the server**: added to the result.
@@ -1585,5 +1623,166 @@ mod tests {
 
         assert_eq!(result.len(), 1);
         assert_eq!(result[0].id, local_id);
+    }
+
+    // ── item_mutation_wins_lww ────────────────────────────────────────────────
+    //
+    // Before fix: apply_server_mutations applied all incoming update mutations
+    // unconditionally. If the local item had been updated offline (newer
+    // updated_at), the server's stale mutation would overwrite it.
+    //
+    // After fix: apply_server_mutations calls item_mutation_wins_lww before
+    // calling apply_to_items. The function returns false for stale mutations
+    // (mutation.updated_at <= local.updated_at), causing them to be skipped.
+    //
+    // These tests drive the guard function's logic directly.
+
+    /// Key regression: server mutation is older — must be skipped.
+    #[test]
+    fn test_item_mutation_wins_server_older_skipped() {
+        let item_id = Uuid::now_v7();
+        let stale = Mutation::ItemUpdateTitle {
+            id: item_id,
+            title: "stale".to_string(),
+            updated_at: 100,
+        };
+        // Local item is newer (200 > 100) — mutation must NOT be applied.
+        assert!(
+            !item_mutation_wins_lww(&stale, Some(200)),
+            "stale server mutation must be skipped when local is newer"
+        );
+    }
+
+    /// Server mutation is newer — must be applied.
+    #[test]
+    fn test_item_mutation_wins_server_newer_applied() {
+        let item_id = Uuid::now_v7();
+        let fresh = Mutation::ItemUpdateTitle {
+            id: item_id,
+            title: "fresh".to_string(),
+            updated_at: 200,
+        };
+        assert!(
+            item_mutation_wins_lww(&fresh, Some(100)),
+            "fresh server mutation must be applied when server is newer"
+        );
+    }
+
+    /// Equal timestamps: skip (ties keep local, consistent with merge_items_lww).
+    #[test]
+    fn test_item_mutation_wins_equal_timestamp_skipped() {
+        let item_id = Uuid::now_v7();
+        let m = Mutation::ItemSetComplete {
+            id: item_id,
+            completed: true,
+            updated_at: 100,
+        };
+        assert!(
+            !item_mutation_wins_lww(&m, Some(100)),
+            "equal timestamp must skip the server mutation (local wins ties)"
+        );
+    }
+
+    /// No local item (None): always apply (will be a no-op in apply_to_items).
+    #[test]
+    fn test_item_mutation_wins_no_local_item_always_applies() {
+        let item_id = Uuid::now_v7();
+        let m = Mutation::ItemUpdateTitle {
+            id: item_id,
+            title: "title".to_string(),
+            updated_at: 1,
+        };
+        assert!(
+            item_mutation_wins_lww(&m, None),
+            "None local means item absent — mutation should be attempted"
+        );
+    }
+
+    /// ItemAdd always returns true regardless of local timestamp.
+    #[test]
+    fn test_item_mutation_wins_item_add_always_applies() {
+        let list_id = Uuid::now_v7();
+        let m = Mutation::ItemAdd(Item {
+            id: Uuid::now_v7(),
+            list_id,
+            title: "new".to_string(),
+            completed: false,
+            position: 1.0,
+            updated_at: 1,
+        });
+        // Even with a very high local_updated_at the add is always permitted.
+        assert!(item_mutation_wins_lww(&m, Some(i64::MAX)));
+    }
+
+    /// ItemDelete always returns true regardless of local timestamp.
+    #[test]
+    fn test_item_mutation_wins_item_delete_always_applies() {
+        let m = Mutation::ItemDelete(Uuid::now_v7());
+        assert!(item_mutation_wins_lww(&m, Some(i64::MAX)));
+    }
+
+    // ── list_mutation_wins_lww ────────────────────────────────────────────────
+
+    /// Key regression: server list mutation is older — must be skipped.
+    #[test]
+    fn test_list_mutation_wins_server_older_skipped() {
+        let list_id = Uuid::now_v7();
+        let stale = Mutation::ListUpdateName {
+            id: list_id,
+            name: "stale".to_string(),
+            updated_at: 100,
+        };
+        assert!(
+            !list_mutation_wins_lww(&stale, Some(200)),
+            "stale server list mutation must be skipped when local is newer"
+        );
+    }
+
+    /// Server list mutation is newer — must be applied.
+    #[test]
+    fn test_list_mutation_wins_server_newer_applied() {
+        let list_id = Uuid::now_v7();
+        let fresh = Mutation::ListUpdateName {
+            id: list_id,
+            name: "fresh".to_string(),
+            updated_at: 200,
+        };
+        assert!(
+            list_mutation_wins_lww(&fresh, Some(100)),
+            "fresh server list mutation must be applied when server is newer"
+        );
+    }
+
+    /// Equal timestamps: skip.
+    #[test]
+    fn test_list_mutation_wins_equal_timestamp_skipped() {
+        let list_id = Uuid::now_v7();
+        let m = Mutation::ListUpdatePosition {
+            id: list_id,
+            position: 5.0,
+            updated_at: 100,
+        };
+        assert!(!list_mutation_wins_lww(&m, Some(100)));
+    }
+
+    /// ListAdd always returns true.
+    #[test]
+    fn test_list_mutation_wins_list_add_always_applies() {
+        let m = Mutation::ListAdd(List {
+            id: Uuid::now_v7(),
+            name: "new".to_string(),
+            created_at: 0,
+            updated_at: 1,
+            position: 1.0,
+            is_default: false,
+        });
+        assert!(list_mutation_wins_lww(&m, Some(i64::MAX)));
+    }
+
+    /// ListDelete always returns true.
+    #[test]
+    fn test_list_mutation_wins_list_delete_always_applies() {
+        let m = Mutation::ListDelete(Uuid::now_v7());
+        assert!(list_mutation_wins_lww(&m, Some(i64::MAX)));
     }
 }
