@@ -174,21 +174,6 @@ pub struct CreateListRequest {
     pub is_default: bool,
 }
 
-/// WebSocket message types
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "type")]
-pub enum WsMessage {
-    /// Unified mutation with metadata (timestamp, device_id, sequence_number)
-    UnifiedMutation {
-        mutation: Mutation,
-        timestamp: i64,
-        device_id: String,
-        sequence_number: i64,
-    },
-    Ping,
-    Pong,
-}
-
 /// Request to create a capability token
 #[derive(Debug, Deserialize)]
 pub struct CreateTokenRequest {

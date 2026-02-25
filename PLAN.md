@@ -193,13 +193,26 @@ Removed six dead items and two stale `#[allow(dead_code)]` attributes:
 
 No new tests needed — existing 86 tests continue to pass.
 
-### 4.2 Move WsMessage to shared crate
+### ~~4.2 Move WsMessage to shared crate~~ ✓ done
 
-**Problem**: `WsMessage` enum is defined in `backend/src/models.rs` and duplicated in `frontend/src/ws_service.rs`. Changes to the protocol require updating both.
+`WsMessage` was defined independently in `backend/src/models.rs` and
+`frontend/src/ws_service.rs`. The two copies had diverged: the frontend
+still carried the long-removed `Sync { timestamp }` variant.
 
-**Fix**: Move `WsMessage` and `MutationWithMetadata` to `shared/src/lib.rs`. Remove the duplicates.
+Added `WsMessage` to `shared/src/lib.rs` (the canonical, single definition).
+Removed the local copies from both `models.rs` and `ws_service.rs`.
+Updated imports: `handlers.rs` now takes `WsMessage` from `shared`;
+`ws_service.rs` drops the now-redundant `serde::{Serialize, Deserialize}` import.
+`MutationWithMetadata` in `ws_service.rs` is internal-only (not wire-format,
+not `Serialize`), so it stays in the frontend crate.
 
-**Files**: `crates/shared/src/lib.rs`, `crates/backend/src/models.rs`, `crates/frontend/src/ws_service.rs`
+Added `serde_json` as a dev-dependency to `shared/Cargo.toml` to support
+wire-format tests.
+
+2 tests added to the shared crate:
+- `test_ws_message_unified_mutation_serialises_with_type_tag` — verifies the
+  `serde(tag = "type")` envelope and full round-trip for `UnifiedMutation`
+- `test_ws_message_ping_pong_round_trip` — verifies `Ping`/`Pong` round-trip
 
 ### 4.3 Remove duplicate DbItem in sync_service
 

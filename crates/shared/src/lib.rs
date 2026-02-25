@@ -459,6 +459,25 @@ pub fn calculate_reorder_position(list_items: &[Item], old_idx: usize, new_idx: 
     Some((moved_item.id, new_position))
 }
 
+/// Wire protocol message for WebSocket communication between frontend and backend.
+///
+/// Both sides must agree on the serialisation format.  Having a single definition
+/// here guarantees that: any change to the protocol is a single-file edit that
+/// produces compile errors on every call site in both crates.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type")]
+pub enum WsMessage {
+    /// A mutation to apply, forwarded to all other connected clients.
+    UnifiedMutation {
+        mutation: Mutation,
+        timestamp: i64,
+        device_id: String,
+        sequence_number: i64,
+    },
+    Ping,
+    Pong,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1784,5 +1803,55 @@ mod tests {
     fn test_list_mutation_wins_list_delete_always_applies() {
         let m = Mutation::ListDelete(Uuid::now_v7());
         assert!(list_mutation_wins_lww(&m, Some(i64::MAX)));
+    }
+
+    // ---- WsMessage wire format ----
+
+    /// `WsMessage::UnifiedMutation` must serialise with `"type":"UnifiedMutation"`
+    /// so both backend and frontend agree on the JSON envelope.
+    ///
+    /// Would fail to compile on pre-fix code because `WsMessage` did not exist
+    /// in the shared crate.  At runtime it validates the `serde(tag)` format
+    /// matches what both sides previously produced independently.
+    #[test]
+    fn test_ws_message_unified_mutation_serialises_with_type_tag() {
+        let item_id = Uuid::now_v7();
+        let msg = WsMessage::UnifiedMutation {
+            mutation: Mutation::ItemDelete(item_id),
+            timestamp: 12345,
+            device_id: "test-device".to_string(),
+            sequence_number: 7,
+        };
+        let json = serde_json::to_string(&msg).unwrap();
+        assert!(
+            json.contains(r#""type":"UnifiedMutation""#),
+            "Expected type tag in JSON: {}",
+            json
+        );
+        // Round-trip
+        let decoded: WsMessage = serde_json::from_str(&json).unwrap();
+        if let WsMessage::UnifiedMutation { timestamp, sequence_number, device_id, .. } = decoded {
+            assert_eq!(timestamp, 12345);
+            assert_eq!(sequence_number, 7);
+            assert_eq!(device_id, "test-device");
+        } else {
+            panic!("Expected UnifiedMutation after round-trip");
+        }
+    }
+
+    /// `WsMessage::Ping` and `Pong` must round-trip cleanly.
+    #[test]
+    fn test_ws_message_ping_pong_round_trip() {
+        let ping_json = serde_json::to_string(&WsMessage::Ping).unwrap();
+        assert!(ping_json.contains(r#""type":"Ping""#), "{}", ping_json);
+
+        let pong_json = serde_json::to_string(&WsMessage::Pong).unwrap();
+        assert!(pong_json.contains(r#""type":"Pong""#), "{}", pong_json);
+
+        let decoded_ping: WsMessage = serde_json::from_str(&ping_json).unwrap();
+        assert!(matches!(decoded_ping, WsMessage::Ping));
+
+        let decoded_pong: WsMessage = serde_json::from_str(&pong_json).unwrap();
+        assert!(matches!(decoded_pong, WsMessage::Pong));
     }
 }

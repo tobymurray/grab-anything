@@ -2,8 +2,7 @@ use crate::app_config::FrontendConfig;
 use futures::{FutureExt, SinkExt, StreamExt, channel::mpsc, select};
 use gloo_net::websocket::{Message, futures::WebSocket};
 use leptos::{logging::debug_log, prelude::*};
-use serde::{Deserialize, Serialize};
-use shared::Mutation;
+use shared::{Mutation, WsMessage};
 
 /// Mutation with metadata for sending over WebSocket
 #[derive(Debug, Clone)]
@@ -12,24 +11,6 @@ pub struct MutationWithMetadata {
     pub timestamp: i64,
     pub device_id: String,
     pub sequence_number: i64,
-}
-
-/// WebSocket message types (must match backend)
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "type")]
-pub enum WsMessage {
-    /// Unified mutation with metadata
-    UnifiedMutation {
-        mutation: Mutation,
-        timestamp: i64,
-        device_id: String,
-        sequence_number: i64,
-    },
-    Sync {
-        timestamp: i64,
-    },
-    Ping,
-    Pong,
 }
 
 /// WebSocket service for real-time synchronization

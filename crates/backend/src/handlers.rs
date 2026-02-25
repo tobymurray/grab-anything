@@ -9,7 +9,7 @@ use axum::{
 };
 use futures::{sink::SinkExt, stream::StreamExt};
 use serde::Deserialize;
-use shared::Mutation;
+use shared::{Mutation, WsMessage};
 use tracing::{debug, error, info, warn};
 use uuid::Uuid;
 
@@ -17,7 +17,7 @@ use crate::{
     capability::{AuthError, create_token, list_tokens_for_list, require_write, revoke_token, verify_token_string},
     models::{
         CreateItemRequest, CreateListRequest, CreateTokenRequest, CreateTokenResponse, DbItem, DbList, SyncRequest,
-        SyncResponse, TokenInfoResponse, UpdateItemRequest, WsMessage,
+        SyncResponse, TokenInfoResponse, UpdateItemRequest,
     },
     state::AppState,
 };
