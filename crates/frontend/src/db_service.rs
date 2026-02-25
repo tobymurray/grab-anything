@@ -28,6 +28,12 @@ pub enum DbRequest {
     LoadPendingMutations(mpsc::UnboundedSender<Vec<Mutation>>),
     /// Clear pending mutations after successful sync
     ClearPendingMutations,
+    /// Add a single list to IndexedDB
+    AddList(List),
+    /// Update a single list in IndexedDB
+    UpdateList(List),
+    /// Delete a single list from IndexedDB
+    DeleteList(Uuid),
     /// Save lists to IndexedDB
     SaveLists(Vec<List>),
     /// Load lists from IndexedDB
@@ -250,6 +256,46 @@ impl DbService {
                             })
                             .await;
                     }
+                    DbRequest::AddList(list) => {
+                        debug_log!("💾 Adding list: {:?} ({})", list.id, list.name);
+                        let _ = db
+                            .transaction(&["lists"])
+                            .rw()
+                            .run(|tx| async move {
+                                let js_val = serde_wasm_bindgen::to_value(&list).unwrap();
+                                tx.object_store("lists")?.put(&js_val).await?;
+                                debug_log!("✅ List added to IndexedDB");
+                                Ok::<(), DbError<()>>(())
+                            })
+                            .await;
+                    }
+                    DbRequest::UpdateList(list) => {
+                        debug_log!("📝 Updating list: {:?} ({})", list.id, list.name);
+                        let _ = db
+                            .transaction(&["lists"])
+                            .rw()
+                            .run(|tx| async move {
+                                let js_val = serde_wasm_bindgen::to_value(&list).unwrap();
+                                tx.object_store("lists")?.put(&js_val).await?;
+                                debug_log!("✅ List updated in IndexedDB");
+                                Ok::<(), DbError<()>>(())
+                            })
+                            .await;
+                    }
+                    DbRequest::DeleteList(id) => {
+                        debug_log!("🗑️  Deleting list: {:?}", id);
+                        let _ = db
+                            .transaction(&["lists"])
+                            .rw()
+                            .run(move |tx| async move {
+                                tx.object_store("lists")?
+                                    .delete(&JsValue::from_str(&id.to_string()))
+                                    .await?;
+                                debug_log!("✅ List deleted from IndexedDB");
+                                Ok::<(), DbError<()>>(())
+                            })
+                            .await;
+                    }
                     DbRequest::SaveLists(lists) => {
                         debug_log!("💾 Saving {} lists to IndexedDB", lists.len());
                         let _ = db
@@ -447,6 +493,30 @@ impl DbService {
         let tx = self.sender.clone();
         spawn_local(async move {
             let _ = tx.unbounded_send(DbRequest::ClearPendingMutations);
+        });
+    }
+
+    /// Add a single list to IndexedDB
+    pub fn add_list(&self, list: List) {
+        let tx = self.sender.clone();
+        spawn_local(async move {
+            let _ = tx.unbounded_send(DbRequest::AddList(list));
+        });
+    }
+
+    /// Update a single list in IndexedDB
+    pub fn update_list(&self, list: List) {
+        let tx = self.sender.clone();
+        spawn_local(async move {
+            let _ = tx.unbounded_send(DbRequest::UpdateList(list));
+        });
+    }
+
+    /// Delete a single list from IndexedDB
+    pub fn delete_list(&self, id: Uuid) {
+        let tx = self.sender.clone();
+        spawn_local(async move {
+            let _ = tx.unbounded_send(DbRequest::DeleteList(id));
         });
     }
 

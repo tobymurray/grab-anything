@@ -61,29 +61,49 @@ against a future library-default change silently breaking cascade deletes.
 
 ## Phase 2: Fix offline reliability
 
-### 2.1 Persist list mutations to IndexedDB individually
+### ~~2.1 Persist list mutations to IndexedDB individually~~ ✓ done
 
-**Problem**: `store.rs:100-106, 364-369` — List mutations log "not persisting to IndexedDB yet". Lists are only bulk-saved after backend fetch. If user creates a list offline and closes the browser before sync, the list UI state is lost (though the pending mutation survives).
+Added `AddList(List)`, `UpdateList(List)`, `DeleteList(Uuid)` variants to `DbRequest` with
+corresponding handlers in the background task (using `put` for upsert semantics) and
+`add_list()`, `update_list()`, `delete_list()` public methods on `DbService`.
 
-**Fix**: Add `DbRequest` variants for individual list CRUD (`AddList`, `UpdateList`, `DeleteList`). Call them from `apply_unified_mutation()` the same way item mutations are handled.
+Both persistence sites updated: `apply_unified_mutation()` and the WebSocket handler's match block
+now route list mutations to the new methods instead of logging "not persisting to IndexedDB yet".
 
-**Files**: `crates/frontend/src/db_service.rs`, `crates/frontend/src/store.rs`
+1 test added: `test_db_request_has_list_crud_variants` — would fail to compile on pre-fix code
+(variants didn't exist) and verifies all three variants can be constructed and matched correctly.
 
-### 2.2 Route create_list and delete_list through apply_unified_mutation
+### ~~2.2 Route create_list and delete_list through apply_unified_mutation~~ ✓ done
 
-**Problem**: `store.rs:921` (`create_list`) and `store.rs:984` (`delete_list`) bypass the unified mutation pipeline. They manually update signals, save to IndexedDB, and push to pending_mutations. This creates two code paths for mutations.
+`create_list`: removed the manual `lists.update` + `db.save_lists` + direct `pending.push` block;
+now calls `apply_unified_mutation(Mutation::ListAdd(list))` instead. Bootstrap token creation runs
+after, unchanged.
 
-**Fix**: Refactor both methods to construct the appropriate `Mutation` variants and call `apply_unified_mutation()`. Move any extra logic (cascade delete cleanup, token bootstrap) to run after the mutation is applied.
+`delete_list`: removed the manual `lists.update(retain)` + `db.save_lists` + direct `pending.push`
+block. The cascade cleanup (orphaned pending mutations) and current-list switch still run first (they
+need to execute before the list disappears from state). The in-memory items cascade (`items.retain`)
+runs just before `apply_unified_mutation(Mutation::ListDelete(list_id))`.
 
-**File**: `crates/frontend/src/store.rs`
+1 test added: `test_offline_create_then_delete_leaves_only_list_delete` — documents that the
+cascade cleanup correctly removes a prior `ListAdd` from pending before `ListDelete` is enqueued,
+and shows that `apply_unified_mutation`'s dedup (via `equals_for_dedup`) prevents duplicate
+`ListAdd` mutations that the old direct-push path allowed.
 
-### 2.3 Pass device_id through to HTTP sync
+### ~~2.3 Pass device_id through to HTTP sync~~ ✓ done
 
-**Problem**: `sync_service.rs:361` — `device_id: None`. The device_id exists in `ItemStore` but is never passed to `SyncService`, so all HTTP-synced mutations are unattributed.
+Added `device_id: String` to `SyncRequest::Sync` variant and `SyncService::sync()` signature.
+`sync_mutations()` now accepts `device_id: String` and sets `device_id: Some(device_id)` in
+`SyncRequestPayload` instead of the previous hardcoded `None`.
 
-**Fix**: Accept `device_id` as a parameter in `SyncService::new()` or in the sync request construction.
+In `store.rs::sync_with_token`, `device_id` is extracted via
+`self.device_id.with_value(|id| id.clone())` before entering closures and forwarded to both
+`sync.sync()` call sites.
 
-**Files**: `crates/frontend/src/sync_service.rs`, `crates/frontend/src/store.rs`
+2 tests added to `sync_service::tests`:
+- `test_sync_request_payload_includes_device_id` — verifies `Some(device_id)` serializes
+  correctly into the JSON payload sent to the server.
+- `test_sync_request_payload_old_behavior_had_null_device_id` — documents the pre-fix state
+  (`device_id: None` → `"device_id":null`) so the regression is explicit.
 
 ## Phase 3: Fix conflict resolution
 

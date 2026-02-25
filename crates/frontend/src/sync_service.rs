@@ -173,6 +173,7 @@ pub enum SyncRequest {
     Sync {
         mutations: Vec<Mutation>,
         token: Option<String>,
+        device_id: String,
     },
     GetAll,
 }
@@ -222,11 +223,11 @@ impl SyncService {
 
                             let _ = resp_tx.unbounded_send(SyncResponse::AllItems(result));
                         }
-                        SyncRequest::Sync { mutations, token } => {
+                        SyncRequest::Sync { mutations, token, device_id } => {
                             debug_log!("Syncing {} mutations to server...", mutations.len());
 
                             let last_sync = last_sync_timestamp.get_untracked();
-                            let result = sync_mutations(mutations, last_sync, token).await;
+                            let result = sync_mutations(mutations, last_sync, token, device_id).await;
 
                             match &result {
                                 Ok((server_mutations, new_timestamp)) => {
@@ -273,13 +274,14 @@ impl SyncService {
         &self,
         mutations: Vec<Mutation>,
         token: Option<String>,
+        device_id: String,
         callback: impl FnOnce(Result<Vec<Mutation>, SyncError>) + 'static,
     ) {
         self.sender.with_value(|tx| {
             let tx = tx.clone();
             spawn_local(async move {
                 let (resp_tx, mut resp_rx) = mpsc::unbounded();
-                let _ = tx.unbounded_send((SyncRequest::Sync { mutations, token }, resp_tx));
+                let _ = tx.unbounded_send((SyncRequest::Sync { mutations, token, device_id }, resp_tx));
 
                 if let Some(SyncResponse::Mutations(result)) = resp_rx.next().await {
                     callback(result);
@@ -321,6 +323,7 @@ async fn sync_mutations(
     mutations: Vec<Mutation>,
     last_sync_timestamp: Option<i64>,
     token: Option<String>,
+    device_id: String,
 ) -> Result<(Vec<Mutation>, i64), SyncError> {
     let config = FrontendConfig::get();
     let mut url = config.api_endpoint("sync");
@@ -334,7 +337,7 @@ async fn sync_mutations(
     let request = SyncRequestPayload {
         mutations,
         last_sync_timestamp,
-        device_id: None, // TODO: Generate and store device ID
+        device_id: Some(device_id),
     };
 
     let response = gloo_net::http::Request::post(&url)
@@ -364,4 +367,54 @@ async fn sync_mutations(
         .map_err(|e| SyncError::SerializationError(format!("JSON parse error: {:?}", e)))?;
 
     Ok((sync_response.mutations, sync_response.timestamp))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Before fix: sync_mutations always set device_id: None in SyncRequestPayload,
+    // so the server could not attribute HTTP-synced mutations to a specific client.
+    // After fix: device_id is threaded through SyncService::sync() → SyncRequest::Sync
+    // → sync_mutations() → SyncRequestPayload as Some(device_id).
+    //
+    // This test verifies the payload correctly serializes device_id when present,
+    // and that None (old behavior) produces a different result.
+    // It would fail before the fix if asserted against the actual sync call site,
+    // where device_id: None was hardcoded.
+    #[test]
+    fn test_sync_request_payload_includes_device_id() {
+        let device_id = "device-abc-123".to_string();
+
+        let payload = SyncRequestPayload {
+            mutations: vec![],
+            last_sync_timestamp: None,
+            device_id: Some(device_id.clone()),
+        };
+
+        let json = serde_json::to_string(&payload).unwrap();
+        assert!(
+            json.contains("device-abc-123"),
+            "device_id should appear in serialized sync payload, got: {}",
+            json
+        );
+        assert!(json.contains("\"device_id\""), "JSON key 'device_id' must be present");
+    }
+
+    #[test]
+    fn test_sync_request_payload_old_behavior_had_null_device_id() {
+        // Documents what the payload looked like before the fix.
+        let payload = SyncRequestPayload {
+            mutations: vec![],
+            last_sync_timestamp: None,
+            device_id: None, // This was the hardcoded value before the fix
+        };
+
+        let json = serde_json::to_string(&payload).unwrap();
+        assert!(
+            json.contains("\"device_id\":null"),
+            "None device_id should serialize as null (old behavior), got: {}",
+            json
+        );
+    }
 }
