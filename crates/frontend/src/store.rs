@@ -258,10 +258,7 @@ impl ItemStore {
                                     // LWW merge: server item wins if its updated_at is strictly later,
                                     // otherwise keep the local version (includes offline edits).
                                     let before = local_items.len();
-                                    *local_items = shared::merge_items_lww(
-                                        std::mem::take(local_items),
-                                        server_items,
-                                    );
+                                    *local_items = shared::merge_items_lww(std::mem::take(local_items), server_items);
                                     debug_log!(
                                         "Merged server data (LWW): {} items total ({} were local)",
                                         local_items.len(),
@@ -448,9 +445,9 @@ impl ItemStore {
         for mutation in list_mutations {
             // For update mutations, skip if local list has a newer or equal timestamp.
             let local_updated_at = match &mutation {
-                Mutation::ListUpdateName { id, .. } | Mutation::ListUpdatePosition { id, .. } => {
-                    self.lists.with_untracked(|lists| lists.iter().find(|l| l.id == *id).map(|l| l.updated_at))
-                }
+                Mutation::ListUpdateName { id, .. } | Mutation::ListUpdatePosition { id, .. } => self
+                    .lists
+                    .with_untracked(|lists| lists.iter().find(|l| l.id == *id).map(|l| l.updated_at)),
                 _ => None,
             };
             if !shared::list_mutation_wins_lww(&mutation, local_updated_at) {
@@ -480,9 +477,9 @@ impl ItemStore {
             let local_updated_at = match &mutation {
                 Mutation::ItemUpdateTitle { id, .. }
                 | Mutation::ItemSetComplete { id, .. }
-                | Mutation::ItemUpdatePosition { id, .. } => {
-                    self.items.with_untracked(|items| items.iter().find(|i| i.id == *id).map(|i| i.updated_at))
-                }
+                | Mutation::ItemUpdatePosition { id, .. } => self
+                    .items
+                    .with_untracked(|items| items.iter().find(|i| i.id == *id).map(|i| i.updated_at)),
                 _ => None,
             };
             if !shared::item_mutation_wins_lww(&mutation, local_updated_at) {

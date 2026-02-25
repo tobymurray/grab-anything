@@ -200,7 +200,11 @@ impl SyncService {
 
                             let _ = resp_tx.unbounded_send(SyncResponse::AllItems(result));
                         }
-                        SyncRequest::Sync { mutations, token, device_id } => {
+                        SyncRequest::Sync {
+                            mutations,
+                            token,
+                            device_id,
+                        } => {
                             debug_log!("Syncing {} mutations to server...", mutations.len());
 
                             let last_sync = last_sync_timestamp.get_untracked();
@@ -258,7 +262,14 @@ impl SyncService {
             let tx = tx.clone();
             spawn_local(async move {
                 let (resp_tx, mut resp_rx) = mpsc::unbounded();
-                let _ = tx.unbounded_send((SyncRequest::Sync { mutations, token, device_id }, resp_tx));
+                let _ = tx.unbounded_send((
+                    SyncRequest::Sync {
+                        mutations,
+                        token,
+                        device_id,
+                    },
+                    resp_tx,
+                ));
 
                 if let Some(SyncResponse::Mutations(result)) = resp_rx.next().await {
                     callback(result);

@@ -1,6 +1,9 @@
 use anyhow::Result;
 use shared::Mutation;
-use sqlx::{Row, SqlitePool, sqlite::{SqliteConnectOptions, SqlitePoolOptions}};
+use sqlx::{
+    Row, SqlitePool,
+    sqlite::{SqliteConnectOptions, SqlitePoolOptions},
+};
 use std::str::FromStr;
 use uuid::Uuid;
 
@@ -460,7 +463,11 @@ impl Database {
                 .await?;
             }
 
-            Mutation::ListUpdatePosition { id, position, updated_at } => {
+            Mutation::ListUpdatePosition {
+                id,
+                position,
+                updated_at,
+            } => {
                 sqlx::query(
                     r#"
                     UPDATE lists
@@ -576,7 +583,11 @@ impl Database {
                 .await?;
             }
 
-            Mutation::ItemSetComplete { id, completed, updated_at } => {
+            Mutation::ItemSetComplete {
+                id,
+                completed,
+                updated_at,
+            } => {
                 sqlx::query(
                     r#"
                     UPDATE items
@@ -591,7 +602,11 @@ impl Database {
                 .await?;
             }
 
-            Mutation::ItemUpdatePosition { id, position, updated_at } => {
+            Mutation::ItemUpdatePosition {
+                id,
+                position,
+                updated_at,
+            } => {
                 sqlx::query(
                     r#"
                     UPDATE items

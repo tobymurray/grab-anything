@@ -149,7 +149,11 @@ impl Mutation {
                     list.updated_at = *updated_at;
                 }
             }
-            Mutation::ListUpdatePosition { id, position, updated_at } => {
+            Mutation::ListUpdatePosition {
+                id,
+                position,
+                updated_at,
+            } => {
                 if let Some(list) = lists.iter_mut().find(|l| l.id == *id) {
                     list.position = *position;
                     list.updated_at = *updated_at;
@@ -181,13 +185,21 @@ impl Mutation {
                     item.updated_at = *updated_at;
                 }
             }
-            Mutation::ItemSetComplete { id, completed, updated_at } => {
+            Mutation::ItemSetComplete {
+                id,
+                completed,
+                updated_at,
+            } => {
                 if let Some(item) = items.iter_mut().find(|i| i.id == *id) {
                     item.completed = *completed;
                     item.updated_at = *updated_at;
                 }
             }
-            Mutation::ItemUpdatePosition { id, position, updated_at } => {
+            Mutation::ItemUpdatePosition {
+                id,
+                position,
+                updated_at,
+            } => {
                 if let Some(item) = items.iter_mut().find(|i| i.id == *id) {
                     item.position = *position;
                     item.updated_at = *updated_at;
@@ -365,8 +377,9 @@ pub fn list_mutation_wins_lww(mutation: &Mutation, local_updated_at: Option<i64>
         return true;
     };
     match mutation {
-        Mutation::ListUpdateName { updated_at, .. }
-        | Mutation::ListUpdatePosition { updated_at, .. } => *updated_at > local_ts,
+        Mutation::ListUpdateName { updated_at, .. } | Mutation::ListUpdatePosition { updated_at, .. } => {
+            *updated_at > local_ts
+        }
         _ => true,
     }
 }
@@ -1567,8 +1580,10 @@ mod tests {
         let result = merge_items_lww(local, server);
 
         assert_eq!(result.len(), 3);
-        assert!(result[0].position <= result[1].position && result[1].position <= result[2].position,
-            "result must be sorted by position");
+        assert!(
+            result[0].position <= result[1].position && result[1].position <= result[2].position,
+            "result must be sorted by position"
+        );
     }
 
     // ── merge_lists_lww ───────────────────────────────────────────────────────
@@ -1830,7 +1845,13 @@ mod tests {
         );
         // Round-trip
         let decoded: WsMessage = serde_json::from_str(&json).unwrap();
-        if let WsMessage::UnifiedMutation { timestamp, sequence_number, device_id, .. } = decoded {
+        if let WsMessage::UnifiedMutation {
+            timestamp,
+            sequence_number,
+            device_id,
+            ..
+        } = decoded
+        {
             assert_eq!(timestamp, 12345);
             assert_eq!(sequence_number, 7);
             assert_eq!(device_id, "test-device");

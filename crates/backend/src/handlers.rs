@@ -140,7 +140,11 @@ pub async fn update_item(
     if let Some(title) = req.title {
         item.title = title.clone();
         item.updated_at = now;
-        mutations.push(Mutation::ItemUpdateTitle { id, title, updated_at: now });
+        mutations.push(Mutation::ItemUpdateTitle {
+            id,
+            title,
+            updated_at: now,
+        });
     }
 
     if let Some(completed) = req.completed
@@ -148,7 +152,11 @@ pub async fn update_item(
     {
         item.completed = completed;
         item.updated_at = now;
-        mutations.push(Mutation::ItemSetComplete { id, completed, updated_at: now });
+        mutations.push(Mutation::ItemSetComplete {
+            id,
+            completed,
+            updated_at: now,
+        });
     }
 
     if let Some(position) = req.position
@@ -156,7 +164,11 @@ pub async fn update_item(
     {
         item.position = position;
         item.updated_at = now;
-        mutations.push(Mutation::ItemUpdatePosition { id, position, updated_at: now });
+        mutations.push(Mutation::ItemUpdatePosition {
+            id,
+            position,
+            updated_at: now,
+        });
     }
 
     state.db.update_item(&item).await?;
@@ -614,8 +626,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_api_error_database_status() {
-        let response =
-            ApiError::Database(anyhow::anyhow!("connection refused")).into_response();
+        let response = ApiError::Database(anyhow::anyhow!("connection refused")).into_response();
         assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
     }
 }
