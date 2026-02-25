@@ -146,29 +146,6 @@ struct SyncResponsePayload {
     timestamp: i64,
 }
 
-#[derive(Debug, Deserialize)]
-struct DbItem {
-    id: Uuid,
-    list_id: Uuid,
-    title: String,
-    completed: bool,
-    position: f64,
-    updated_at: i64,
-}
-
-impl From<DbItem> for Item {
-    fn from(item: DbItem) -> Self {
-        Item {
-            id: item.id,
-            list_id: item.list_id,
-            title: item.title,
-            completed: item.completed,
-            position: item.position,
-            updated_at: item.updated_at,
-        }
-    }
-}
-
 pub enum SyncRequest {
     Sync {
         mutations: Vec<Mutation>,
@@ -311,12 +288,12 @@ async fn fetch_all_items() -> Result<Vec<Item>, SyncError> {
         return Err(SyncError::from_http_error(status, body));
     }
 
-    let db_items: Vec<DbItem> = response
+    let items: Vec<Item> = response
         .json()
         .await
         .map_err(|e| SyncError::SerializationError(format!("JSON parse error: {:?}", e)))?;
 
-    Ok(db_items.into_iter().map(Item::from).collect())
+    Ok(items)
 }
 
 async fn sync_mutations(
@@ -416,5 +393,39 @@ mod tests {
             "None device_id should serialize as null (old behavior), got: {}",
             json
         );
+    }
+
+    /// `shared::Item` must deserialise from the JSON that the backend's
+    /// `GET /api/items` returns.  The backend includes `created_at` in
+    /// each object; `shared::Item` has no such field.  Serde's default
+    /// behaviour ignores unknown fields, so the extra key must be silently
+    /// dropped.
+    ///
+    /// Would fail to compile before the fix because the `fetch_all_items()`
+    /// function called `.map(Item::from)` on the intermediate local `DbItem`
+    /// type — there was no path to deserialise `shared::Item` directly.
+    /// After the fix, the intermediate type is gone and this test documents
+    /// the deserialization contract.
+    #[test]
+    fn test_shared_item_deserialises_from_backend_json() {
+        // Simulate the JSON shape the backend sends for one item (includes
+        // `created_at` which `shared::Item` does not have).
+        let json = r#"{
+            "id": "018f4e6b-0000-7000-8000-000000000001",
+            "list_id": "018f4e6b-0000-7000-8000-000000000002",
+            "title": "Milk",
+            "completed": false,
+            "position": 1.0,
+            "created_at": 1700000000000,
+            "updated_at": 1700000001000
+        }"#;
+
+        let item: Item = serde_json::from_str(json)
+            .expect("shared::Item should deserialise from backend JSON with extra created_at field");
+
+        assert_eq!(item.title, "Milk");
+        assert!(!item.completed);
+        assert_eq!(item.position, 1.0);
+        assert_eq!(item.updated_at, 1700000001000);
     }
 }

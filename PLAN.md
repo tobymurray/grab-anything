@@ -214,13 +214,22 @@ wire-format tests.
   `serde(tag = "type")` envelope and full round-trip for `UnifiedMutation`
 - `test_ws_message_ping_pong_round_trip` — verifies `Ping`/`Pong` round-trip
 
-### 4.3 Remove duplicate DbItem in sync_service
+### ~~4.3 Remove duplicate DbItem in sync_service~~ ✓ done
 
-**Problem**: `sync_service.rs:156-163` defines a local `DbItem` struct just for deserializing `/api/items` responses. Should use `shared::Item`.
+`sync_service.rs` defined a local `DbItem` struct solely to deserialise
+`GET /api/items` responses, then immediately converted every element to
+`shared::Item` via a `From` impl.  The two types had identical fields;
+the only difference was that the backend JSON also includes `created_at`,
+which serde drops silently when the target type has no such field.
 
-**Fix**: Adjust the deserialization to use the shared type or adapt the backend response format.
+Removed `DbItem` and the `From<DbItem> for Item` impl.  `fetch_all_items()`
+now deserialises the response directly into `Vec<Item>`, collapsing two
+steps into one.
 
-**File**: `crates/frontend/src/sync_service.rs`
+1 test added: `test_shared_item_deserialises_from_backend_json` — constructs
+the exact JSON shape the backend sends (including the extra `created_at` key)
+and asserts that `shared::Item` deserialises it correctly, documenting the
+serde contract that makes the direct deserialization safe.
 
 ## Phase 5: Harden sync
 
