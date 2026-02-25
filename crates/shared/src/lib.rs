@@ -333,6 +333,47 @@ pub fn dedup_item_mutations(mutations: Vec<Mutation>, existing_item_ids: &[Uuid]
     latest.into_values().collect()
 }
 
+/// Merge local and server items using Last-Write-Wins (LWW) semantics.
+///
+/// - Items present **only on the server**: added to the result.
+/// - Items present **only locally** (e.g. created offline): kept in the result.
+/// - Items present on **both sides**: the version with the later `updated_at`
+///   wins. Equal timestamps keep the local version (no-op preference).
+///
+/// The result is sorted ascending by `position`.
+pub fn merge_items_lww(mut local: Vec<Item>, server: Vec<Item>) -> Vec<Item> {
+    for server_item in server {
+        if let Some(local_item) = local.iter_mut().find(|i| i.id == server_item.id) {
+            if server_item.updated_at > local_item.updated_at {
+                *local_item = server_item;
+            }
+            // else: local is newer or equal — keep it unchanged
+        } else {
+            local.push(server_item);
+        }
+    }
+    local.sort_by(|a, b| a.position.partial_cmp(&b.position).unwrap());
+    local
+}
+
+/// Merge local and server lists using Last-Write-Wins (LWW) semantics.
+///
+/// Same rules as [`merge_items_lww`] but for lists.
+pub fn merge_lists_lww(mut local: Vec<List>, server: Vec<List>) -> Vec<List> {
+    for server_list in server {
+        if let Some(local_list) = local.iter_mut().find(|l| l.id == server_list.id) {
+            if server_list.updated_at > local_list.updated_at {
+                *local_list = server_list;
+            }
+            // else: local is newer or equal — keep it unchanged
+        } else {
+            local.push(server_list);
+        }
+    }
+    local.sort_by(|a, b| a.position.partial_cmp(&b.position).unwrap());
+    local
+}
+
 /// Return the position a newly added item should receive so it sorts last
 /// within `list_id`.
 ///
@@ -1333,5 +1374,216 @@ mod tests {
             "b1 should be placed after b2, position {} should be > 2.0",
             pos
         );
+    }
+
+    // ── merge_items_lww ───────────────────────────────────────────────────────
+    //
+    // Before fix: the items merge in store.rs kept the local version for any
+    // item that existed on both sides, ignoring the server's timestamp entirely.
+    // The canonical failing case: server has a newer edit → it was silently
+    // discarded, so the client never converges to the authoritative value.
+    //
+    // After fix: merge_items_lww compares updated_at and keeps whichever is
+    // newer.  These tests drive that behaviour directly.
+
+    fn make_merge_item(id: Uuid, list_id: Uuid, title: &str, updated_at: i64, position: f64) -> Item {
+        Item {
+            id,
+            list_id,
+            title: title.to_string(),
+            completed: false,
+            position,
+            updated_at,
+        }
+    }
+
+    fn make_merge_list(id: Uuid, name: &str, updated_at: i64, position: f64) -> List {
+        List {
+            id,
+            name: name.to_string(),
+            created_at: 0,
+            updated_at,
+            position,
+            is_default: false,
+        }
+    }
+
+    /// Key regression: server has a newer edit — server version must win.
+    /// Old code: always kept local → test would fail (local "old" title preserved).
+    #[test]
+    fn test_merge_items_server_newer_wins() {
+        let list_id = Uuid::now_v7();
+        let item_id = Uuid::now_v7();
+
+        let local = vec![make_merge_item(item_id, list_id, "local-old", 100, 1.0)];
+        let server = vec![make_merge_item(item_id, list_id, "server-new", 200, 1.0)];
+
+        let result = merge_items_lww(local, server);
+
+        assert_eq!(result.len(), 1);
+        assert_eq!(
+            result[0].title, "server-new",
+            "server item with later updated_at must overwrite local version"
+        );
+        assert_eq!(result[0].updated_at, 200);
+    }
+
+    /// Local has a newer edit — local version must be preserved.
+    /// Old code: also kept local, so this was accidentally correct.
+    #[test]
+    fn test_merge_items_local_newer_wins() {
+        let list_id = Uuid::now_v7();
+        let item_id = Uuid::now_v7();
+
+        let local = vec![make_merge_item(item_id, list_id, "local-new", 200, 1.0)];
+        let server = vec![make_merge_item(item_id, list_id, "server-old", 100, 1.0)];
+
+        let result = merge_items_lww(local, server);
+
+        assert_eq!(result.len(), 1);
+        assert_eq!(
+            result[0].title, "local-new",
+            "local item with later updated_at must be kept"
+        );
+        assert_eq!(result[0].updated_at, 200);
+    }
+
+    /// Equal timestamps: local version kept (no-op tie-break preference).
+    #[test]
+    fn test_merge_items_equal_timestamp_keeps_local() {
+        let list_id = Uuid::now_v7();
+        let item_id = Uuid::now_v7();
+
+        let local = vec![make_merge_item(item_id, list_id, "local", 100, 1.0)];
+        let server = vec![make_merge_item(item_id, list_id, "server", 100, 1.0)];
+
+        let result = merge_items_lww(local, server);
+
+        assert_eq!(result[0].title, "local", "tie in timestamp keeps local version");
+    }
+
+    /// Item only on server: must be added to the merged result.
+    #[test]
+    fn test_merge_items_server_only_added() {
+        let list_id = Uuid::now_v7();
+        let server_id = Uuid::now_v7();
+
+        let local: Vec<Item> = vec![];
+        let server = vec![make_merge_item(server_id, list_id, "server-only", 100, 1.0)];
+
+        let result = merge_items_lww(local, server);
+
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0].id, server_id);
+    }
+
+    /// Item only locally (offline-created): must survive the merge.
+    #[test]
+    fn test_merge_items_local_only_kept() {
+        let list_id = Uuid::now_v7();
+        let local_id = Uuid::now_v7();
+
+        let local = vec![make_merge_item(local_id, list_id, "local-only", 100, 1.0)];
+        let server: Vec<Item> = vec![];
+
+        let result = merge_items_lww(local, server);
+
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0].id, local_id);
+    }
+
+    /// Result is sorted by position after merge.
+    #[test]
+    fn test_merge_items_result_sorted_by_position() {
+        let list_id = Uuid::now_v7();
+        let a = Uuid::now_v7();
+        let b = Uuid::now_v7();
+        let c = Uuid::now_v7();
+
+        // local has a (pos 3) and b (pos 1); server adds c (pos 2)
+        let local = vec![
+            make_merge_item(a, list_id, "a", 100, 3.0),
+            make_merge_item(b, list_id, "b", 100, 1.0),
+        ];
+        let server = vec![make_merge_item(c, list_id, "c", 100, 2.0)];
+
+        let result = merge_items_lww(local, server);
+
+        assert_eq!(result.len(), 3);
+        assert!(result[0].position <= result[1].position && result[1].position <= result[2].position,
+            "result must be sorted by position");
+    }
+
+    // ── merge_lists_lww ───────────────────────────────────────────────────────
+    //
+    // Before fix: the lists merge in store.rs unconditionally took the backend
+    // (server) version for any list that existed on both sides.  The canonical
+    // failing case: local has a newer rename → it was silently overwritten by
+    // the server's stale version.
+    //
+    // After fix: merge_lists_lww uses the same LWW rule as merge_items_lww.
+
+    /// Key regression: local has a newer rename — local version must win.
+    /// Old code: server always won → test would fail (server "old" name preserved).
+    #[test]
+    fn test_merge_lists_local_newer_wins() {
+        let list_id = Uuid::now_v7();
+
+        let local = vec![make_merge_list(list_id, "local-new", 200, 1.0)];
+        let server = vec![make_merge_list(list_id, "server-old", 100, 1.0)];
+
+        let result = merge_lists_lww(local, server);
+
+        assert_eq!(result.len(), 1);
+        assert_eq!(
+            result[0].name, "local-new",
+            "local list with later updated_at must be kept"
+        );
+    }
+
+    /// Server has a newer edit — server version must win.
+    /// Old code: server always won, so this was accidentally correct.
+    #[test]
+    fn test_merge_lists_server_newer_wins() {
+        let list_id = Uuid::now_v7();
+
+        let local = vec![make_merge_list(list_id, "local-old", 100, 1.0)];
+        let server = vec![make_merge_list(list_id, "server-new", 200, 1.0)];
+
+        let result = merge_lists_lww(local, server);
+
+        assert_eq!(result.len(), 1);
+        assert_eq!(
+            result[0].name, "server-new",
+            "server list with later updated_at must overwrite local version"
+        );
+    }
+
+    /// List only on server: must be added.
+    #[test]
+    fn test_merge_lists_server_only_added() {
+        let server_id = Uuid::now_v7();
+
+        let local: Vec<List> = vec![];
+        let server = vec![make_merge_list(server_id, "server-only", 100, 1.0)];
+
+        let result = merge_lists_lww(local, server);
+
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0].id, server_id);
+    }
+
+    /// List only locally (offline-created): must survive.
+    #[test]
+    fn test_merge_lists_local_only_kept() {
+        let local_id = Uuid::now_v7();
+
+        let local = vec![make_merge_list(local_id, "local-only", 100, 1.0)];
+        let server: Vec<List> = vec![];
+
+        let result = merge_lists_lww(local, server);
+
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0].id, local_id);
     }
 }

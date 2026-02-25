@@ -209,14 +209,10 @@ impl ItemStore {
                                     Self::cache_default_list_id(default_list.id);
                                 }
 
-                                // Merge: prefer backend lists, add any local-only lists
-                                let mut merged_lists = backend_lists.clone();
-                                for local_list in &local_only_lists {
-                                    if !merged_lists.iter().any(|l| l.id == local_list.id) {
-                                        merged_lists.push(local_list.clone());
-                                    }
-                                }
-                                merged_lists.sort_by(|a, b| a.position.partial_cmp(&b.position).unwrap());
+                                // LWW merge: server list wins if its updated_at is strictly later,
+                                // otherwise keep the local version. Local-only lists are preserved
+                                // automatically (server doesn't have them, so they stay in local).
+                                let merged_lists = shared::merge_lists_lww(loaded_lists.clone(), backend_lists);
 
                                 // Update lists signal with merged data
                                 lists.set(merged_lists.clone());
@@ -259,28 +255,18 @@ impl ItemStore {
                             Ok(server_items) => {
                                 debug_log!("Received {} items from server", server_items.len());
                                 items.update(|local_items| {
-                                    // Merge strategy: add server items that don't exist locally
-                                    // and update items that exist but may have been modified on server
-                                    let mut added = 0;
-                                    let mut updated = 0;
-
-                                    for server_item in server_items {
-                                        if local_items.iter().any(|i| i.id == server_item.id) {
-                                            // Item exists locally - could implement LWW (Last Write Wins) here
-                                            // For now, keep local version to avoid overwriting user changes
-                                            // In a full CRDT, you'd compare timestamps
-                                            updated += 1;
-                                        } else {
-                                            // New item from server
-                                            local_items.push(server_item);
-                                            added += 1;
-                                        }
-                                    }
-
-                                    // Re-sort by position after merge
-                                    local_items.sort_by(|a, b| a.position.partial_cmp(&b.position).unwrap());
-
-                                    debug_log!("Merged server data: {} new items, {} existing items", added, updated);
+                                    // LWW merge: server item wins if its updated_at is strictly later,
+                                    // otherwise keep the local version (includes offline edits).
+                                    let before = local_items.len();
+                                    *local_items = shared::merge_items_lww(
+                                        std::mem::take(local_items),
+                                        server_items,
+                                    );
+                                    debug_log!(
+                                        "Merged server data (LWW): {} items total ({} were local)",
+                                        local_items.len(),
+                                        before
+                                    );
                                 });
                             }
                             Err(e) => {

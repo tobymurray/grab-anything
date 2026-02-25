@@ -126,13 +126,31 @@ mutation's sentinel value — a value that `current_timestamp_ms()` would never
 return. Tests fail to compile before the field exists, and at runtime before the
 apply methods use it.
 
-### 3.2 Implement LWW comparison in initial sync merge
+### ~~3.2 Implement LWW comparison in initial sync merge~~ ✓ done
 
-**Problem**: `store.rs:271-282, 800-816` — When fetching items/lists from the backend during initial load, existing local items are kept unconditionally. Server versions are silently ignored. Comment says "could implement LWW here."
+Added `merge_items_lww(local, server) -> Vec<Item>` and
+`merge_lists_lww(local, server) -> Vec<List>` to `shared/src/lib.rs`.
+Both walk the server slice: if an ID exists on both sides, the version with
+the strictly later `updated_at` wins; ties keep local. Items/lists present
+only on the server are added; those only in local (offline-created) survive.
+Result is sorted by `position`.
 
-**Fix**: Compare `updated_at` timestamps. Keep whichever version (local or server) has the later timestamp.
+Two call sites in `store.rs` updated:
+- **Items** (`fetch_all` callback): replaced the old unconditional
+  "keep local" loop with `merge_items_lww(std::mem::take(local_items), server_items)`.
+- **Lists** (startup `fetch_lists` callback): replaced the old
+  "start from backend, append local-only" block with
+  `merge_lists_lww(loaded_lists.clone(), backend_lists)`.
+  The `local_only_lists` computation is kept separately for the existing
+  "sync local-only lists to backend" step.
 
-**File**: `crates/frontend/src/store.rs`
+10 tests added to the shared crate covering both functions:
+server-newer-wins, local-newer-wins, equal-timestamp-keeps-local,
+server-only-added, local-only-kept (×2 for items and lists), plus
+result-sorted-by-position. The two canonical regression cases
+(`test_merge_items_server_newer_wins`, `test_merge_lists_local_newer_wins`)
+document the exact bugs: the old items merge always kept local (server edit
+lost), and the old lists merge always kept server (local offline rename lost).
 
 ### 3.3 Implement LWW comparison in apply_server_mutations
 
