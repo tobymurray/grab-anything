@@ -62,7 +62,8 @@ impl WebSocketService {
             loop {
                 debug_log!("🔌 Attempting WebSocket connection...");
 
-                let succeeded = match Self::connect_impl(connected, on_unified_mutation.clone(), &mut rx, sender).await {
+                let succeeded = match Self::connect_impl(connected, on_unified_mutation.clone(), &mut rx, sender).await
+                {
                     Ok(_) => {
                         debug_log!("✅ WebSocket session completed");
                         true
