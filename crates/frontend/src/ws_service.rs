@@ -41,6 +41,11 @@ impl WebSocketService {
         self.connected.get_untracked()
     }
 
+    /// Reactive signal tracking connection state (true = connected)
+    pub fn connected_signal(&self) -> ReadSignal<bool> {
+        self.connected.read_only()
+    }
+
     /// Connect to WebSocket server
     fn connect(
         &self,

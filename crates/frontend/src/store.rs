@@ -301,6 +301,9 @@ impl ItemStore {
         // Set up network online/offline monitoring
         store.setup_network_monitoring();
 
+        // Trigger HTTP sync on WebSocket reconnect to catch missed mutations
+        store.setup_ws_reconnect_sync();
+
         // Start periodic sync every 5 seconds (only if enabled)
         store.start_periodic_sync();
 
@@ -623,6 +626,80 @@ impl ItemStore {
                 }
             });
         }
+    }
+
+    /// HTTP sync triggered on WebSocket reconnection.
+    /// Unlike `trigger_immediate_sync`, this always fires even with an empty pending queue,
+    /// so it fetches server mutations missed during the disconnect window via `last_sync_timestamp`.
+    fn trigger_reconnect_sync(&self) {
+        if !self.config.enable_server_sync.get_untracked() {
+            return;
+        }
+
+        let mut pending = self.pending_mutations.get_untracked();
+        let pending_count = pending.len();
+        Mutation::sort_by_dependency(&mut pending);
+
+        debug_log!(
+            "🔄 WS reconnect sync: flushing {} pending mutations + fetching missed server mutations",
+            pending_count
+        );
+
+        let store_copy = *self;
+        let pending_mutations = self.pending_mutations;
+        let failed_mutations = self.failed_mutations;
+        let db = self.db;
+
+        store_copy.sync_with_token(pending.clone(), move |result| match result {
+            Ok(server_mutations) => {
+                if pending_count > 0 {
+                    pending_mutations.set(Vec::new());
+                    db.with_value(|db| db.clear_pending_mutations());
+                    debug_log!("✅ WS reconnect sync: cleared {} pending mutations", pending_count);
+                }
+                if !server_mutations.is_empty() {
+                    debug_log!(
+                        "📥 WS reconnect sync: applying {} missed server mutations",
+                        server_mutations.len()
+                    );
+                    store_copy.apply_server_mutations(server_mutations);
+                } else {
+                    debug_log!("✅ WS reconnect sync: no missed server mutations");
+                }
+            }
+            Err(e) => {
+                debug_log!("❌ WS reconnect sync failed: {} (retriable: {})", e, e.is_retriable());
+                if !e.is_retriable() && pending_count > 0 {
+                    failed_mutations.update(|failed| {
+                        for mutation in &pending {
+                            failed.push((mutation.clone(), e.clone()));
+                        }
+                    });
+                    pending_mutations.set(Vec::new());
+                    db.with_value(|db| db.clear_pending_mutations());
+                }
+                // For retriable errors, mutations stay in pending queue and will retry
+            }
+        });
+    }
+
+    /// Watch the WebSocket connected signal and fire an HTTP sync whenever it transitions
+    /// from disconnected → connected, to catch mutations missed during the disconnect window.
+    fn setup_ws_reconnect_sync(&self) {
+        let ws_connected = self.ws.connected_signal();
+        let store = *self;
+        let prev_connected = StoredValue::new(false);
+
+        Effect::new(move || {
+            let connected = ws_connected.get();
+            let was_connected = prev_connected.with_value(|b| *b);
+            prev_connected.update_value(|b| *b = connected);
+
+            if connected && !was_connected {
+                debug_log!("🔗 WebSocket reconnected — triggering HTTP sync for missed mutations");
+                store.trigger_reconnect_sync();
+            }
+        });
     }
 
     fn start_periodic_sync(&self) {

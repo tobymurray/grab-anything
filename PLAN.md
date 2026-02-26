@@ -48,6 +48,7 @@ Ordered work items for grab-anything. Phases 1–4 are complete. Phases 5+ are t
 <summary>Phase 5: Harden sync (partially done)</summary>
 
 - [x] **5.2** Add exponential backoff to WebSocket reconnection — starts at 1s, doubles on failure, caps at 30s, resets on success; `connect_impl` now returns `Ok(())` for normal disconnect vs `Err` for failed-to-open
+- [x] **5.3** Trigger HTTP sync on WebSocket reconnect — `connected_signal()` on `WebSocketService` + `Effect::new` in `setup_ws_reconnect_sync` detects false→true transitions; `trigger_reconnect_sync` always fires (even with empty pending queue) to fetch missed server mutations via `last_sync_timestamp`
 
 </details>
 
@@ -63,13 +64,6 @@ Ordered work items for grab-anything. Phases 1–4 are complete. Phases 5+ are t
 - [ ] Add integration test: non-whitelisted origin gets rejected
 
 **File**: `crates/backend/src/main.rs`
-
-### 5.3 Trigger HTTP sync on WebSocket reconnect
-
-- [ ] On successful WS connection, immediately fire an HTTP sync with `last_sync_timestamp`
-- [ ] This catches mutations missed during the disconnect window (currently up to 5s gap)
-
-**Files**: `crates/frontend/src/ws_service.rs`, `crates/frontend/src/store.rs`
 
 ### 5.4 Handle broadcast channel overflow
 
