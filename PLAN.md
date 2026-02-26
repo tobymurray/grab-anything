@@ -44,6 +44,13 @@ Ordered work items for grab-anything. Phases 1–4 are complete. Phases 5+ are t
 
 </details>
 
+<details>
+<summary>Phase 5: Harden sync (partially done)</summary>
+
+- [x] **5.2** Add exponential backoff to WebSocket reconnection — starts at 1s, doubles on failure, caps at 30s, resets on success; `connect_impl` now returns `Ok(())` for normal disconnect vs `Err` for failed-to-open
+
+</details>
+
 ---
 
 ## Phase 5: Harden sync
@@ -56,14 +63,6 @@ Ordered work items for grab-anything. Phases 1–4 are complete. Phases 5+ are t
 - [ ] Add integration test: non-whitelisted origin gets rejected
 
 **File**: `crates/backend/src/main.rs`
-
-### 5.2 Add exponential backoff to WebSocket reconnection
-
-- [ ] Start at 1s, double on each failure, cap at 30s
-- [ ] Reset to 1s on successful connection
-- [ ] Log the current backoff delay
-
-**File**: `crates/frontend/src/ws_service.rs`
 
 ### 5.3 Trigger HTTP sync on WebSocket reconnect
 

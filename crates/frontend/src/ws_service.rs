@@ -52,23 +52,35 @@ impl WebSocketService {
 
         leptos::task::spawn_local(async move {
             let mut rx = mutation_rx;
+            let mut backoff_ms: u32 = 1_000;
 
             loop {
                 debug_log!("🔌 Attempting WebSocket connection...");
 
-                match Self::connect_impl(connected, on_unified_mutation.clone(), &mut rx, sender).await {
+                let succeeded = match Self::connect_impl(connected, on_unified_mutation.clone(), &mut rx, sender).await {
                     Ok(_) => {
                         debug_log!("✅ WebSocket session completed");
+                        true
                     }
                     Err(e) => {
                         debug_log!("❌ WebSocket error: {}", e);
                         connected.set(false);
+                        false
                     }
+                };
+
+                if succeeded {
+                    // Reset backoff after a successful connection
+                    backoff_ms = 1_000;
                 }
 
-                // Reconnect after 2 seconds
-                debug_log!("🔄 Reconnecting in 2 seconds...");
-                gloo_timers::future::TimeoutFuture::new(2000).await;
+                debug_log!("🔄 Reconnecting in {}ms...", backoff_ms);
+                gloo_timers::future::TimeoutFuture::new(backoff_ms).await;
+
+                if !succeeded {
+                    // Double the backoff for the next failure, cap at 30s
+                    backoff_ms = (backoff_ms * 2).min(30_000);
+                }
             }
         });
     }
@@ -199,7 +211,7 @@ impl WebSocketService {
         }
 
         connected.set(false);
-        Err("WebSocket connection closed".to_string())
+        Ok(())
     }
 
     /// Send a unified mutation to the server with metadata
