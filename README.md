@@ -1,14 +1,14 @@
 # Grab Anything
 
-A local-first, real-time sync application for managing lists and items, built with Rust, Leptos (WASM), and Axum.
+A local-first, real-time sync to-do list built with Rust, Leptos (WASM), and Axum.
 
 ## Features
 
 - **Local-first**: Works offline with IndexedDB persistence and service worker
 - **Real-time sync**: WebSocket-based mutation broadcasting with HTTP fallback
-- **Multi-list support**: Organize items into multiple lists
+- **Multi-list support**: Organize items into multiple lists with drag-and-drop reordering
+- **Conflict resolution**: Last-Write-Wins using mutation timestamps
 - **Idempotent mutations**: All operations safe to retry and deduplicate
-- **Drag-and-drop reordering**: SortableJS-powered item reordering with fractional positions
 - **PWA**: Installable, works offline, auto-updates
 
 ## Quick Start
@@ -41,7 +41,7 @@ grab-anything/
 ├── crates/
 │   ├── backend/       # Axum server (REST + WebSocket + SQLite)
 │   ├── frontend/      # Leptos WASM app (IndexedDB + service worker)
-│   └── shared/        # Mutation enum, Item/List types, shared helpers
+│   └── shared/        # Mutation enum, Item/List types, LWW helpers
 ├── deployment/        # Systemd service, Caddyfile
 ├── openapi.yaml       # OpenAPI 3.0 specification
 └── API.md             # API usage guide
@@ -57,12 +57,20 @@ See [CLAUDE.md](./CLAUDE.md) for full architectural details.
 
 ## Known Limitations
 
-- Conflict resolution is "last mutation processed wins", not true timestamp-based LWW
-- List changes received via HTTP sync are not written to IndexedDB; they are lost on reload if the backend is offline at that point (local list creation and WebSocket-received lists are persisted correctly)
 - Capability token auth system is built but not enforced on data endpoints
 - CORS is hardcoded to allow all origins
+- WebSocket reconnect uses fixed 2s delay with no backoff or immediate catch-up sync
+- Broadcast channel buffer is 100; slow clients silently lose mutations
 
-See [AUDIT.md](./AUDIT.md) for the complete risk assessment and roadmap.
+See [AUDIT.md](./AUDIT.md) for the complete risk assessment and [PLAN.md](./PLAN.md) for the roadmap.
+
+## Testing
+
+```bash
+cargo test --workspace                # All tests (58 across 3 crates)
+cargo clippy --workspace --all-targets --all-features -- -D warnings
+cargo fmt --all -- --check
+```
 
 ## Deployment
 

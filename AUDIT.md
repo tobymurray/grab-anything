@@ -1,175 +1,144 @@
 # Technical Audit — February 2026
 
-Performed after ~2 months of inactivity. Based on full git history (57 commits, Dec 2–19 2025) and complete codebase read.
+Full codebase review after completion of Phases 1–4 (correctness, offline reliability, conflict resolution, dead code removal). Based on git history (67 commits), all source files, and test results.
 
-## Architectural Evolution
+## Executive Summary
 
-### Timeline
+The codebase has matured significantly since the initial audit (also February 2026). All critical and high-severity bugs have been fixed. LWW conflict resolution is implemented. Dead code has been removed. Test coverage has grown from near-zero to 58 tests across 3 crates. The remaining issues are operational (CORS, auth enforcement, reconnect behavior) rather than data-correctness.
 
-| Date | Phase | Key Event |
-|------|-------|-----------|
-| Dec 2 | Bootstrap | Custom `grocery_list.rs` + hand-rolled IndexedDB. PWA shell. No backend. |
-| Dec 7 | **Rewrite #1** | "Throw away everything and use Leptos example code." Original frontend deleted. |
-| Dec 8 | Store + Sync | `ItemStore` pattern. `db_service.rs`. Backend (SQLite + REST). HTTP sync. |
-| Dec 10 | WebSocket | Dual-channel sync (WS primary, HTTP fallback). UUID v7. |
-| Dec 11–12 | Hardening | Timestamps. WS/HTTP race condition fix. SortableJS replaces HTML5 DnD. |
-| Dec 17–18 | Multi-list | Schema expanded. Dual mutation enums. Largest commit: "pretty buggy" (+1,950 lines). |
-| Dec 19 | **Unification** | Single `Mutation` enum (-752 lines). Shared crate extraction. Integration tests. |
-| Dec 19+ | **WIP** | Capability-based auth (`capability.rs`), deployment scripts. Never committed. |
+## Current State
 
-### Recurring Patterns
+### What Works Well
 
-1. **Rewrite-then-stabilize**: Features land acknowledged-buggy, followed by rapid fixes.
-2. **Reordering rewritten 3 times**: Manual positions → HTML5 DnD → SortableJS.
-3. **Complexity arc**: store.rs grew to peak during multi-list, then pruned by unification. Net trend: improving.
-4. **Planning doc accumulation**: 9+ markdown files reflecting point-in-time intent, most now stale.
+| Area | Assessment |
+|------|------------|
+| Unified mutation system | 9 idempotent variants, dependency-sorted, shared across all layers. Best architectural decision in the codebase. |
+| Offline item/list CRUD | Full IndexedDB persistence via individual `AddList`/`UpdateList`/`DeleteList` operations. Pending mutations survive browser close. |
+| LWW conflict resolution | `merge_items_lww`/`merge_lists_lww` for initial sync. `item_mutation_wins_lww`/`list_mutation_wins_lww` guards in `apply_server_mutations`. Timestamps carried through mutation apply methods. |
+| Dual-channel sync | WebSocket primary, HTTP fallback every 5s. Correct channel selection logic. |
+| FK safety | SQLite FK enforcement explicit. Tombstones prevent list resurrection. Cascade deletes work. Integration tests verify both. |
+| Test coverage | 58 tests: shared (helpers, LWW, reorder, dedup), backend (FK, idempotency, cascade, sync), frontend (sync errors, serialization, offline pipeline). |
+| Actor pattern | `DbService` and `SyncService` use message-passing via `mpsc::unbounded_channel`. Clean separation of concerns. |
 
-### Abandoned Approaches
+### Resolved Issues (Phases 1–4)
 
-| Component | Created | Deleted | Replacement |
-|-----------|---------|---------|-------------|
-| `grocery_list.rs` | Dec 2 | Dec 7 | Leptos TodoMVC-derived components |
-| `storage.rs` | Dec 2 | Dec 7 | `db_service.rs` |
-| `mutation.rs` | Dec 8 | Dec 8 | Absorbed into `store.rs` |
-| `drop_zone.rs` | Dec 10 | Dec 12 | SortableJS |
-| Dual mutation enums | Dec 17 | Dec 19 | Unified `Mutation` enum |
+All of the following were critical/high in the prior audit and are now fixed with tests:
 
-## Current Architecture
+- SortableJS position calculation scoped to current list + display mode
+- Server mutation dedup uses `(mutation_type, target_id)` composite key
+- `add_item` position scoped to current list via `next_item_position()`
+- Memory leak in `ApiError::BadRequest` eliminated (no more `msg.leak()`)
+- SQLite FK enforcement made explicit
+- List mutations individually persisted to IndexedDB
+- `create_list`/`delete_list` routed through `apply_unified_mutation`
+- `device_id` forwarded through HTTP sync
+- LWW timestamps carried through apply methods
+- LWW merge in initial sync and `apply_server_mutations`
+- Dead code removed (6 backend items, `WsMessage` unified to shared crate, duplicate `DbItem` removed)
 
-```
-crates/shared/src/lib.rs     — Mutation enum (9 variants), Item, List, Permission, helpers
-crates/frontend/              — Leptos 0.8 CSR WASM app
-  src/store.rs                — Central state: signals + IndexedDB + WS + HTTP sync
-  src/db_service.rs           — IndexedDB actor (items, lists, pending_mutations, tokens)
-  src/sync_service.rs         — HTTP sync actor
-  src/ws_service.rs           — WebSocket client with auto-reconnect
-  src/components/             — app.rs, dashboard.rs, item_list_view.rs, item_view.rs
-  public/service-worker.js    — Cache-first for static assets, network-only for API
-crates/backend/               — Axum 0.8 server
-  src/db.rs                   — SQLite (sqlx), migrations, unified mutation application
-  src/handlers.rs             — REST + WebSocket handlers
-  src/capability.rs           — Token auth (built, not enforced on data endpoints)
-  src/state.rs                — AppState with broadcast channel
-```
-
-## Risk Assessment
-
-### Critical
-
-| # | Risk | Location | Detail |
-|---|------|----------|--------|
-| 1 | LWW not implemented | `shared/src/lib.rs`, `store.rs` | `apply_to_items`/`apply_to_lists` regenerate `updated_at` to local `current_timestamp_ms()`, destroying original mutation timestamp. Initial fetch merge keeps local version and ignores server. Multi-device edits silently lost. |
-| 2 | List offline persistence gap | `store.rs:364-369` | List mutations NOT individually persisted to IndexedDB. Offline list creation survives as pending mutation, but list state lost on browser close before sync. |
+## Open Risks
 
 ### High
 
 | # | Risk | Location | Detail |
 |---|------|----------|--------|
-| 3 | SortableJS position bug | `item_list_view.rs:140-164` | Drag handler indexes into all-items array using DOM indices from current-list-only view. Wrong positions in multi-list. |
-| ~~4~~ | ~~Server mutation dedup bug~~ | ~~`store.rs:498`~~ | **Fixed**: extracted to `shared::dedup_item_mutations()` with `(mutation_type, target_id)` key. 7 tests in shared crate. |
-| ~~5~~ | ~~SQLite FK not enabled~~ | ~~`db.rs`~~ | **Fixed**: `Database::new()` now uses `SqliteConnectOptions::foreign_keys(true)` explicitly. SQLx 0.8 already set this by default; the fix documents the intent and guards against future library changes. 2 raw-SQL FK tests added. |
-| 6 | CORS always allows Any | `main.rs:63-67` | Config parsed and logged but ignored. `CorsLayer::new().allow_origin(Any)` always applied. |
+| 1 | **CORS always allows Any** | `main.rs:60` | `CorsLayer::new().allow_origin(Any)` hardcoded. `Config.cors_origins` is parsed, logged, and ignored. Any origin can hit the API. |
+| 2 | **Auth not enforced** | `main.rs:63–81` | Capability token CRUD endpoints exist and work, but no middleware guards data endpoints (items, lists, sync, WebSocket). Anyone with network access has full read/write. |
+| 3 | **Broadcast channel overflow** | `state.rs:28` | `broadcast::channel(100)`. A client that falls 100+ messages behind silently loses mutations via `RecvError::Lagged`. No recovery mechanism. |
 
 ### Medium
 
 | # | Risk | Location | Detail |
 |---|------|----------|--------|
-| ~~7~~ | ~~Memory leak in ApiError~~ | ~~`handlers.rs:50`~~ | **Fixed**: each match arm calls `.into_response()` directly; `BadRequest` uses owned `String`. 4 handler unit tests added. |
-| 8 | Auth not enforced | `main.rs:69-81` | Capability tokens exist but no middleware guards data endpoints or WebSocket. |
-| 9 | Broadcast channel overflow | `state.rs:28` | Buffer=100. Slow clients silently lose mutations. |
-| 10 | No WS reconnect sync | `ws_service.rs` | After reconnect, missed mutations only recovered via HTTP periodic sync (up to 5s). |
+| 4 | **No WS reconnect catch-up** | `ws_service.rs:69–71` | After reconnect, missed mutations are only recovered via the 5s HTTP periodic sync. Could be up to 5 seconds of stale UI. |
+| 5 | **Fixed 2s reconnect delay** | `ws_service.rs:71` | No exponential backoff. Under sustained outage, the client attempts reconnection every 2s indefinitely — wasteful on mobile/battery. |
+| 6 | **`Closure::forget()` leak** | `item_list_view.rs:170` | SortableJS `onEnd` closure is `.forget()`-ed on every Effect re-run. One leaked closure per component mount. Negligible per-session but technically unbounded. |
+| 7 | **`sequence_number` resets on reload** | `store.rs` | Starts at 0 each session. No server dependency today, but would break if used for causal ordering later. |
 
 ### Low
 
 | # | Risk | Location | Detail |
 |---|------|----------|--------|
-| 11 | `device_id: None` in HTTP sync | `sync_service.rs:361` | All HTTP-synced mutations unattributed server-side. |
-| 12 | `sequence_number` not persisted | `store.rs` | Resets to 0 on reload. No server dependency today. |
-| 13 | SortableJS `.forget()` leak | `item_list_view.rs` | One closure leaked per mount. Negligible. |
-| ~~14~~ | ~~`add_item` position across all lists~~ | ~~`store.rs:838`~~ | **Fixed**: `shared::next_item_position()` filters by `list_id` before folding. 4 tests in shared crate. |
+| 8 | **Deployment file inconsistencies** | `deployment/` | Checked-in `grab-anything.service` and `Caddyfile` are reference copies; `deploy.sh` generates the real ones inline. The checked-in files may drift. |
+| 9 | **`STATIC_FILES_PATH` mismatch** | `deploy.sh` | `.env` on server doesn't set `STATIC_FILES_PATH`. Backend defaults to `../frontend/dist`, but deploy puts frontend at `$REMOTE_PATH/frontend/`. Currently works because Caddy serves static files directly, but backend's fallback `ServeDir` points to a wrong path. |
+| 10 | **OpenAPI drift** | `openapi.yaml` | Still references removed `WsSync` message variant. Update mutation schemas missing `updated_at` field added in Phase 3.1. |
 
-## Dead Code
+## WASM Performance Assessment
 
-| Location | Item | Detail |
-|----------|------|--------|
-| `backend/src/state.rs` | `MutationWithMetadata` | Defined, never used. |
-| `backend/src/db.rs` | `update_list()`, `delete_list()` | Superseded by `apply_mutation()`. |
-| `backend/src/models.rs` | `DbList::new()`, `DbItem::new()`, `WsMessage::Sync` | Never called/constructed. |
-| `backend/src/capability.rs` | `RequireCapability`, `AuthError::MissingToken` | No extractor impl, never constructed. |
-| `frontend/src/ws_service.rs` | `WsMessage` enum | Duplicated from backend; should be in shared crate. |
-| `frontend/src/sync_service.rs` | `DbItem` struct | Local duplicate for deserialization. |
+### Binary Size
 
-## Offline-First Assessment
+Release profile uses `opt-level = 'z'` + LTO + `codegen-units = 1` + `panic = 'abort'`. This is the correct configuration for WASM size optimization.
 
-| Capability | Status | Gap |
-|-----------|--------|-----|
-| App loads offline | Works | Service worker caches shell |
-| Item CRUD offline | Works | Mutations → signals + IndexedDB |
-| List creation offline | **Partial** | Pending mutation persisted, but list state not individually saved to IndexedDB |
-| Pending mutations survive reload | Works | IndexedDB `pending_mutations` store |
-| Sync on reconnect | Works | Network listener + 5s periodic fallback |
+**Potential concern**: The `indexed-db` crate (0.4) and `gloo-net` add non-trivial WASM size. No tree-shaking audit has been done.
+
+**Recommendation**: Run `twiggy top` on the release `.wasm` to identify the largest contributors. Consider `wasm-opt -Oz` in the build pipeline (the `compress-wasm.sh` script exists but its contents weren't audited).
+
+### Runtime Performance
+
+| Area | Assessment |
+|------|------------|
+| Reactive updates | Leptos signals are fine-grained. `items.get()` and `lists.get()` return full `Vec` clones on every access — this is O(n) per render cycle but acceptable for to-do list scale (< 1000 items). |
+| IndexedDB I/O | Actor pattern serializes all DB operations through a single channel. No batching — each mutation triggers a separate IndexedDB transaction. Adequate for current scale. |
+| SortableJS FFI | One `wasm_bindgen` FFI call per drag event. Clean boundary. No hot-path FFI. |
+| WebSocket | Text-mode JSON over WebSocket. Binary (MessagePack/CBOR) would reduce bandwidth but adds complexity for marginal benefit at current scale. |
+
+**Not a bottleneck today**. The architecture would need rethinking at ~10,000 items (signal clone cost) or ~100 concurrent WebSocket clients (broadcast fan-out).
+
+## Rust Safety Assessment
+
+| Area | Verdict |
+|------|---------|
+| No `unsafe` | Correct — no `unsafe` blocks anywhere in the 3 crates. |
+| `unwrap()` usage | Present in IndexedDB operations (`serde_wasm_bindgen::to_value(&item).unwrap()`). These are infallible in practice (Item/List are always serializable) but a `panic!` in WASM aborts the app with no recovery. Consider `.expect("...")` with context. |
+| Error handling | Backend: proper `Result`/`anyhow` propagation. Frontend: `DbService` swallows errors silently (`let _ = db.transaction(...)`) — failures are logged but not surfaced to the user. |
+| Type safety | `Mutation` enum enforces exhaustive matching across all 3 crates. Adding a variant is a compile-time breaking change — good. |
+| `Clone` cost | `Mutation`, `Item`, `List` all derive `Clone`. Mutations are cloned at broadcast and sync boundaries. Acceptable but means every mutation allocates. |
 
 ## Conflict Resolution Assessment
 
-**Stated strategy**: Last-Write-Wins using `updated_at` timestamps.
+**Strategy**: Last-Write-Wins (LWW) using `updated_at` millisecond timestamps.
 
-**Actual behavior**: "Last mutation processed by backend wins." No timestamp comparison occurs anywhere. The `apply_to_*` methods regenerate timestamps on every application. The initial fetch merge silently keeps local versions. This is deterministic in the single-server case but is NOT timestamp-based LWW.
+**What's implemented**:
+- Update mutations carry `updated_at` from the originating client
+- `apply_to_items`/`apply_to_lists` copy mutation timestamp onto the entity
+- Initial sync uses `merge_items_lww`/`merge_lists_lww` (server-newer wins, ties keep local)
+- Live sync uses `item_mutation_wins_lww`/`list_mutation_wins_lww` (server-older skipped)
 
-**What works well**:
-- Add operations: idempotent via existence check (`INSERT OR IGNORE` backend, `vec.any()` frontend)
-- Delete operations: tombstones in `deleted_lists` table prevent resurrection
-- Dependency ordering: `Mutation::sort_by_dependency()` ensures lists sync before items
+**Known limitations**:
+- Clock skew between devices can cause incorrect ordering. No logical clocks (Lamport/vector).
+- Concurrent edits to different fields of the same item are not merged — last full mutation wins, potentially losing a concurrent title change when a completion change arrives.
+- No conflict notification to the user.
 
-## Unfinished Evolution
+**Verdict**: Adequate for single-user-multi-device. Insufficient for multi-user collaboration without additional work (per-field CRDTs or operational transform).
 
-1. **Capability auth**: Complete backend, partial frontend, zero enforcement. Either ship or remove.
-2. **`create_list()` / `delete_list()` bypass `apply_unified_mutation()`**: The unification refactor didn't fully reach these paths.
-3. **Initial sync merge**: "Keep local version" is a placeholder, not a strategy.
+## Offline-First Assessment
+
+| Capability | Status |
+|-----------|--------|
+| App loads offline | Works — service worker caches shell + assets |
+| Item CRUD offline | Works — mutations update signals + IndexedDB |
+| List CRUD offline | Works — individual list persistence via `AddList`/`UpdateList`/`DeleteList` |
+| Pending mutations survive reload | Works — IndexedDB `pending_mutations` store |
+| Sync on reconnect | Works — 5s periodic HTTP fallback |
+| Immediate catch-up on reconnect | Missing — no HTTP sync triggered on WS reconnect |
 
 ## Maturity Assessment
 
-| Dimension | Rating |
-|-----------|--------|
-| Architectural maturity | Late prototype / early beta |
-| Single-device reliability | Reliable |
-| Multi-device reliability | Unreliable (no real conflict resolution) |
-| Sync robustness | 4/10 |
-| Code quality | Good for velocity. Clean module boundaries. Shared crate was the right call. |
-| Stability trend | Improving (Dec 19 refactors reduced complexity significantly) |
-
-## Recommended Priorities
-
-### 30 Days — Hardening
-
-- Implement actual LWW (carry mutation timestamps, compare in apply methods)
-- Fix list persistence to IndexedDB
-- Fix SortableJS position calculation (filter by current list)
-- Fix server mutation dedup HashMap bug
-- Enable SQLite `PRAGMA foreign_keys = ON`
-- Route `create_list()`/`delete_list()` through `apply_unified_mutation()`
-- Delete dead code and stale planning documents
-
-### 60 Days — Completion
-
-- Decide on capability auth: enforce or revert
-- Implement CORS configuration properly
-- Move `WsMessage` to shared crate
-- Add exponential backoff to WebSocket reconnection
-- Add frontend tests (currently zero)
-- Fix deployment path mismatches
-
-### 90 Days — Production Readiness
-
-- Structured logging and metrics endpoint
-- WS reconnect triggers immediate HTTP sync
-- Position rebalancing for fractional precision
-- Load test broadcast channel
-- Implement proper CI/CD pipeline
-- Security audit of capability token system
+| Dimension | Rating | Change from Prior Audit |
+|-----------|--------|------------------------|
+| Architectural maturity | Early beta | Improved (was: late prototype) |
+| Single-device reliability | Reliable | Unchanged |
+| Multi-device reliability | Functional with caveats | Improved (was: unreliable) |
+| Sync robustness | 6/10 | Improved (was: 4/10) |
+| Code quality | Good | Improved (dead code removed, tests added) |
+| Test coverage | 58 tests | Improved (was: ~20) |
+| Production readiness | Not ready | CORS + auth blockers remain |
 
 ## What to Protect
 
-1. **Unified `Mutation` enum** in shared crate — best architectural decision in the repo
-2. **Dependency sorting** (`sort_by_dependency`) — correct, well-tested
-3. **Dual-channel sync** (WS + HTTP fallback) — good design, needs edge case work
-4. **Integration tests** in `sync_integration_test.rs` — caught real bugs
+1. **Unified `Mutation` enum** — shared across all 3 crates, well-tested
+2. **`Mutation::sort_by_dependency()`** — correct dependency ordering
+3. **Dual-channel sync** (WS primary, HTTP fallback)
+4. **LWW helpers** in shared crate — `merge_*_lww`, `*_mutation_wins_lww`
+5. **Integration tests** in `sync_integration_test.rs`
+6. **Actor pattern** in `DbService` and `SyncService`

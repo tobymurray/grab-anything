@@ -251,6 +251,7 @@ paths:
                     - type: ItemUpdateTitle
                       id: "550e8400-e29b-41d4-a716-446655440000"
                       title: "Buy organic milk"
+                      updated_at: 1703001601000
                   last_sync_timestamp: 1703001500000
                   device_id: "frontend-abc123"
       responses:
@@ -268,6 +269,7 @@ paths:
                       - type: ItemSetComplete
                         id: "550e8400-e29b-41d4-a716-446655440000"
                         completed: true
+                        updated_at: 1703001700000
                     timestamp: 1703001700000
         '500':
           $ref: '#/components/responses/DatabaseError'
@@ -286,7 +288,6 @@ paths:
 
         **Message Types:**
         - `UnifiedMutation`: Mutation with metadata (timestamp, device_id, sequence)
-        - `Sync`: Request sync with timestamp
         - `Ping`: Connection health check
         - `Pong`: Response to ping
 
@@ -552,6 +553,7 @@ components:
         - type
         - id
         - name
+        - updated_at
       properties:
         type:
           type: string
@@ -562,6 +564,11 @@ components:
         name:
           type: string
           example: Updated List Name
+        updated_at:
+          type: integer
+          format: int64
+          description: Timestamp for LWW conflict resolution (milliseconds since Unix epoch)
+          example: 1703001700000
 
     ListUpdatePosition:
       type: object
@@ -570,6 +577,7 @@ components:
         - type
         - id
         - position
+        - updated_at
       properties:
         type:
           type: string
@@ -581,6 +589,11 @@ components:
           type: number
           format: double
           example: 1.5
+        updated_at:
+          type: integer
+          format: int64
+          description: Timestamp for LWW conflict resolution (milliseconds since Unix epoch)
+          example: 1703001700000
 
     ListDelete:
       type: object
@@ -616,6 +629,7 @@ components:
         - type
         - id
         - title
+        - updated_at
       properties:
         type:
           type: string
@@ -626,6 +640,11 @@ components:
         title:
           type: string
           example: Updated item title
+        updated_at:
+          type: integer
+          format: int64
+          description: Timestamp for LWW conflict resolution (milliseconds since Unix epoch)
+          example: 1703001700000
 
     ItemSetComplete:
       type: object
@@ -634,6 +653,7 @@ components:
         - type
         - id
         - completed
+        - updated_at
       properties:
         type:
           type: string
@@ -643,6 +663,11 @@ components:
           format: uuid
         completed:
           type: boolean
+        updated_at:
+          type: integer
+          format: int64
+          description: Timestamp for LWW conflict resolution (milliseconds since Unix epoch)
+          example: 1703001700000
 
     ItemUpdatePosition:
       type: object
@@ -651,6 +676,7 @@ components:
         - type
         - id
         - position
+        - updated_at
       properties:
         type:
           type: string
@@ -662,6 +688,11 @@ components:
           type: number
           format: double
           example: 2.5
+        updated_at:
+          type: integer
+          format: int64
+          description: Timestamp for LWW conflict resolution (milliseconds since Unix epoch)
+          example: 1703001700000
 
     ItemDelete:
       type: object
@@ -748,14 +779,12 @@ components:
       description: WebSocket message types
       oneOf:
         - $ref: '#/components/schemas/WsUnifiedMutation'
-        - $ref: '#/components/schemas/WsSync'
         - $ref: '#/components/schemas/WsPing'
         - $ref: '#/components/schemas/WsPong'
       discriminator:
         propertyName: type
         mapping:
           UnifiedMutation: '#/components/schemas/WsUnifiedMutation'
-          Sync: '#/components/schemas/WsSync'
           Ping: '#/components/schemas/WsPing'
           Pong: '#/components/schemas/WsPong'
 
@@ -788,21 +817,6 @@ components:
           format: int64
           description: Monotonically increasing sequence number
           example: 42
-
-    WsSync:
-      type: object
-      description: Request to sync with a specific timestamp
-      required:
-        - type
-        - timestamp
-      properties:
-        type:
-          type: string
-          enum: [Sync]
-        timestamp:
-          type: integer
-          format: int64
-          example: 1703001600000
 
     WsPing:
       type: object

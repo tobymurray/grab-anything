@@ -45,7 +45,7 @@ Content-Type: application/json
 }
 ```
 
-Creates a new item. If no lists exist, creates a default list first.
+Creates a new item in the default list. If no lists exist, creates one on-demand.
 
 #### Update Item
 ```http
@@ -65,6 +65,8 @@ All fields are optional. Only provided fields will be updated.
 ```http
 DELETE /api/items/{id}
 ```
+
+Returns `204 No Content` on success.
 
 ---
 
@@ -118,7 +120,7 @@ Content-Type: application/json
 1. Client sends pending mutations + last sync timestamp
 2. Server applies client mutations (with automatic dependency ordering)
 3. Server returns all mutations since last sync timestamp
-4. Client applies server mutations
+4. Client applies server mutations with LWW timestamp comparison
 
 ---
 
@@ -140,7 +142,7 @@ Only works when **no tokens exist** for the list (bootstrap case). Returns a tok
 
 #### Create Token (authenticated)
 ```http
-POST /api/lists/{list_id}/tokens/authenticated?token={existing_write_token}
+POST /api/lists/{list_id}/tokens/authorized?token={existing_write_token}
 Content-Type: application/json
 
 {
@@ -154,17 +156,17 @@ Requires an existing write token for the list.
 
 #### Get Token Info
 ```http
-GET /api/lists/{list_id}/tokens/info?token={token}
+GET /api/tokens/info?token={token}
 ```
 
 Returns permission level and metadata for the given token.
 
 #### Revoke Token
 ```http
-DELETE /api/lists/{list_id}/tokens?token={token_to_revoke}&auth_token={write_token}
+DELETE /api/tokens/revoke?token={token_to_revoke}
 ```
 
-Requires a write token. Revokes the specified token.
+Requires write permission on the token being revoked.
 
 ---
 
@@ -211,8 +213,8 @@ All 9 mutations are **idempotent** (safe to apply multiple times).
 | Type | Payload |
 |------|---------|
 | `ListAdd` | `{ list: List }` |
-| `ListUpdateName` | `{ id, name }` |
-| `ListUpdatePosition` | `{ id, position }` |
+| `ListUpdateName` | `{ id, name, updated_at }` |
+| `ListUpdatePosition` | `{ id, position, updated_at }` |
 | `ListDelete` | `Uuid` |
 
 ### Item Mutations
@@ -220,10 +222,12 @@ All 9 mutations are **idempotent** (safe to apply multiple times).
 | Type | Payload |
 |------|---------|
 | `ItemAdd` | `{ item: Item }` |
-| `ItemUpdateTitle` | `{ id, title }` |
-| `ItemSetComplete` | `{ id, completed }` |
-| `ItemUpdatePosition` | `{ id, position }` |
+| `ItemUpdateTitle` | `{ id, title, updated_at }` |
+| `ItemSetComplete` | `{ id, completed, updated_at }` |
+| `ItemUpdatePosition` | `{ id, position, updated_at }` |
 | `ItemDelete` | `Uuid` |
+
+All update mutations carry an `updated_at` timestamp (milliseconds since Unix epoch) used for Last-Write-Wins conflict resolution.
 
 ### Dependency Ordering
 
@@ -237,12 +241,28 @@ Mutations are automatically sorted before application:
 
 ---
 
+## IndexedDB Schema (Frontend)
+
+Version 5, four object stores:
+
+| Store | Key Path | Purpose |
+|-------|----------|---------|
+| `store` | `id` | Item objects |
+| `lists` | `id` | List objects |
+| `pending_mutations` | manual (`"pending"`) | Queued mutations for offline support |
+| `tokens` | `list_id` | Capability tokens for list access |
+
+Items and lists are individually persisted on every mutation (add, update, delete). Pending mutations are saved as a single array under the key `"pending"` and cleared after successful sync.
+
+---
+
 ## Error Handling
 
 | Status | Meaning |
 |--------|---------|
 | `200` | Success |
-| `400` | Bad request (invalid input) |
+| `204` | Success (no content, e.g. DELETE) |
+| `400` | Bad request (invalid input, FK violation) |
 | `401` | Unauthorized (token endpoints only) |
 | `404` | Not found |
 | `500` | Internal server error |
