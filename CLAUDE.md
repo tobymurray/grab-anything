@@ -109,7 +109,7 @@ pub enum Mutation {
 - Client connects to `ws://backend/api/ws`
 - Sends mutations immediately when user makes changes
 - Receives mutations from other clients via broadcast
-- Auto-reconnects every 2 seconds on disconnect (no backoff)
+- Auto-reconnects with exponential backoff (1s→30s cap), resets on success
 
 **Fallback: HTTP** (periodic polling)
 - POST `/api/sync` with pending mutations + `last_sync_timestamp`
@@ -275,7 +275,7 @@ ws.send_mutation(mutation)
 Backend: handlers.rs::process_unified_mutation()
     ├─ Apply to SQLite (via db.apply_mutation())
     ├─ Log to mutations table
-    └─ Broadcast via tokio::broadcast::channel (buffer: 100)
+    └─ Broadcast via tokio::broadcast::channel (buffer: 1000)
         ↓
 All connected WebSocket clients receive mutation
     ↓
@@ -298,7 +298,7 @@ pub struct AppState {
 3. App() creates ItemStore
 4. ItemStore::new():
    a. Load items + lists from IndexedDB → instant UI render
-   b. Connect WebSocket → spawns reconnection task (2s interval)
+   b. Connect WebSocket → spawns reconnection task (exponential backoff)
    c. Fetch from backend, merge with local state
    d. Start periodic sync task (5s interval)
 5. UI interactive, all systems running
@@ -410,7 +410,7 @@ Tests cover deduplication, offline mutation pipeline, IndexedDB request variants
 See [AUDIT.md](./AUDIT.md) for the complete risk assessment. Key open issues:
 
 - CORS config ignored (always allows Any) — Phase 5.1
-- WebSocket reconnect uses fixed 2s delay, no backoff — Phase 5.2
-- No HTTP sync triggered on WebSocket reconnect — Phase 5.3
-- Broadcast channel buffer is 100; lagged clients silently lose mutations — Phase 5.4
+- ~~WebSocket reconnect uses fixed 2s delay, no backoff~~ — Fixed (Phase 5.2): exponential backoff 1s→30s cap
+- ~~No HTTP sync triggered on WebSocket reconnect~~ — Fixed (Phase 5.3): immediate HTTP sync on reconnect
+- ~~Broadcast channel buffer is 100; lagged clients silently lose mutations~~ — Fixed (Phase 5.4): buffer 1000, ResyncRequired on overflow
 - Capability token system built but not enforced on data endpoints — Phase 6

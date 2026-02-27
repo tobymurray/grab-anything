@@ -12,6 +12,10 @@
 
 A capability-based token system exists but is **not currently enforced** on data endpoints. All CRUD, sync, and WebSocket endpoints are accessible without authentication. Token management endpoints are available for future enforcement.
 
+### Request Tracing
+
+Every request receives an `X-Request-Id` header (UUID v4) for correlation. The ID is propagated to the response and included in structured log spans.
+
 ---
 
 ## REST API Endpoints
@@ -22,7 +26,7 @@ A capability-based token system exists but is **not currently enforced** on data
 GET /health
 ```
 
-Returns "OK" if server is running.
+Returns `"OK"` if server is running.
 
 ---
 
@@ -77,6 +81,8 @@ Returns `204 No Content` on success.
 GET /api/lists
 ```
 
+Returns all lists ordered by position.
+
 #### Create List
 ```http
 POST /api/lists
@@ -117,10 +123,12 @@ Content-Type: application/json
 ```
 
 **Flow:**
-1. Client sends pending mutations + last sync timestamp
+1. Client sends pending mutations + last sync timestamp + device_id
 2. Server applies client mutations (with automatic dependency ordering)
-3. Server returns all mutations since last sync timestamp
+3. Server returns all mutations since last sync timestamp (excluding those from same device_id)
 4. Client applies server mutations with LWW timestamp comparison
+
+The `device_id` is a stable per-browser identifier stored in `localStorage`. It prevents a device from receiving its own mutations back during sync.
 
 ---
 
@@ -196,6 +204,16 @@ No authentication required. Real-time bidirectional mutation sync.
 }
 ```
 
+#### ResyncRequired (server → client)
+```json
+{
+  "type": "ResyncRequired",
+  "missed": 5
+}
+```
+
+Sent when the broadcast channel overflows and the client has fallen behind. The `missed` field indicates how many mutations were lost. On receipt, the client triggers an immediate HTTP sync to catch up.
+
 #### Ping/Pong
 ```json
 {"type": "Ping"}
@@ -268,3 +286,21 @@ Items and lists are individually persisted on every mutation (add, update, delet
 | `500` | Internal server error |
 
 Errors are returned as plain text.
+
+---
+
+## Sync Error Classification
+
+The frontend classifies sync errors for retry logic:
+
+| Error Type | Retriable | Examples |
+|------------|-----------|----------|
+| `Network` | Yes | Connection refused, DNS failure |
+| `ServerError` | Yes | 500, 502, 503 |
+| `ClientError` (408, 429) | Yes | Timeout, rate limited |
+| `ClientError` (other) | No | 400 Bad Request |
+| `ForeignKeyViolation` | No | Item references nonexistent list |
+| `TokenAuthenticationFailed` | No | Invalid or revoked token |
+| `SerializationError` | No | Malformed JSON |
+
+Non-retriable mutations are moved to a `failed_mutations` signal and removed from the pending queue.
