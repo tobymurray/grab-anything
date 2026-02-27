@@ -1,6 +1,7 @@
 use futures::{StreamExt, channel::mpsc};
 use indexed_db::{Database, Error as DbError, Factory};
-use leptos::{logging::debug_log, task::spawn_local};
+use crate::log_debug;
+use leptos::task::spawn_local;
 use serde_wasm_bindgen;
 use shared::{Item, List, Mutation};
 use uuid::Uuid;
@@ -57,51 +58,51 @@ impl DbService {
         let (tx, mut rx) = mpsc::unbounded::<DbRequest>();
 
         spawn_local(async move {
-            debug_log!("🔧 Opening IndexedDB...");
+            log_debug!("🔧 Opening IndexedDB...");
 
             let factory = Factory::<()>::get().unwrap();
 
             // Bump version to 5 to add tokens object store
             let db: Database<()> = factory
                 .open("database", 5, |evt| async move {
-                    debug_log!("🔨 Database upgrade triggered (old version: {})", evt.old_version());
+                    log_debug!("🔨 Database upgrade triggered (old version: {})", evt.old_version());
                     let db = evt.database();
 
                     // Delete old store if it exists
                     if evt.old_version() > 0 && evt.old_version() < 3 {
-                        debug_log!("🗑️  Deleting old object store");
+                        log_debug!("🗑️  Deleting old object store");
                         if db.object_store_names().iter().any(|name| name == "store") {
                             let _ = db.delete_object_store("store");
-                            debug_log!("✅ Old store deleted");
+                            log_debug!("✅ Old store deleted");
                         }
                     }
 
                     // Create items store if it doesn't exist
                     if !db.object_store_names().iter().any(|name| name == "store") {
-                        debug_log!("✨ Creating items store with 'id' key path");
+                        log_debug!("✨ Creating items store with 'id' key path");
                         db.build_object_store("store").key_path("id").create()?;
-                        debug_log!("✅ Items store created");
+                        log_debug!("✅ Items store created");
                     }
 
                     // Create pending mutations store if it doesn't exist
                     if !db.object_store_names().iter().any(|name| name == "pending_mutations") {
-                        debug_log!("✨ Creating pending_mutations store");
+                        log_debug!("✨ Creating pending_mutations store");
                         db.build_object_store("pending_mutations").create()?;
-                        debug_log!("✅ Pending mutations store created");
+                        log_debug!("✅ Pending mutations store created");
                     }
 
                     // Create lists store if it doesn't exist
                     if !db.object_store_names().iter().any(|name| name == "lists") {
-                        debug_log!("✨ Creating lists store with 'id' key path");
+                        log_debug!("✨ Creating lists store with 'id' key path");
                         db.build_object_store("lists").key_path("id").create()?;
-                        debug_log!("✅ Lists store created");
+                        log_debug!("✅ Lists store created");
                     }
 
                     // Create tokens store if it doesn't exist (version 5+)
                     if !db.object_store_names().iter().any(|name| name == "tokens") {
-                        debug_log!("✨ Creating tokens store with 'list_id' key path");
+                        log_debug!("✨ Creating tokens store with 'list_id' key path");
                         db.build_object_store("tokens").key_path("list_id").create()?;
-                        debug_log!("✅ Tokens store created");
+                        log_debug!("✅ Tokens store created");
                     }
 
                     Ok::<(), DbError<()>>(())
@@ -109,39 +110,39 @@ impl DbService {
                 .await
                 .unwrap();
 
-            debug_log!("✅ DB opened successfully");
+            log_debug!("✅ DB opened successfully");
 
             while let Some(req) = rx.next().await {
                 match req {
                     DbRequest::Add(item) => {
-                        debug_log!("💾 Adding item: {:?} ({})", item.id, item.title);
+                        log_debug!("💾 Adding item: {:?} ({})", item.id, item.title);
                         let _ = db
                             .transaction(&["store"])
                             .rw()
                             .run(|tx| async move {
                                 let js_val = serde_wasm_bindgen::to_value(&item).unwrap();
-                                debug_log!("📝 Serialized item for storage");
+                                log_debug!("📝 Serialized item for storage");
                                 tx.object_store("store")?.add(&js_val).await?;
-                                debug_log!("✅ Item added to IndexedDB");
+                                log_debug!("✅ Item added to IndexedDB");
                                 Ok::<(), DbError<()>>(())
                             })
                             .await;
                     }
                     DbRequest::Update(item) => {
-                        debug_log!("📝 Updating item: {:?} ({})", item.id, item.title);
+                        log_debug!("📝 Updating item: {:?} ({})", item.id, item.title);
                         let _ = db
                             .transaction(&["store"])
                             .rw()
                             .run(|tx| async move {
                                 let js_val = serde_wasm_bindgen::to_value(&item).unwrap();
                                 tx.object_store("store")?.put(&js_val).await?;
-                                debug_log!("✅ Item updated in IndexedDB");
+                                log_debug!("✅ Item updated in IndexedDB");
                                 Ok::<(), DbError<()>>(())
                             })
                             .await;
                     }
                     DbRequest::Delete(id) => {
-                        debug_log!("🗑️  Deleting item: {:?}", id);
+                        log_debug!("🗑️  Deleting item: {:?}", id);
                         let _ = db
                             .transaction(&["store"])
                             .rw()
@@ -149,7 +150,7 @@ impl DbService {
                                 tx.object_store("store")?
                                     .delete(&JsValue::from_str(&id.to_string()))
                                     .await?;
-                                debug_log!("✅ Item deleted from IndexedDB");
+                                log_debug!("✅ Item deleted from IndexedDB");
                                 Ok::<(), DbError<()>>(())
                             })
                             .await;
@@ -158,29 +159,29 @@ impl DbService {
                         let _ = db
                             .transaction(&["store"])
                             .run(|tx| async move {
-                                debug_log!("📖 Loading all items from IndexedDB...");
+                                log_debug!("📖 Loading all items from IndexedDB...");
 
                                 let entries = tx.object_store("store")?.get_all(None).await.unwrap_or_default();
 
-                                debug_log!("📦 Raw entries count: {}", entries.len());
+                                log_debug!("📦 Raw entries count: {}", entries.len());
 
                                 let items: Vec<Item> = entries
                                     .into_iter()
                                     .filter_map(|v| match serde_wasm_bindgen::from_value::<Item>(v.clone()) {
                                         Ok(item) => {
-                                            debug_log!("✅ Loaded: {} (pos: {})", item.title, item.position);
+                                            log_debug!("✅ Loaded: {} (pos: {})", item.title, item.position);
                                             Some(item)
                                         }
                                         Err(e) => {
-                                            debug_log!("❌ Failed to deserialize: {:?}", e);
-                                            debug_log!("Failed value:");
-                                            debug_log!("{:?}", v);
+                                            log_debug!("❌ Failed to deserialize: {:?}", e);
+                                            log_debug!("Failed value:");
+                                            log_debug!("{:?}", v);
                                             None
                                         }
                                     })
                                     .collect();
 
-                                debug_log!("📊 Total items successfully loaded: {}", items.len());
+                                log_debug!("📊 Total items successfully loaded: {}", items.len());
 
                                 let _ = resp_tx.unbounded_send(items);
                                 Ok::<(), DbError<()>>(())
@@ -188,7 +189,7 @@ impl DbService {
                             .await;
                     }
                     DbRequest::SavePendingMutations(mutations) => {
-                        debug_log!("💾 Saving {} pending mutations to IndexedDB", mutations.len());
+                        log_debug!("💾 Saving {} pending mutations to IndexedDB", mutations.len());
                         let _ = db
                             .transaction(&["pending_mutations"])
                             .rw()
@@ -197,7 +198,7 @@ impl DbService {
                                 tx.object_store("pending_mutations")?
                                     .put_kv(&JsValue::from_str("pending"), &js_val)
                                     .await?;
-                                debug_log!("✅ Pending mutations saved");
+                                log_debug!("✅ Pending mutations saved");
                                 Ok::<(), DbError<()>>(())
                             })
                             .await;
@@ -206,7 +207,7 @@ impl DbService {
                         let _ = db
                             .transaction(&["pending_mutations"])
                             .run(|tx| async move {
-                                debug_log!("📖 Loading pending mutations from IndexedDB...");
+                                log_debug!("📖 Loading pending mutations from IndexedDB...");
 
                                 let result = tx
                                     .object_store("pending_mutations")?
@@ -218,21 +219,21 @@ impl DbService {
                                         // Try loading as unified Mutation first
                                         match serde_wasm_bindgen::from_value::<Vec<Mutation>>(js_val.clone()) {
                                             Ok(m) => {
-                                                debug_log!("📦 Loaded {} pending mutations (unified format)", m.len());
+                                                log_debug!("📦 Loaded {} pending mutations (unified format)", m.len());
                                                 m
                                             }
                                             Err(e) => {
-                                                debug_log!("❌ Failed to deserialize pending mutations: {:?}", e);
+                                                log_debug!("❌ Failed to deserialize pending mutations: {:?}", e);
                                                 Vec::new()
                                             }
                                         }
                                     }
                                     Ok(None) => {
-                                        debug_log!("ℹ️  No pending mutations found");
+                                        log_debug!("ℹ️  No pending mutations found");
                                         Vec::new()
                                     }
                                     Err(e) => {
-                                        debug_log!("❌ Error loading pending mutations: {:?}", e);
+                                        log_debug!("❌ Error loading pending mutations: {:?}", e);
                                         Vec::new()
                                     }
                                 };
@@ -243,7 +244,7 @@ impl DbService {
                             .await;
                     }
                     DbRequest::ClearPendingMutations => {
-                        debug_log!("🗑️  Clearing pending mutations from IndexedDB");
+                        log_debug!("🗑️  Clearing pending mutations from IndexedDB");
                         let _ = db
                             .transaction(&["pending_mutations"])
                             .rw()
@@ -251,39 +252,39 @@ impl DbService {
                                 tx.object_store("pending_mutations")?
                                     .delete(&JsValue::from_str("pending"))
                                     .await?;
-                                debug_log!("✅ Pending mutations cleared");
+                                log_debug!("✅ Pending mutations cleared");
                                 Ok::<(), DbError<()>>(())
                             })
                             .await;
                     }
                     DbRequest::AddList(list) => {
-                        debug_log!("💾 Adding list: {:?} ({})", list.id, list.name);
+                        log_debug!("💾 Adding list: {:?} ({})", list.id, list.name);
                         let _ = db
                             .transaction(&["lists"])
                             .rw()
                             .run(|tx| async move {
                                 let js_val = serde_wasm_bindgen::to_value(&list).unwrap();
                                 tx.object_store("lists")?.put(&js_val).await?;
-                                debug_log!("✅ List added to IndexedDB");
+                                log_debug!("✅ List added to IndexedDB");
                                 Ok::<(), DbError<()>>(())
                             })
                             .await;
                     }
                     DbRequest::UpdateList(list) => {
-                        debug_log!("📝 Updating list: {:?} ({})", list.id, list.name);
+                        log_debug!("📝 Updating list: {:?} ({})", list.id, list.name);
                         let _ = db
                             .transaction(&["lists"])
                             .rw()
                             .run(|tx| async move {
                                 let js_val = serde_wasm_bindgen::to_value(&list).unwrap();
                                 tx.object_store("lists")?.put(&js_val).await?;
-                                debug_log!("✅ List updated in IndexedDB");
+                                log_debug!("✅ List updated in IndexedDB");
                                 Ok::<(), DbError<()>>(())
                             })
                             .await;
                     }
                     DbRequest::DeleteList(id) => {
-                        debug_log!("🗑️  Deleting list: {:?}", id);
+                        log_debug!("🗑️  Deleting list: {:?}", id);
                         let _ = db
                             .transaction(&["lists"])
                             .rw()
@@ -291,13 +292,13 @@ impl DbService {
                                 tx.object_store("lists")?
                                     .delete(&JsValue::from_str(&id.to_string()))
                                     .await?;
-                                debug_log!("✅ List deleted from IndexedDB");
+                                log_debug!("✅ List deleted from IndexedDB");
                                 Ok::<(), DbError<()>>(())
                             })
                             .await;
                     }
                     DbRequest::SaveLists(lists) => {
-                        debug_log!("💾 Saving {} lists to IndexedDB", lists.len());
+                        log_debug!("💾 Saving {} lists to IndexedDB", lists.len());
                         let _ = db
                             .transaction(&["lists"])
                             .rw()
@@ -310,54 +311,54 @@ impl DbService {
                                     let js_val = serde_wasm_bindgen::to_value(&list).unwrap();
                                     tx.object_store("lists")?.add(&js_val).await?;
                                 }
-                                debug_log!("✅ Lists saved to IndexedDB");
+                                log_debug!("✅ Lists saved to IndexedDB");
                                 Ok::<(), DbError<()>>(())
                             })
                             .await;
                     }
                     DbRequest::LoadLists(resp_tx) => {
-                        debug_log!("🔍 LoadLists request received");
+                        log_debug!("🔍 LoadLists request received");
                         match db
                             .transaction(&["lists"])
                             .run(|tx| async move {
-                                debug_log!("📖 Loading lists from IndexedDB...");
+                                log_debug!("📖 Loading lists from IndexedDB...");
 
                                 let entries = tx.object_store("lists")?.get_all(None).await.unwrap_or_default();
 
-                                debug_log!("📦 Raw list entries count: {}", entries.len());
+                                log_debug!("📦 Raw list entries count: {}", entries.len());
 
                                 let lists: Vec<List> = entries
                                     .into_iter()
                                     .filter_map(|v| match serde_wasm_bindgen::from_value::<List>(v.clone()) {
                                         Ok(list) => {
-                                            debug_log!("✅ Loaded list: {} (pos: {})", list.name, list.position);
+                                            log_debug!("✅ Loaded list: {} (pos: {})", list.name, list.position);
                                             Some(list)
                                         }
                                         Err(e) => {
-                                            debug_log!("❌ Failed to deserialize list: {:?}", e);
+                                            log_debug!("❌ Failed to deserialize list: {:?}", e);
                                             None
                                         }
                                     })
                                     .collect();
 
-                                debug_log!("📊 Total lists successfully loaded: {}", lists.len());
+                                log_debug!("📊 Total lists successfully loaded: {}", lists.len());
                                 Ok::<Vec<List>, DbError<()>>(lists)
                             })
                             .await
                         {
                             Ok(lists) => {
-                                debug_log!("✅ Sending {} lists to callback", lists.len());
+                                log_debug!("✅ Sending {} lists to callback", lists.len());
                                 let _ = resp_tx.unbounded_send(lists);
                             }
                             Err(e) => {
-                                debug_log!("❌ ERROR loading lists from IndexedDB: {:?}", e);
+                                log_debug!("❌ ERROR loading lists from IndexedDB: {:?}", e);
                                 // Send empty list so callback still fires
                                 let _ = resp_tx.unbounded_send(Vec::new());
                             }
                         }
                     }
                     DbRequest::SaveToken(stored_token) => {
-                        debug_log!(
+                        log_debug!(
                             "🔑 Saving token for list {} (permission: {})",
                             stored_token.list_id,
                             stored_token.permission
@@ -368,13 +369,13 @@ impl DbService {
                             .run(|tx| async move {
                                 let js_val = serde_wasm_bindgen::to_value(&stored_token).unwrap();
                                 tx.object_store("tokens")?.put(&js_val).await?;
-                                debug_log!("✅ Token saved");
+                                log_debug!("✅ Token saved");
                                 Ok::<(), DbError<()>>(())
                             })
                             .await;
                     }
                     DbRequest::LoadToken(list_id, resp_tx) => {
-                        debug_log!("🔍 Loading token for list {}", list_id);
+                        log_debug!("🔍 Loading token for list {}", list_id);
                         let list_id_str = list_id.to_string();
                         let list_id_clone = list_id;
                         match db
@@ -386,20 +387,20 @@ impl DbService {
                                 match result {
                                     Ok(Some(js_val)) => match serde_wasm_bindgen::from_value::<StoredToken>(js_val) {
                                         Ok(token) => {
-                                            debug_log!("✅ Token found for list {}", list_id_clone);
+                                            log_debug!("✅ Token found for list {}", list_id_clone);
                                             Ok(Some(token))
                                         }
                                         Err(e) => {
-                                            debug_log!("❌ Failed to deserialize token: {:?}", e);
+                                            log_debug!("❌ Failed to deserialize token: {:?}", e);
                                             Ok(None)
                                         }
                                     },
                                     Ok(None) => {
-                                        debug_log!("ℹ️  No token found for list {}", list_id_clone);
+                                        log_debug!("ℹ️  No token found for list {}", list_id_clone);
                                         Ok(None)
                                     }
                                     Err(e) => {
-                                        debug_log!("❌ Error loading token: {:?}", e);
+                                        log_debug!("❌ Error loading token: {:?}", e);
                                         Ok(None)
                                     }
                                 }
@@ -410,13 +411,13 @@ impl DbService {
                                 let _ = resp_tx.unbounded_send(token);
                             }
                             Err(e) => {
-                                debug_log!("❌ Transaction error: {:?}", e);
+                                log_debug!("❌ Transaction error: {:?}", e);
                                 let _ = resp_tx.unbounded_send(None);
                             }
                         }
                     }
                     DbRequest::DeleteToken(list_id) => {
-                        debug_log!("🗑️  Deleting token for list {}", list_id);
+                        log_debug!("🗑️  Deleting token for list {}", list_id);
                         let list_id_str = list_id.to_string();
                         let _ = db
                             .transaction(&["tokens"])
@@ -424,7 +425,7 @@ impl DbService {
                             .run(move |tx| async move {
                                 let key = JsValue::from_str(&list_id_str);
                                 tx.object_store("tokens")?.delete(&key).await?;
-                                debug_log!("✅ Token deleted");
+                                log_debug!("✅ Token deleted");
                                 Ok::<(), DbError<()>>(())
                             })
                             .await;

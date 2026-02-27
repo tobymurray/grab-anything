@@ -5,7 +5,7 @@ use crate::{
     sync_service::{SyncError, SyncService},
     ws_service::WebSocketService,
 };
-use leptos::logging::debug_log;
+use crate::log_debug;
 use leptos::prelude::*;
 use shared::{Item, List, Mutation};
 use uuid::Uuid;
@@ -51,7 +51,7 @@ impl ItemStore {
 
         // Get or create stable device_id for this client
         let device_id_str = device_id::get_or_create_device_id();
-        debug_log!("📱 Device ID: {}", device_id_str);
+        log_debug!("📱 Device ID: {}", device_id_str);
         let device_id = StoredValue::new(device_id_str);
 
         // Initialize sequence number
@@ -61,7 +61,7 @@ impl ItemStore {
         let ws = WebSocketService::new({
             let db = db_stored;
             move |mutation| {
-                debug_log!(
+                log_debug!(
                     "📥 Applying unified mutation from WebSocket: {:?}",
                     mutation.mutation_type()
                 );
@@ -82,7 +82,7 @@ impl ItemStore {
                     pending.retain(|m: &Mutation| !m.equals_for_dedup(&mutation));
                     let removed = original_len - pending.len();
                     if removed > 0 {
-                        debug_log!(
+                        log_debug!(
                             "✅ Removed {} mutation(s) from pending queue (confirmed by server)",
                             removed
                         );
@@ -152,7 +152,7 @@ impl ItemStore {
         // Load lists from IndexedDB first (for instant UI)
         db.load_lists({
             move |loaded_lists| {
-                debug_log!("📦 Loaded {} lists from IndexedDB", loaded_lists.len());
+                log_debug!("📦 Loaded {} lists from IndexedDB", loaded_lists.len());
 
                 if !loaded_lists.is_empty() {
                     lists.set(loaded_lists.clone());
@@ -172,12 +172,12 @@ impl ItemStore {
                     let api_url = crate::app_config::FrontendConfig::get().api_url;
 
                     spawn_local(async move {
-                        debug_log!("🔄 Fetching lists from backend...");
+                        log_debug!("🔄 Fetching lists from backend...");
 
                         // Fetch lists from backend
                         match Self::fetch_lists(api_url).await {
                             Ok(backend_lists) => {
-                                debug_log!("📋 Fetched {} lists from backend", backend_lists.len());
+                                log_debug!("📋 Fetched {} lists from backend", backend_lists.len());
 
                                 // Find lists that exist locally but not on backend
                                 let local_only_lists: Vec<List> = loaded_lists
@@ -191,7 +191,7 @@ impl ItemStore {
                                     .collect();
 
                                 if !local_only_lists.is_empty() {
-                                    debug_log!(
+                                    log_debug!(
                                         "📤 Found {} lists that need syncing to backend",
                                         local_only_lists.len()
                                     );
@@ -204,7 +204,7 @@ impl ItemStore {
 
                                 // Find default list from backend
                                 if let Some(default_list) = backend_lists.iter().find(|l| l.is_default) {
-                                    debug_log!("📋 Default list ID from backend: {}", default_list.id);
+                                    log_debug!("📋 Default list ID from backend: {}", default_list.id);
                                     current_list_id.set(default_list.id);
                                     Self::cache_default_list_id(default_list.id);
                                 }
@@ -223,7 +223,7 @@ impl ItemStore {
                                 });
                             }
                             Err(e) => {
-                                debug_log!("⚠️ Failed to fetch lists from backend: {}. Using local data.", e);
+                                log_debug!("⚠️ Failed to fetch lists from backend: {}. Using local data.", e);
                             }
                         }
                     });
@@ -235,31 +235,31 @@ impl ItemStore {
         db.load_all({
             let sync_enabled = config.enable_server_sync;
             move |loaded| {
-                debug_log!("📦 Loaded {} items from IndexedDB", loaded.len());
+                log_debug!("📦 Loaded {} items from IndexedDB", loaded.len());
 
                 // Only set items if we actually loaded something, or if this is truly the first load
                 if !loaded.is_empty() {
                     items.set(loaded);
                 } else {
-                    debug_log!("ℹ️  No items in IndexedDB, starting fresh");
+                    log_debug!("ℹ️  No items in IndexedDB, starting fresh");
                 }
 
                 // After loading from IndexedDB, fetch from server in background and merge
                 // This happens asynchronously without blocking the UI
                 // Only if sync is enabled
                 if sync_enabled.get_untracked() {
-                    debug_log!("🔄 Fetching from server (sync enabled)");
+                    log_debug!("🔄 Fetching from server (sync enabled)");
                     sync.fetch_all({
                         let items = items;
                         move |result| match result {
                             Ok(server_items) => {
-                                debug_log!("Received {} items from server", server_items.len());
+                                log_debug!("Received {} items from server", server_items.len());
                                 items.update(|local_items| {
                                     // LWW merge: server item wins if its updated_at is strictly later,
                                     // otherwise keep the local version (includes offline edits).
                                     let before = local_items.len();
                                     *local_items = shared::merge_items_lww(std::mem::take(local_items), server_items);
-                                    debug_log!(
+                                    log_debug!(
                                         "Merged server data (LWW): {} items total ({} were local)",
                                         local_items.len(),
                                         before
@@ -267,7 +267,7 @@ impl ItemStore {
                                 });
                             }
                             Err(e) => {
-                                debug_log!(
+                                log_debug!(
                                     "⚠️ Failed to fetch items from server: {} (retriable: {})",
                                     e,
                                     e.is_retriable()
@@ -277,7 +277,7 @@ impl ItemStore {
                         }
                     });
                 } else {
-                    debug_log!("⏸️  Server sync disabled, skipping initial fetch");
+                    log_debug!("⏸️  Server sync disabled, skipping initial fetch");
                 }
             }
         });
@@ -287,13 +287,13 @@ impl ItemStore {
             let _db = db_stored;
             move |mutations| {
                 if !mutations.is_empty() {
-                    debug_log!(
+                    log_debug!(
                         "📦 Restored {} pending mutations from previous session",
                         mutations.len()
                     );
                     pending_mutations.set(mutations);
                 } else {
-                    debug_log!("ℹ️  No pending mutations to restore");
+                    log_debug!("ℹ️  No pending mutations to restore");
                 }
             }
         });
@@ -323,7 +323,7 @@ impl ItemStore {
     /// - Everything works offline
     /// - IndexedDB is source of truth
     pub fn apply_unified_mutation(&self, mutation: Mutation) {
-        debug_log!("🔧 Applying unified mutation: {:?}", mutation.mutation_type());
+        log_debug!("🔧 Applying unified mutation: {:?}", mutation.mutation_type());
 
         // STEP 1: Apply to local state IMMEDIATELY (local-first principle)
         // UI updates instantly without waiting for network
@@ -355,7 +355,7 @@ impl ItemStore {
                 }
                 // Item mutations - persist to IndexedDB
                 Mutation::ItemAdd(item) => {
-                    debug_log!("💾 Adding to DB: {}", item.title);
+                    log_debug!("💾 Adding to DB: {}", item.title);
                     db.add(item.clone());
                 }
                 Mutation::ItemUpdateTitle { id, .. }
@@ -365,12 +365,12 @@ impl ItemStore {
                         .items
                         .with_untracked(|items| items.iter().find(|i| i.id == *id).cloned())
                     {
-                        debug_log!("📝 Updating in DB: {}", item.title);
+                        log_debug!("📝 Updating in DB: {}", item.title);
                         db.update(item);
                     }
                 }
                 Mutation::ItemDelete(id) => {
-                    debug_log!("🗑️  Deleting from DB: {:?}", id);
+                    log_debug!("🗑️  Deleting from DB: {:?}", id);
                     db.delete(*id);
                 }
             }
@@ -385,7 +385,7 @@ impl ItemStore {
             // Add new mutation to queue
             pending.push(mutation.clone());
 
-            debug_log!("📝 Queued mutation (pending: {})", pending.len());
+            log_debug!("📝 Queued mutation (pending: {})", pending.len());
 
             // Persist queue to IndexedDB (survive browser reload)
             self.db.with_value(|db| {
@@ -408,9 +408,9 @@ impl ItemStore {
                 self.ws.send_mutation(mutation, timestamp, device_id.clone(), seq);
             });
 
-            debug_log!("📤 Sent mutation via WebSocket (seq: {})", seq);
+            log_debug!("📤 Sent mutation via WebSocket (seq: {})", seq);
         } else {
-            debug_log!(
+            log_debug!(
                 "⚠️  WebSocket disconnected - mutation queued for HTTP sync (pending: {})",
                 self.pending_mutations.with_untracked(|p| p.len())
             );
@@ -423,7 +423,7 @@ impl ItemStore {
             return;
         }
 
-        debug_log!("🔄 Received {} mutations from server", mutations.len());
+        log_debug!("🔄 Received {} mutations from server", mutations.len());
 
         // Separate list and item mutations
         let mut list_mutations = Vec::new();
@@ -457,14 +457,14 @@ impl ItemStore {
                 _ => None,
             };
             if !shared::list_mutation_wins_lww(&mutation, local_updated_at) {
-                debug_log!(
+                log_debug!(
                     "⏭️  Skipping stale server list mutation (local is newer): {}",
                     mutation.mutation_type()
                 );
                 continue;
             }
 
-            debug_log!("  Applying list mutation: {:?}", mutation);
+            log_debug!("  Applying list mutation: {:?}", mutation);
             self.lists.update(|lists| {
                 mutation.apply_to_lists(lists);
             });
@@ -475,7 +475,7 @@ impl ItemStore {
         let existing_ids: Vec<uuid::Uuid> = self.items.with_untracked(|items| items.iter().map(|i| i.id).collect());
         let deduped = shared::dedup_item_mutations(item_mutations, &existing_ids);
 
-        debug_log!("  Applying {} unique item mutations", deduped.len());
+        log_debug!("  Applying {} unique item mutations", deduped.len());
 
         // Apply the deduplicated item mutations (LWW-guarded for update variants)
         for mutation in deduped {
@@ -489,14 +489,14 @@ impl ItemStore {
                 _ => None,
             };
             if !shared::item_mutation_wins_lww(&mutation, local_updated_at) {
-                debug_log!(
+                log_debug!(
                     "⏭️  Skipping stale server item mutation (local is newer): {}",
                     mutation.mutation_type()
                 );
                 continue;
             }
 
-            debug_log!("  Applying: {:?}", mutation);
+            log_debug!("  Applying: {:?}", mutation);
 
             // Apply to local state (use tracked update to notify UI)
             self.items.update(|items| {
@@ -525,7 +525,7 @@ impl ItemStore {
             });
         }
 
-        debug_log!("✅ Server mutations applied");
+        log_debug!("✅ Server mutations applied");
     }
 
     /// Set up network online/offline event listeners
@@ -536,7 +536,7 @@ impl ItemStore {
         let window = match web_sys::window() {
             Some(w) => w,
             None => {
-                debug_log!("⚠️  No window object available for network monitoring");
+                log_debug!("⚠️  No window object available for network monitoring");
                 return;
             }
         };
@@ -544,7 +544,7 @@ impl ItemStore {
         // Check initial online status
         let online = window.navigator().on_line();
         self.network_online.set(online);
-        debug_log!(
+        log_debug!(
             "🌐 Initial network status: {}",
             if online { "ONLINE" } else { "OFFLINE" }
         );
@@ -553,7 +553,7 @@ impl ItemStore {
         let store_for_online = *self;
         let network_signal = self.network_online;
         let online_callback = Closure::<dyn FnMut(web_sys::Event)>::new(move |_event: web_sys::Event| {
-            debug_log!("🌐 Network: ONLINE - triggering immediate sync");
+            log_debug!("🌐 Network: ONLINE - triggering immediate sync");
             network_signal.set(true);
             store_for_online.trigger_immediate_sync();
         });
@@ -564,7 +564,7 @@ impl ItemStore {
         // Set up offline event listener
         let network_signal_offline = self.network_online;
         let offline_callback = Closure::<dyn FnMut(web_sys::Event)>::new(move |_event: web_sys::Event| {
-            debug_log!("🌐 Network: OFFLINE - mutations will be queued");
+            log_debug!("🌐 Network: OFFLINE - mutations will be queued");
             network_signal_offline.set(false);
         });
 
@@ -580,11 +580,11 @@ impl ItemStore {
 
         let mut pending = self.pending_mutations.get_untracked();
         if !pending.is_empty() {
-            debug_log!("🔄 Immediate sync: {} pending mutations", pending.len());
+            log_debug!("🔄 Immediate sync: {} pending mutations", pending.len());
 
             // Sort mutations by dependency to ensure lists sync before items
             Mutation::sort_by_dependency(&mut pending);
-            debug_log!("📋 Sorted mutations by dependency (lists first)");
+            log_debug!("📋 Sorted mutations by dependency (lists first)");
 
             let store_copy = *self;
             let pending_mutations = self.pending_mutations;
@@ -595,7 +595,7 @@ impl ItemStore {
                 Ok(server_mutations) => {
                     // HTTP sync successful - clear pending queue
                     pending_mutations.set(Vec::new());
-                    debug_log!("✅ Immediate sync complete, cleared pending queue");
+                    log_debug!("✅ Immediate sync complete, cleared pending queue");
 
                     // Persist cleared queue to IndexedDB
                     db.with_value(|db| {
@@ -603,12 +603,12 @@ impl ItemStore {
                     });
 
                     if !server_mutations.is_empty() {
-                        debug_log!("📥 Applying {} mutations from server", server_mutations.len());
+                        log_debug!("📥 Applying {} mutations from server", server_mutations.len());
                         store_copy.apply_server_mutations(server_mutations);
                     }
                 }
                 Err(e) => {
-                    debug_log!("❌ Immediate sync failed: {} (retriable: {})", e, e.is_retriable());
+                    log_debug!("❌ Immediate sync failed: {} (retriable: {})", e, e.is_retriable());
 
                     // Classify error and handle accordingly
                     if !e.is_retriable() {
@@ -623,7 +623,7 @@ impl ItemStore {
                         db.with_value(|db| {
                             db.clear_pending_mutations();
                         });
-                        debug_log!("⚠️  Moved {} mutations to failed queue (non-retriable)", pending.len());
+                        log_debug!("⚠️  Moved {} mutations to failed queue (non-retriable)", pending.len());
                     }
                     // For retriable errors, mutations stay in pending queue and will retry
                 }
@@ -643,7 +643,7 @@ impl ItemStore {
         let pending_count = pending.len();
         Mutation::sort_by_dependency(&mut pending);
 
-        debug_log!(
+        log_debug!(
             "🔄 WS reconnect sync: flushing {} pending mutations + fetching missed server mutations",
             pending_count
         );
@@ -658,20 +658,20 @@ impl ItemStore {
                 if pending_count > 0 {
                     pending_mutations.set(Vec::new());
                     db.with_value(|db| db.clear_pending_mutations());
-                    debug_log!("✅ WS reconnect sync: cleared {} pending mutations", pending_count);
+                    log_debug!("✅ WS reconnect sync: cleared {} pending mutations", pending_count);
                 }
                 if !server_mutations.is_empty() {
-                    debug_log!(
+                    log_debug!(
                         "📥 WS reconnect sync: applying {} missed server mutations",
                         server_mutations.len()
                     );
                     store_copy.apply_server_mutations(server_mutations);
                 } else {
-                    debug_log!("✅ WS reconnect sync: no missed server mutations");
+                    log_debug!("✅ WS reconnect sync: no missed server mutations");
                 }
             }
             Err(e) => {
-                debug_log!("❌ WS reconnect sync failed: {} (retriable: {})", e, e.is_retriable());
+                log_debug!("❌ WS reconnect sync failed: {} (retriable: {})", e, e.is_retriable());
                 if !e.is_retriable() && pending_count > 0 {
                     failed_mutations.update(|failed| {
                         for mutation in &pending {
@@ -699,7 +699,7 @@ impl ItemStore {
             prev_connected.update_value(|b| *b = connected);
 
             if connected && !was_connected {
-                debug_log!("🔗 WebSocket reconnected — triggering HTTP sync for missed mutations");
+                log_debug!("🔗 WebSocket reconnected — triggering HTTP sync for missed mutations");
                 store.trigger_reconnect_sync();
             }
         });
@@ -714,7 +714,7 @@ impl ItemStore {
         Effect::new(move || {
             let missed = resync_signal.get();
             if missed > 0 {
-                debug_log!(
+                log_debug!(
                     "📡 Broadcast overflow detected ({} total missed) — triggering HTTP sync",
                     missed
                 );
@@ -748,7 +748,7 @@ impl ItemStore {
                     // Sort mutations by dependency to ensure lists sync before items
                     Mutation::sort_by_dependency(&mut mutations);
 
-                    debug_log!(
+                    log_debug!(
                         "📤 Syncing {} mutations to server via HTTP (dependency-ordered)",
                         mutations.len()
                     );
@@ -758,7 +758,7 @@ impl ItemStore {
                         Ok(server_mutations) => {
                             // HTTP sync successful - clear pending queue
                             pending_mutations.set(Vec::new());
-                            debug_log!("✅ HTTP sync complete, cleared pending queue");
+                            log_debug!("✅ HTTP sync complete, cleared pending queue");
 
                             // Persist cleared queue to IndexedDB
                             db.with_value(|db| {
@@ -766,12 +766,12 @@ impl ItemStore {
                             });
 
                             if !server_mutations.is_empty() {
-                                debug_log!("📥 Applying {} mutations from server", server_mutations.len());
+                                log_debug!("📥 Applying {} mutations from server", server_mutations.len());
                                 store_copy.apply_server_mutations(server_mutations);
                             }
                         }
                         Err(e) => {
-                            debug_log!("❌ Periodic sync failed: {} (retriable: {})", e, e.is_retriable());
+                            log_debug!("❌ Periodic sync failed: {} (retriable: {})", e, e.is_retriable());
 
                             // Classify error and handle accordingly
                             if !e.is_retriable() {
@@ -786,7 +786,7 @@ impl ItemStore {
                                 db.with_value(|db| {
                                     db.clear_pending_mutations();
                                 });
-                                debug_log!(
+                                log_debug!(
                                     "⚠️  Moved {} mutations to failed queue (non-retriable)",
                                     mutations.len()
                                 );
@@ -839,23 +839,23 @@ impl ItemStore {
                 });
             });
         });
-        debug_log!("♻️  Moved failed mutations back to pending queue for retry");
+        log_debug!("♻️  Moved failed mutations back to pending queue for retry");
     }
 
     /// Trigger an immediate sync with the server
     pub fn trigger_sync(&self) {
         if !self.config.enable_server_sync.get_untracked() {
-            debug_log!("⏸️ Sync disabled, skipping trigger_sync");
+            log_debug!("⏸️ Sync disabled, skipping trigger_sync");
             return;
         }
 
-        debug_log!("🔄 Triggering immediate sync...");
+        log_debug!("🔄 Triggering immediate sync...");
 
         // Fetch all items from server
         let items = self.items;
         self.sync.fetch_all(move |result| match result {
             Ok(server_items) => {
-                debug_log!("📥 Received {} items from server", server_items.len());
+                log_debug!("📥 Received {} items from server", server_items.len());
                 items.update(|local_items| {
                     // Merge strategy: add server items that don't exist locally
                     let mut added = 0;
@@ -876,11 +876,11 @@ impl ItemStore {
                     // Re-sort by position after merge
                     local_items.sort_by(|a, b| a.position.partial_cmp(&b.position).unwrap());
 
-                    debug_log!("✅ Sync complete: {} new items, {} existing items", added, updated);
+                    log_debug!("✅ Sync complete: {} new items, {} existing items", added, updated);
                 });
             }
             Err(e) => {
-                debug_log!("❌ Sync failed: {} (retriable: {})", e, e.is_retriable());
+                log_debug!("❌ Sync failed: {} (retriable: {})", e, e.is_retriable());
             }
         });
     }
@@ -987,7 +987,7 @@ impl ItemStore {
         let list = List::new(name, next_position, false);
         let list_id = list.id;
 
-        debug_log!("Created list: {} (id: {})", list.name, list_id);
+        log_debug!("Created list: {} (id: {})", list.name, list_id);
 
         // Unified pipeline: updates signal, persists to IndexedDB, queues for sync, sends via WS
         self.apply_unified_mutation(Mutation::ListAdd(list));
@@ -998,7 +998,7 @@ impl ItemStore {
         leptos::task::spawn_local(async move {
             match create_bootstrap_token(list_id, &config).await {
                 Ok(token_response) => {
-                    debug_log!(
+                    log_debug!(
                         "🔑 Bootstrap token created for list {} (permission: {})",
                         list_id,
                         token_response.permission
@@ -1009,7 +1009,7 @@ impl ItemStore {
                     });
                 }
                 Err(e) => {
-                    debug_log!("❌ Failed to create bootstrap token: {:?}", e);
+                    log_debug!("❌ Failed to create bootstrap token: {:?}", e);
                     // Continue in offline mode - user can still use list locally
                 }
             }
@@ -1028,7 +1028,7 @@ impl ItemStore {
         });
 
         if is_default {
-            debug_log!("⚠️  Cannot delete default list");
+            log_debug!("⚠️  Cannot delete default list");
             return;
         }
 
@@ -1072,7 +1072,7 @@ impl ItemStore {
 
         let cleaned_count = original_len - self.pending_mutations.with_untracked(|mutations| mutations.len());
         if cleaned_count > 0 {
-            debug_log!(
+            log_debug!(
                 "🗑️  Cleaned up {} orphaned pending mutations for deleted list",
                 cleaned_count
             );
@@ -1103,7 +1103,7 @@ impl ItemStore {
         // queues ListDelete mutation for sync, and sends via WebSocket if connected.
         self.apply_unified_mutation(Mutation::ListDelete(list_id));
 
-        debug_log!("Deleted list: {}", list_id);
+        log_debug!("Deleted list: {}", list_id);
     }
 
     /// Fetch all lists from the backend
@@ -1143,15 +1143,15 @@ impl ItemStore {
         };
 
         let url = format!("{}/api/lists", api_url);
-        debug_log!("📤 Syncing list to backend: {} ({})", list.name, list.id);
+        log_debug!("📤 Syncing list to backend: {} ({})", list.name, list.id);
 
         match Request::post(&url).json(&request_body) {
             Ok(request) => match request.send().await {
                 Ok(response) => {
                     if response.ok() {
-                        debug_log!("✅ List synced to backend: {} ({})", list.name, list.id);
+                        log_debug!("✅ List synced to backend: {} ({})", list.name, list.id);
                     } else {
-                        debug_log!(
+                        log_debug!(
                             "⚠️ Backend returned error syncing list: {} - {}",
                             response.status(),
                             response.status_text()
@@ -1159,11 +1159,11 @@ impl ItemStore {
                     }
                 }
                 Err(e) => {
-                    debug_log!("⚠️ Failed to sync list to backend: {}", e);
+                    log_debug!("⚠️ Failed to sync list to backend: {}", e);
                 }
             },
             Err(e) => {
-                debug_log!("⚠️ Failed to create sync request: {}", e);
+                log_debug!("⚠️ Failed to create sync request: {}", e);
             }
         }
     }
@@ -1184,10 +1184,10 @@ impl ItemStore {
             && let Ok(Some(id_str)) = storage.get_item("default_list_id")
             && let Ok(uuid) = Uuid::parse_str(&id_str)
         {
-            debug_log!("📋 Using cached default list ID: {}", uuid);
+            log_debug!("📋 Using cached default list ID: {}", uuid);
             return uuid;
         }
-        debug_log!("⚠️  No cached default list ID, using nil (will fetch from backend)");
+        log_debug!("⚠️  No cached default list ID, using nil (will fetch from backend)");
         Uuid::nil()
     }
 }
@@ -1243,9 +1243,9 @@ impl ItemStore {
                 db.load_token(list_id, move |stored_token| {
                     let token = stored_token.map(|t| t.token);
                     if token.is_some() {
-                        debug_log!("🔑 Loaded token for list {}", list_id);
+                        log_debug!("🔑 Loaded token for list {}", list_id);
                     } else {
-                        debug_log!("⚠️  No token found for list {} - syncing without auth", list_id);
+                        log_debug!("⚠️  No token found for list {} - syncing without auth", list_id);
                     }
                     // Now sync with the token (or None if not found)
                     sync.sync(mutations, token, device_id, callback);
@@ -1253,7 +1253,7 @@ impl ItemStore {
             });
         } else {
             // No list_id found (shouldn't happen, but handle gracefully)
-            debug_log!("⚠️  No list_id found in mutations - syncing without token");
+            log_debug!("⚠️  No list_id found in mutations - syncing without token");
             self.sync.sync(mutations, None, device_id, callback);
         }
     }

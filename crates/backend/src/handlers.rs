@@ -286,7 +286,9 @@ async fn handle_websocket(socket: WebSocket, state: AppState) {
     // Create channel for sending messages back from recv task
     let (response_tx, mut response_rx) = tokio::sync::mpsc::unbounded_channel::<Message>();
 
-    info!("WebSocket client connected");
+    let ws_clients = state.ws_connect();
+    let total_mutations = state.mutation_count.load(std::sync::atomic::Ordering::Relaxed);
+    info!(ws_clients, total_mutations, "WebSocket client connected");
 
     // Spawn task to forward mutations and responses to client
     let mut send_task = tokio::spawn(async move {
@@ -311,7 +313,12 @@ async fn handle_websocket(socket: WebSocket, state: AppState) {
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
                             // The broadcast buffer overflowed; this client missed n mutations.
                             // Tell it to recover via a full HTTP sync, then keep the WS alive.
-                            warn!("Broadcast channel lagged: {} mutations missed for this client", n);
+                            let queue_depth = mutation_rx.len();
+                            warn!(
+                                missed_mutations = n,
+                                queue_depth,
+                                "Broadcast channel lagged: client will resync via HTTP"
+                            );
                             let msg = WsMessage::ResyncRequired { missed: n };
                             if let Ok(json) = serde_json::to_string(&msg)
                                 && sender.send(Message::Text(json.into())).await.is_err()
@@ -399,7 +406,8 @@ async fn handle_websocket(socket: WebSocket, state: AppState) {
         }
     }
 
-    info!("WebSocket client disconnected");
+    let ws_clients = state.ws_disconnect();
+    info!(ws_clients, "WebSocket client disconnected");
 }
 
 /// Process a unified mutation received from a WebSocket client

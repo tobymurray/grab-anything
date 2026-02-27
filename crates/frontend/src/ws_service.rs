@@ -1,7 +1,8 @@
 use crate::app_config::FrontendConfig;
 use futures::{FutureExt, SinkExt, StreamExt, channel::mpsc, select};
 use gloo_net::websocket::{Message, futures::WebSocket};
-use leptos::{logging::debug_log, prelude::*};
+use crate::log_debug;
+use leptos::prelude::*;
 use shared::{Mutation, WsMessage};
 
 /// Mutation with metadata for sending over WebSocket
@@ -72,18 +73,18 @@ impl WebSocketService {
             let mut backoff_ms: u32 = 1_000;
 
             loop {
-                debug_log!("🔌 Attempting WebSocket connection...");
+                log_debug!("🔌 Attempting WebSocket connection...");
 
                 let succeeded =
                     match Self::connect_impl(connected, resync_trigger, on_unified_mutation.clone(), &mut rx, sender)
                         .await
                     {
                         Ok(_) => {
-                            debug_log!("✅ WebSocket session completed");
+                            log_debug!("✅ WebSocket session completed");
                             true
                         }
                         Err(e) => {
-                            debug_log!("❌ WebSocket error: {}", e);
+                            log_debug!("❌ WebSocket error: {}", e);
                             connected.set(false);
                             false
                         }
@@ -94,7 +95,7 @@ impl WebSocketService {
                     backoff_ms = 1_000;
                 }
 
-                debug_log!("🔄 Reconnecting in {}ms...", backoff_ms);
+                log_debug!("🔄 Reconnecting in {}ms...", backoff_ms);
                 gloo_timers::future::TimeoutFuture::new(backoff_ms).await;
 
                 if !succeeded {
@@ -116,7 +117,7 @@ impl WebSocketService {
         let config = FrontendConfig::get();
         let ws_url = config.ws_endpoint();
 
-        debug_log!("📡 Connecting to WebSocket: {}", ws_url);
+        log_debug!("📡 Connecting to WebSocket: {}", ws_url);
 
         let ws = WebSocket::open(&ws_url).map_err(|e| {
             let error_msg = format!(
@@ -141,7 +142,7 @@ impl WebSocketService {
 
         let (mut write, mut read) = ws.split();
 
-        debug_log!("✅ WebSocket connected to: {}", ws_url);
+        log_debug!("✅ WebSocket connected to: {}", ws_url);
         connected.set(true);
 
         loop {
@@ -150,40 +151,40 @@ impl WebSocketService {
                 msg = read.next().fuse() => {
                     match msg {
                         Some(Ok(Message::Text(text))) => {
-                            debug_log!("📥 WS received: {}", text);
+                            log_debug!("📥 WS received: {}", text);
                             if let Ok(ws_msg) = serde_json::from_str::<WsMessage>(&text) {
                                 match ws_msg {
                                     WsMessage::UnifiedMutation { mutation, .. } => {
-                                        debug_log!(
+                                        log_debug!(
                                             "📥 Applying unified mutation from WebSocket: {:?}",
                                             mutation.mutation_type()
                                         );
                                         on_unified_mutation(mutation);
                                     }
                                     WsMessage::ResyncRequired { missed } => {
-                                        debug_log!(
+                                        log_debug!(
                                             "⚠️ Server broadcast overflow: {} mutations missed — triggering resync",
                                             missed
                                         );
                                         resync_trigger.update(|n| *n = n.saturating_add(missed));
                                     }
                                     WsMessage::Pong => {
-                                        debug_log!("💓 Pong received");
+                                        log_debug!("💓 Pong received");
                                     }
                                     _ => {
-                                        debug_log!("📥 Other message: {:?}", ws_msg);
+                                        log_debug!("📥 Other message: {:?}", ws_msg);
                                     }
                                 }
                             } else {
-                                debug_log!("⚠️ Failed to parse message: {}", text);
+                                log_debug!("⚠️ Failed to parse message: {}", text);
                             }
                         }
                         Some(Err(e)) => {
-                            debug_log!("❌ WebSocket read error: {:?}", e);
+                            log_debug!("❌ WebSocket read error: {:?}", e);
                             break;
                         }
                         None => {
-                            debug_log!("🔌 WebSocket stream ended");
+                            log_debug!("🔌 WebSocket stream ended");
                             break;
                         }
                         _ => {}
@@ -198,7 +199,7 @@ impl WebSocketService {
                         sequence_number,
                     }) = mutation_with_metadata
                     {
-                        debug_log!(
+                        log_debug!(
                             "📤 Got unified mutation from channel: {} (seq: {})",
                             mutation.mutation_type(),
                             sequence_number
@@ -211,28 +212,28 @@ impl WebSocketService {
                         };
                         match serde_json::to_string(&msg) {
                             Ok(json) => {
-                                debug_log!("📤 Serialized to JSON: {}", json);
-                                debug_log!("📤 About to send...");
+                                log_debug!("📤 Serialized to JSON: {}", json);
+                                log_debug!("📤 About to send...");
                                 match write.send(Message::Text(json)).await {
                                     Ok(_) => {
-                                        debug_log!("✅ Unified mutation sent successfully via WebSocket!");
+                                        log_debug!("✅ Unified mutation sent successfully via WebSocket!");
                                     }
                                     Err(e) => {
-                                        debug_log!("❌ WebSocket send error: {:?}", e);
+                                        log_debug!("❌ WebSocket send error: {:?}", e);
                                         break;
                                     }
                                 }
                             }
                             Err(e) => {
-                                debug_log!("❌ JSON serialization error: {:?}", e);
+                                log_debug!("❌ JSON serialization error: {:?}", e);
                             }
                         }
                     } else {
-                        debug_log!("⚠️ Mutation channel returned None");
+                        log_debug!("⚠️ Mutation channel returned None");
                     }
                 }
                 complete => {
-                    debug_log!("⚠️ Both streams completed");
+                    log_debug!("⚠️ Both streams completed");
                     break;
                 }
             }

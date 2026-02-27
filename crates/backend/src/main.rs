@@ -3,8 +3,10 @@ use axum::{
     Router,
     routing::{get, post},
 };
+use tower::ServiceBuilder;
 use tower_http::{
     cors::{Any, CorsLayer},
+    request_id::{MakeRequestUuid, PropagateRequestIdLayer, SetRequestIdLayer},
     services::ServeDir,
     trace::TraceLayer,
 };
@@ -59,6 +61,31 @@ async fn main() -> anyhow::Result<()> {
 
     let cors = CorsLayer::new().allow_origin(Any).allow_methods(Any).allow_headers(Any);
 
+    // Middleware stack (ServiceBuilder applies outermost-first):
+    // 1. SetRequestId  – generates X-Request-Id for each request
+    // 2. PropagateRequestId – copies it to the response
+    // 3. TraceLayer – creates a tracing span that includes the request ID
+    // 4. CORS
+    let middleware = ServiceBuilder::new()
+        .layer(SetRequestIdLayer::x_request_id(MakeRequestUuid))
+        .layer(PropagateRequestIdLayer::x_request_id())
+        .layer(
+            TraceLayer::new_for_http().make_span_with(|req: &axum::http::Request<_>| {
+                let request_id = req
+                    .headers()
+                    .get("x-request-id")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("-");
+                tracing::info_span!(
+                    "request",
+                    method = %req.method(),
+                    uri = %req.uri(),
+                    request_id,
+                )
+            }),
+        )
+        .layer(cors);
+
     // Build router
     let app = Router::new()
         // API routes
@@ -80,8 +107,7 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/tokens/info", get(handlers::get_token_info))
         // Health check
         .route("/health", get(|| async { "OK" }))
-        .layer(cors)
-        .layer(TraceLayer::new_for_http())
+        .layer(middleware)
         .with_state(state)
         // Serve static files - must be last
         .fallback_service(ServeDir::new(&config.static_files_path).append_index_html_on_directories(true));

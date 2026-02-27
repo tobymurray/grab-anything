@@ -1,7 +1,8 @@
 use crate::app_config::FrontendConfig;
 use futures::{StreamExt, channel::mpsc};
 use leptos::task::spawn_local;
-use leptos::{logging::debug_log, prelude::*};
+use crate::log_debug;
+use leptos::prelude::*;
 use serde::{Deserialize, Serialize};
 use shared::{Item, Mutation};
 use uuid::Uuid;
@@ -180,21 +181,21 @@ impl SyncService {
                 while let Some((req, resp_tx)) = rx.next().await {
                     match req {
                         SyncRequest::GetAll => {
-                            debug_log!("Fetching all items from server...");
+                            log_debug!("Fetching all items from server...");
 
                             let result = fetch_all_items().await;
 
                             match &result {
                                 Ok(items) => {
-                                    debug_log!("✅ Successfully received {} items from server", items.len());
+                                    log_debug!("✅ Successfully received {} items from server", items.len());
                                     // Update last_sync_timestamp to now so subsequent syncs
                                     // only fetch new mutations
                                     let now = shared::current_timestamp_ms();
                                     last_sync_timestamp.set(Some(now));
-                                    debug_log!("Updated last_sync_timestamp to {}", now);
+                                    log_debug!("Updated last_sync_timestamp to {}", now);
                                 }
                                 Err(e) => {
-                                    debug_log!("❌ ERROR fetching items: {} (retriable: {})", e, e.is_retriable());
+                                    log_debug!("❌ ERROR fetching items: {} (retriable: {})", e, e.is_retriable());
                                 }
                             }
 
@@ -205,21 +206,21 @@ impl SyncService {
                             token,
                             device_id,
                         } => {
-                            debug_log!("Syncing {} mutations to server...", mutations.len());
+                            log_debug!("Syncing {} mutations to server...", mutations.len());
 
                             let last_sync = last_sync_timestamp.get_untracked();
                             let result = sync_mutations(mutations, last_sync, token, device_id).await;
 
                             match &result {
                                 Ok((server_mutations, new_timestamp)) => {
-                                    debug_log!(
+                                    log_debug!(
                                         "✅ Sync successful: received {} mutations from server",
                                         server_mutations.len()
                                     );
                                     last_sync_timestamp.set(Some(*new_timestamp));
                                 }
                                 Err(e) => {
-                                    debug_log!("❌ Sync failed: {} (retriable: {})", e, e.is_retriable());
+                                    log_debug!("❌ Sync failed: {} (retriable: {})", e, e.is_retriable());
                                 }
                             }
 
@@ -319,7 +320,7 @@ async fn sync_mutations(
     // Append token as query parameter if provided
     if let Some(token) = token {
         url = format!("{}?token={}", url, token);
-        debug_log!("🔑 Including token in sync request");
+        log_debug!("🔑 Including token in sync request");
     }
 
     let request = SyncRequestPayload {
@@ -345,7 +346,7 @@ async fn sync_mutations(
     if !response.ok() {
         let status = response.status();
         let body = response.text().await.unwrap_or_default();
-        debug_log!("❌ HTTP {} error: {}", status, body);
+        log_debug!("❌ HTTP {} error: {}", status, body);
         return Err(SyncError::from_http_error(status, body));
     }
 

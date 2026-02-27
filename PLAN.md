@@ -112,15 +112,21 @@ Priority gaps:
 
 ### 7.3 Add structured logging
 
-- [ ] Replace `debug_log!` macros in frontend with a logging abstraction that can be disabled in release
-- [ ] Add request ID propagation in backend (tower middleware)
-- [ ] Add sync health metrics (mutations/sec, pending queue depth, WS client count)
+- [x] Replace `debug_log!` macros in frontend with `log_debug!` abstraction — `#[macro_export]` in `lib.rs`, expands to `leptos::logging::debug_log!` in debug builds and is a no-op in release (`#[cfg(not(debug_assertions))]`); 174 call sites updated across 5 files
+- [x] Add request ID propagation in backend — tower-http `SetRequestIdLayer` + `PropagateRequestIdLayer` + `TraceLayer::make_span_with` that reads `X-Request-Id`; applied via `ServiceBuilder` so the ID is set before the span is created
+- [x] Add sync health metrics — `ws_client_count: Arc<AtomicUsize>` and `mutation_count: Arc<AtomicU64>` in `AppState`; logged on WS connect/disconnect and as `queue_depth` when a client lags; `broadcast_mutation` warns when channel pressure exceeds 500
 
 ### 7.4 Fix OpenAPI drift
 
-- [ ] Remove `WsSync` message type (variant was deleted in Phase 4.1)
-- [ ] Add `updated_at` field to `ListUpdateName`, `ListUpdatePosition`, `ItemUpdateTitle`, `ItemSetComplete`, `ItemUpdatePosition` schemas
-- [ ] Validate spec against actual handlers
+- [x] `WsSync` was already absent — nothing to remove
+- [x] `updated_at` was already present on all 5 update mutation schemas — nothing to add
+- [x] Validated spec against actual handlers:
+  - Fixed `DELETE /api/items/{id}` response: `200 + body` → `204 No Content` (matches `StatusCode::NO_CONTENT`)
+  - Added 4 missing token endpoints: `POST /api/lists/{id}/tokens`, `POST /api/lists/{id}/tokens/authorized`, `DELETE /api/tokens/revoke`, `GET /api/tokens/info`
+  - Added `WsResyncRequired` schema and discriminator entry (added in 5.4)
+  - Added `CreateTokenRequest`, `CreateTokenResponse`, `TokenInfoResponse` schemas
+  - Updated `/api/ws` description to document `ResyncRequired` and overflow handling
+  - Added `tokens` tag
 
 ---
 

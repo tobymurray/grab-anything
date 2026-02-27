@@ -1,4 +1,5 @@
-use leptos::{logging::debug_log, prelude::*};
+use crate::log_debug;
+use leptos::prelude::*;
 
 /// Application configuration
 /// Can be toggled at runtime in development, always enabled in production
@@ -15,7 +16,7 @@ impl Default for AppConfig {
         // In production, always enable sync. In development, check user preference
         let enable_sync = Self::get_sync_preference();
 
-        debug_log!(
+        log_debug!(
             "🔧 Config: Server sync is {}",
             if enable_sync { "ENABLED" } else { "DISABLED" },
         );
@@ -61,7 +62,7 @@ impl AppConfig {
             && let Ok(Some(storage)) = window.local_storage()
         {
             let _ = storage.set_item("enable_server_sync", if enabled { "true" } else { "false" });
-            debug_log!("💾 Saved sync preference: {}", enabled);
+            log_debug!("💾 Saved sync preference: {}", enabled);
         }
     }
 
@@ -69,14 +70,14 @@ impl AppConfig {
     pub fn toggle_server_sync(&self) {
         let environment = option_env!("ENVIRONMENT").unwrap_or("development");
         if environment == "production" {
-            debug_log!("⚠️ Cannot toggle sync in production - always enabled");
+            log_debug!("⚠️ Cannot toggle sync in production - always enabled");
             return;
         }
 
         self.enable_server_sync.update(|enabled| {
             *enabled = !*enabled;
             self.save_sync_preference(*enabled);
-            debug_log!("🔄 Server sync toggled: {}", if *enabled { "ON" } else { "OFF" },);
+            log_debug!("🔄 Server sync toggled: {}", if *enabled { "ON" } else { "OFF" },);
         });
     }
 
@@ -84,7 +85,7 @@ impl AppConfig {
     pub fn set_server_sync(&self, enabled: bool) {
         let environment = option_env!("ENVIRONMENT").unwrap_or("development");
         if environment == "production" && !enabled {
-            debug_log!("⚠️ Cannot disable sync in production");
+            log_debug!("⚠️ Cannot disable sync in production");
             return;
         }
 
