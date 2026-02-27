@@ -304,6 +304,9 @@ impl ItemStore {
         // Trigger HTTP sync on WebSocket reconnect to catch missed mutations
         store.setup_ws_reconnect_sync();
 
+        // Trigger HTTP sync when server reports broadcast channel overflow
+        store.setup_ws_resync_handler();
+
         // Start periodic sync every 5 seconds (only if enabled)
         store.start_periodic_sync();
 
@@ -697,6 +700,24 @@ impl ItemStore {
 
             if connected && !was_connected {
                 debug_log!("🔗 WebSocket reconnected — triggering HTTP sync for missed mutations");
+                store.trigger_reconnect_sync();
+            }
+        });
+    }
+
+    /// Watch the WebSocket resync signal and fire an HTTP sync whenever the server
+    /// reports a broadcast channel overflow (ResyncRequired message).
+    fn setup_ws_resync_handler(&self) {
+        let resync_signal = self.ws.resync_signal();
+        let store = *self;
+
+        Effect::new(move || {
+            let missed = resync_signal.get();
+            if missed > 0 {
+                debug_log!(
+                    "📡 Broadcast overflow detected ({} total missed) — triggering HTTP sync",
+                    missed
+                );
                 store.trigger_reconnect_sync();
             }
         });

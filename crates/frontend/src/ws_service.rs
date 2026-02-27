@@ -17,6 +17,10 @@ pub struct MutationWithMetadata {
 #[derive(Clone, Copy)]
 pub struct WebSocketService {
     connected: RwSignal<bool>,
+    /// Cumulative count of mutations missed due to broadcast channel overflow.
+    /// Incremented each time the server sends ResyncRequired. Watched by the
+    /// store to trigger an HTTP sync.
+    resync_trigger: RwSignal<u64>,
     sender: StoredValue<mpsc::UnboundedSender<MutationWithMetadata>>,
 }
 
@@ -25,10 +29,11 @@ impl WebSocketService {
     /// on_unified_mutation: callback for when a unified mutation is received from the server
     pub fn new(on_unified_mutation: impl Fn(Mutation) + 'static + Clone) -> Self {
         let connected = RwSignal::new(false);
+        let resync_trigger = RwSignal::new(0u64);
         let (tx, rx) = mpsc::unbounded::<MutationWithMetadata>();
         let sender = StoredValue::new(tx);
 
-        let service = Self { connected, sender };
+        let service = Self { connected, resync_trigger, sender };
 
         // Start connection in background
         service.connect(on_unified_mutation, rx);
@@ -46,6 +51,12 @@ impl WebSocketService {
         self.connected.read_only()
     }
 
+    /// Reactive signal that increments whenever the server reports a broadcast overflow.
+    /// Watch this to trigger an HTTP resync.
+    pub fn resync_signal(&self) -> ReadSignal<u64> {
+        self.resync_trigger.read_only()
+    }
+
     /// Connect to WebSocket server
     fn connect(
         &self,
@@ -53,6 +64,7 @@ impl WebSocketService {
         mutation_rx: mpsc::UnboundedReceiver<MutationWithMetadata>,
     ) {
         let connected = self.connected;
+        let resync_trigger = self.resync_trigger;
         let sender = self.sender;
 
         leptos::task::spawn_local(async move {
@@ -62,18 +74,20 @@ impl WebSocketService {
             loop {
                 debug_log!("🔌 Attempting WebSocket connection...");
 
-                let succeeded = match Self::connect_impl(connected, on_unified_mutation.clone(), &mut rx, sender).await
-                {
-                    Ok(_) => {
-                        debug_log!("✅ WebSocket session completed");
-                        true
-                    }
-                    Err(e) => {
-                        debug_log!("❌ WebSocket error: {}", e);
-                        connected.set(false);
-                        false
-                    }
-                };
+                let succeeded =
+                    match Self::connect_impl(connected, resync_trigger, on_unified_mutation.clone(), &mut rx, sender)
+                        .await
+                    {
+                        Ok(_) => {
+                            debug_log!("✅ WebSocket session completed");
+                            true
+                        }
+                        Err(e) => {
+                            debug_log!("❌ WebSocket error: {}", e);
+                            connected.set(false);
+                            false
+                        }
+                    };
 
                 if succeeded {
                     // Reset backoff after a successful connection
@@ -93,6 +107,7 @@ impl WebSocketService {
 
     async fn connect_impl(
         connected: RwSignal<bool>,
+        resync_trigger: RwSignal<u64>,
         on_unified_mutation: impl Fn(Mutation) + 'static,
         mutation_rx: &mut mpsc::UnboundedReceiver<MutationWithMetadata>,
         _sender: StoredValue<mpsc::UnboundedSender<MutationWithMetadata>>,
@@ -144,6 +159,13 @@ impl WebSocketService {
                                             mutation.mutation_type()
                                         );
                                         on_unified_mutation(mutation);
+                                    }
+                                    WsMessage::ResyncRequired { missed } => {
+                                        debug_log!(
+                                            "⚠️ Server broadcast overflow: {} mutations missed — triggering resync",
+                                            missed
+                                        );
+                                        resync_trigger.update(|n| *n = n.saturating_add(missed));
                                     }
                                     WsMessage::Pong => {
                                         debug_log!("💓 Pong received");

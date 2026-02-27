@@ -12,9 +12,11 @@ pub struct AppState {
 
 impl AppState {
     pub fn new(db: Database) -> Self {
-        // Create broadcast channel for real-time mutation notifications
-        // Buffer size of 100 mutations
-        let (tx, _) = broadcast::channel(100);
+        // Create broadcast channel for real-time mutation notifications.
+        // Buffer size of 1000: large enough to absorb bursts without dropping
+        // messages to lagged clients. Clients that still lag receive a
+        // ResyncRequired message and recover via HTTP sync.
+        let (tx, _) = broadcast::channel(1000);
 
         Self { db, mutation_tx: tx }
     }

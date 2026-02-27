@@ -487,6 +487,9 @@ pub enum WsMessage {
         device_id: String,
         sequence_number: i64,
     },
+    /// Server broadcast channel overflowed; the client missed `missed` mutations.
+    /// Client must perform a full HTTP sync to recover.
+    ResyncRequired { missed: u64 },
     Ping,
     Pong,
 }
@@ -1858,6 +1861,19 @@ mod tests {
         } else {
             panic!("Expected UnifiedMutation after round-trip");
         }
+    }
+
+    /// `WsMessage::ResyncRequired` must serialise with the correct type tag and
+    /// preserve the `missed` field, so both backend and frontend agree on the envelope.
+    #[test]
+    fn test_ws_message_resync_required_round_trip() {
+        let msg = WsMessage::ResyncRequired { missed: 42 };
+        let json = serde_json::to_string(&msg).unwrap();
+        assert!(json.contains(r#""type":"ResyncRequired""#), "{}", json);
+        assert!(json.contains(r#""missed":42"#), "{}", json);
+
+        let decoded: WsMessage = serde_json::from_str(&json).unwrap();
+        assert!(matches!(decoded, WsMessage::ResyncRequired { missed: 42 }));
     }
 
     /// `WsMessage::Ping` and `Pong` must round-trip cleanly.

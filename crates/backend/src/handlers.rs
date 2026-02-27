@@ -293,17 +293,35 @@ async fn handle_websocket(socket: WebSocket, state: AppState) {
         loop {
             tokio::select! {
                 // Forward unified mutations to client
-                Ok(mutation) = mutation_rx.recv() => {
-                    let msg = WsMessage::UnifiedMutation {
-                        mutation,
-                        timestamp: shared::current_timestamp_ms(),
-                        device_id: "server".to_string(),
-                        sequence_number: 0,
-                    };
-                    if let Ok(json) = serde_json::to_string(&msg)
-                        && sender.send(Message::Text(json.into())).await.is_err()
-                    {
-                        break;
+                result = mutation_rx.recv() => {
+                    match result {
+                        Ok(mutation) => {
+                            let msg = WsMessage::UnifiedMutation {
+                                mutation,
+                                timestamp: shared::current_timestamp_ms(),
+                                device_id: "server".to_string(),
+                                sequence_number: 0,
+                            };
+                            if let Ok(json) = serde_json::to_string(&msg)
+                                && sender.send(Message::Text(json.into())).await.is_err()
+                            {
+                                break;
+                            }
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
+                            // The broadcast buffer overflowed; this client missed n mutations.
+                            // Tell it to recover via a full HTTP sync, then keep the WS alive.
+                            warn!("Broadcast channel lagged: {} mutations missed for this client", n);
+                            let msg = WsMessage::ResyncRequired { missed: n };
+                            if let Ok(json) = serde_json::to_string(&msg)
+                                && sender.send(Message::Text(json.into())).await.is_err()
+                            {
+                                break;
+                            }
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                            break;
+                        }
                     }
                 }
                 // Send responses (like pong)

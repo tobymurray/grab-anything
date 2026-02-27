@@ -49,6 +49,7 @@ Ordered work items for grab-anything. Phases 1–4 are complete. Phases 5+ are t
 
 - [x] **5.2** Add exponential backoff to WebSocket reconnection — starts at 1s, doubles on failure, caps at 30s, resets on success; `connect_impl` now returns `Ok(())` for normal disconnect vs `Err` for failed-to-open
 - [x] **5.3** Trigger HTTP sync on WebSocket reconnect — `connected_signal()` on `WebSocketService` + `Effect::new` in `setup_ws_reconnect_sync` detects false→true transitions; `trigger_reconnect_sync` always fires (even with empty pending queue) to fetch missed server mutations via `last_sync_timestamp`
+- [x] **5.4** Handle broadcast channel overflow — buffer raised 100→1000; backend catches `RecvError::Lagged(n)` and sends `WsMessage::ResyncRequired { missed: n }` instead of silently dropping; frontend `resync_trigger: RwSignal<u64>` increments on receipt; `setup_ws_resync_handler` Effect watches it and calls `trigger_reconnect_sync`; 1 wire-format test
 
 </details>
 
@@ -64,15 +65,6 @@ Ordered work items for grab-anything. Phases 1–4 are complete. Phases 5+ are t
 - [ ] Add integration test: non-whitelisted origin gets rejected
 
 **File**: `crates/backend/src/main.rs`
-
-### 5.4 Handle broadcast channel overflow
-
-- [ ] Catch `RecvError::Lagged(n)` in the WebSocket send task
-- [ ] On lag: log the count, send a "resync required" message to the client
-- [ ] Client-side: on "resync required", trigger full HTTP sync
-- [ ] Consider increasing buffer from 100 to 1000 as a simple mitigation
-
-**Files**: `crates/backend/src/state.rs`, `crates/backend/src/handlers.rs`
 
 ---
 
