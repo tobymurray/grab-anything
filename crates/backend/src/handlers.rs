@@ -13,6 +13,29 @@ use shared::{Mutation, WsMessage};
 use tracing::{debug, error, info, warn};
 use uuid::Uuid;
 
+/// Resolve the list_id for a mutation so the broadcast can be routed to the
+/// correct per-list channel. Must be called BEFORE applying the mutation because
+/// `ItemDelete` removes the row from the database.
+///
+/// Returns `None` only if the item no longer exists (already deleted by a prior
+/// mutation in the same batch — safe to skip broadcast in that case).
+async fn resolve_list_id(state: &AppState, mutation: &Mutation) -> Option<Uuid> {
+    match mutation {
+        // List mutations: target_id IS the list_id
+        Mutation::ListAdd(list) => Some(list.id),
+        Mutation::ListUpdateName { id, .. } => Some(*id),
+        Mutation::ListUpdatePosition { id, .. } => Some(*id),
+        Mutation::ListDelete(id) => Some(*id),
+        // ItemAdd carries its own list_id
+        Mutation::ItemAdd(item) => Some(item.list_id),
+        // Item update/delete mutations don't embed list_id: look it up
+        Mutation::ItemUpdateTitle { id, .. }
+        | Mutation::ItemSetComplete { id, .. }
+        | Mutation::ItemUpdatePosition { id, .. }
+        | Mutation::ItemDelete(id) => state.db.get_item_list_id(*id).await.ok().flatten(),
+    }
+}
+
 use crate::{
     capability::{AuthError, create_token, list_tokens_for_list, require_write, revoke_token, verify_token_string},
     models::{
@@ -121,7 +144,7 @@ pub async fn create_item(
     let mutation = Mutation::ItemAdd(item.to_item());
     let timestamp = chrono::Utc::now().timestamp_millis();
     state.db.log_unified_mutation(&mutation, timestamp, "api", 0).await?;
-    state.broadcast_mutation(mutation);
+    state.broadcast_to_list(default_list.id, mutation);
 
     Ok(Json(item))
 }
@@ -176,7 +199,7 @@ pub async fn update_item(
     // Log and broadcast mutations using unified mutation system
     for (idx, mutation) in mutations.iter().enumerate() {
         state.db.log_unified_mutation(mutation, now, "api", idx as i64).await?;
-        state.broadcast_mutation(mutation.clone());
+        state.broadcast_to_list(item.list_id, mutation.clone());
     }
 
     Ok(Json(item))
@@ -184,13 +207,18 @@ pub async fn update_item(
 
 /// DELETE /api/items/:id - Delete an item
 pub async fn delete_item(State(state): State<AppState>, Path(id): Path<Uuid>) -> Result<StatusCode, ApiError> {
+    // Resolve list_id BEFORE deleting: the row is gone after delete_item().
+    let list_id = state.db.get_item_list_id(id).await?;
+
     state.db.delete_item(id).await?;
 
     // Log mutation and broadcast using unified mutation system
     let mutation = Mutation::ItemDelete(id);
     let timestamp = chrono::Utc::now().timestamp_millis();
     state.db.log_unified_mutation(&mutation, timestamp, "api", 0).await?;
-    state.broadcast_mutation(mutation);
+    if let Some(list_id) = list_id {
+        state.broadcast_to_list(list_id, mutation);
+    }
 
     Ok(StatusCode::NO_CONTENT)
 }
@@ -212,6 +240,10 @@ pub async fn sync_mutations(
             mutation.mutation_type(),
             mutation.target_id()
         );
+
+        // Resolve list_id BEFORE applying: ItemDelete removes the row from the DB,
+        // so we must capture its list_id while it still exists.
+        let list_id = resolve_list_id(&state, mutation).await;
 
         // Use the unified apply_mutation() which handles:
         // - Idempotency (INSERT OR IGNORE, tombstone checking)
@@ -235,8 +267,10 @@ pub async fn sync_mutations(
                     source = "http_sync",
                     "✅ Applied mutation"
                 );
-                // Broadcast to WebSocket clients
-                state.broadcast_mutation(mutation.clone());
+                // Broadcast to WebSocket clients (only if we know the list_id)
+                if let Some(list_id) = list_id {
+                    state.broadcast_to_list(list_id, mutation.clone());
+                }
             }
             Err(e) => {
                 // Foreign key errors and other failures
@@ -297,7 +331,9 @@ async fn handle_websocket(socket: WebSocket, state: AppState) {
                 // Forward unified mutations to client
                 result = mutation_rx.recv() => {
                     match result {
-                        Ok(mutation) => {
+                        Ok((_list_id, mutation)) => {
+                            // _list_id will be used in 6.3 to filter by authorized lists.
+                            // For now (6.1) all mutations are forwarded to all clients.
                             let msg = WsMessage::UnifiedMutation {
                                 mutation,
                                 timestamp: shared::current_timestamp_ms(),
@@ -366,6 +402,9 @@ async fn handle_websocket(socket: WebSocket, state: AppState) {
                             } => {
                                 debug!("Received unified mutation: {:?}", mutation.mutation_type());
 
+                                // Resolve list_id BEFORE applying: ItemDelete removes the row.
+                                let list_id = resolve_list_id(&recv_state, &mutation).await;
+
                                 // Process unified mutation
                                 match process_unified_mutation(
                                     &recv_state,
@@ -377,8 +416,10 @@ async fn handle_websocket(socket: WebSocket, state: AppState) {
                                 .await
                                 {
                                     Ok(_) => {
-                                        // Broadcast to other clients
-                                        recv_state.broadcast_mutation(mutation);
+                                        // Broadcast to other clients (only if list_id is known)
+                                        if let Some(list_id) = list_id {
+                                            recv_state.broadcast_to_list(list_id, mutation);
+                                        }
                                     }
                                     Err(e) => {
                                         // Don't broadcast mutations that failed to apply

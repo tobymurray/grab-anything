@@ -5,6 +5,7 @@ use std::sync::{
 };
 use tokio::sync::broadcast;
 use tracing::warn;
+use uuid::Uuid;
 
 use crate::db::Database;
 
@@ -12,7 +13,12 @@ use crate::db::Database;
 #[derive(Clone)]
 pub struct AppState {
     pub db: Database,
-    pub mutation_tx: broadcast::Sender<Mutation>,
+    /// Broadcast channel for real-time mutation notifications.
+    ///
+    /// Each message is `(list_id, mutation)`. WebSocket clients filter by their
+    /// authorized list_ids (enforced in Phase 6.3). In Phase 6.1 the list_id is
+    /// carried but not yet filtered on the receiver side.
+    pub mutation_tx: broadcast::Sender<(Uuid, Mutation)>,
     /// Number of currently connected WebSocket clients.
     pub ws_client_count: Arc<AtomicUsize>,
     /// Total mutations broadcast since server start (monotonically increasing).
@@ -35,9 +41,11 @@ impl AppState {
         }
     }
 
-    /// Broadcast a unified mutation to all connected WebSocket clients.
-    /// Increments the mutation counter and logs if the channel is under pressure.
-    pub fn broadcast_mutation(&self, mutation: Mutation) {
+    /// Broadcast a mutation scoped to a specific list.
+    ///
+    /// The `list_id` is carried in the broadcast envelope so that WebSocket
+    /// clients can filter to only the lists they are authorized for (6.3).
+    pub fn broadcast_to_list(&self, list_id: Uuid, mutation: Mutation) {
         let total = self.mutation_count.fetch_add(1, Ordering::Relaxed) + 1;
         let queue_depth = self.mutation_tx.len();
 
@@ -50,11 +58,11 @@ impl AppState {
         }
 
         // We don't care if there are no receivers
-        let _ = self.mutation_tx.send(mutation);
+        let _ = self.mutation_tx.send((list_id, mutation));
     }
 
-    /// Subscribe to unified mutation broadcasts
-    pub fn subscribe_mutations(&self) -> broadcast::Receiver<Mutation> {
+    /// Subscribe to mutation broadcasts. Yields `(list_id, mutation)` pairs.
+    pub fn subscribe_mutations(&self) -> broadcast::Receiver<(Uuid, Mutation)> {
         self.mutation_tx.subscribe()
     }
 

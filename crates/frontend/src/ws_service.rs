@@ -1,7 +1,7 @@
 use crate::app_config::FrontendConfig;
+use crate::log_debug;
 use futures::{FutureExt, SinkExt, StreamExt, channel::mpsc, select};
 use gloo_net::websocket::{Message, futures::WebSocket};
-use crate::log_debug;
 use leptos::prelude::*;
 use shared::{Mutation, WsMessage};
 
@@ -34,7 +34,11 @@ impl WebSocketService {
         let (tx, rx) = mpsc::unbounded::<MutationWithMetadata>();
         let sender = StoredValue::new(tx);
 
-        let service = Self { connected, resync_trigger, sender };
+        let service = Self {
+            connected,
+            resync_trigger,
+            sender,
+        };
 
         // Start connection in background
         service.connect(on_unified_mutation, rx);

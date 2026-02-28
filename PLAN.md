@@ -76,27 +76,60 @@ Ordered work items for grab-anything. Phases 1–4 and most of Phase 5/7 are com
 
 ---
 
-## Phase 6: Decide on capability auth
+## Phase 6: Multi-user auth via capability tokens
 
-The token system is built across 4 files but enforces nothing. Pick one:
+**Decision**: Enforce the existing capability token system. No user accounts. Possession of a token grants access to exactly one list. Sharing = sharing a write-token URL. Multi-device = share your write token with yourself.
 
-### Option A: Enforce it
+**Auth transport**: `Authorization: Bearer TOKEN` header for HTTP; `?token=TOKEN` query param for WebSocket handshake (browsers don't support custom WS headers). Each sync request is scoped to one list; the list_id is inferred from the verified token.
 
-- [ ] Add Axum middleware that extracts token from query param or `Authorization` header
-- [ ] Apply to all data endpoints (items, lists, sync, WebSocket)
-- [ ] Write integration tests for auth enforcement
-- [ ] Update `openapi.yaml` with security schemes
+**Broadcast isolation**: Replace the global `broadcast::Sender<Mutation>` with a tagged channel `broadcast::Sender<(Uuid, Mutation)>` where the `Uuid` is the `list_id`. WebSocket clients filter by their authorized list_ids (6.3). This prevents mutations leaking across lists.
 
-### Option B: Remove it (recommended if single-user)
+### 6.1 — Per-list broadcast channel (backend infrastructure)
 
-- [ ] Delete `capability.rs`
-- [ ] Remove token endpoints from `handlers.rs` and `main.rs`
-- [ ] Remove `share_tokens` table from migrations
-- [ ] Remove `Permission` from shared crate
-- [ ] Remove token storage from `db_service.rs` and `store.rs`
-- [ ] Remove token logic from `sync_service.rs`
+- [x] Change `AppState.mutation_tx` type from `broadcast::Sender<Mutation>` to `broadcast::Sender<(Uuid, Mutation)>`
+- [x] Rename `broadcast_mutation()` → `broadcast_to_list(list_id, mutation)`
+- [x] Add `get_item_list_id(item_id)` DB helper (for pre-delete list_id lookup)
+- [x] Add `resolve_list_id(state, mutation)` handler helper (DB lookup for item mutations)
+- [x] Update all broadcast call sites in `handlers.rs` to supply `list_id`
+- [x] Update WS send task to destructure `(list_id, mutation)` from broadcast
 
-Either option is better than the current state of "built but not enforced."
+### 6.2 — Token enforcement on HTTP endpoints
+
+- [ ] Add `ExtractToken` extractor: reads `Authorization: Bearer TOKEN` or `?token=TOKEN`, calls `verify_token()`, yields `TokenInfo { list_id, permission }`
+- [ ] Apply to all data routes: `GET /api/lists`, `POST /api/sync`, `GET/POST/DELETE /api/items`
+- [ ] `POST /api/sync`: filter returned mutations to `token.list_id`; reject incoming mutations that don't match `token.list_id`
+- [ ] `GET /api/lists`: return only the list identified by `token.list_id`
+- [ ] Write integration tests: 403 with no token, 403 with wrong list token, 200 with valid token
+
+### 6.3 — WebSocket auth (single connection, multi-list)
+
+- [ ] Add `WsMessage::Auth { tokens: Vec<String> }` and `WsMessage::AuthAck { subscribed_lists: Vec<Uuid> }` variants to shared crate
+- [ ] WS handler: on connect, wait up to 5 s for `Auth` message; verify all tokens; subscribe to each list's broadcast channel; send `AuthAck`
+- [ ] WS send task: filter `(list_id, mutation)` pairs — only forward if `list_id` is in the client's authorized set
+- [ ] WS recv task: verify incoming mutation's `list_id` is in authorized set before applying
+- [ ] Write tests: unauthenticated WS closes after 5 s; authed client receives only its lists' mutations
+
+### 6.4 — Frontend: send tokens
+
+- [ ] Load token from IndexedDB per list_id before all HTTP requests
+- [ ] Include `Authorization: Bearer {token}` header in all fetch calls (sync, REST)
+- [ ] Include `?token={token}` in WebSocket URL
+- [ ] After WS connect, send `WsMessage::Auth { tokens: all_stored_tokens }`
+- [ ] Handle 403 responses: clear bad token, redirect to home with error message
+
+### 6.5 — Frontend: share flow
+
+- [ ] "Share" button on list: `POST /api/lists/{id}/tokens/authorized?token=MY_TOKEN` → get new write token
+- [ ] Show copyable URL: `https://app.example.com/join/{new_token}`
+- [ ] Add `/join/:token` Leptos route:
+  - `GET /api/tokens/info?token=TOKEN` → list name + list_id
+  - Show "Accept access to '{list name}'?" confirmation
+  - On accept: save token to IndexedDB, sync list, redirect to `/list/{list_id}`
+
+### 6.6 — Fix CORS
+
+- [ ] Move CORS fix here (was 5.1): parse `CORS_ORIGINS` into `Vec<HeaderValue>`, apply strict `CorsLayer`
+- [ ] Write integration test: request from non-whitelisted origin is rejected
 
 ---
 

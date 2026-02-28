@@ -311,6 +311,29 @@ impl Database {
         Ok(())
     }
 
+    /// Return the list_id for an item. Used to route broadcast messages for item
+    /// mutations that don't embed their list_id (ItemDelete, ItemUpdateTitle, etc.).
+    /// Must be called BEFORE the item is deleted; returns None if the item is not found.
+    pub async fn get_item_list_id(&self, item_id: Uuid) -> Result<Option<Uuid>> {
+        let row = sqlx::query(
+            r#"
+            SELECT list_id FROM items WHERE id = ?
+            "#,
+        )
+        .bind(item_id.to_string())
+        .fetch_optional(&self.pool)
+        .await?;
+
+        match row {
+            Some(row) => {
+                use sqlx::Row;
+                let list_id_str: String = row.try_get("list_id")?;
+                Ok(Some(Uuid::parse_str(&list_id_str)?))
+            }
+            None => Ok(None),
+        }
+    }
+
     pub async fn get_mutations_since(&self, timestamp: i64) -> Result<Vec<MutationRecord>> {
         let records = sqlx::query_as::<_, MutationRecord>(
             r#"

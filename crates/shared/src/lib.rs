@@ -489,7 +489,9 @@ pub enum WsMessage {
     },
     /// Server broadcast channel overflowed; the client missed `missed` mutations.
     /// Client must perform a full HTTP sync to recover.
-    ResyncRequired { missed: u64 },
+    ResyncRequired {
+        missed: u64,
+    },
     Ping,
     Pong,
 }
