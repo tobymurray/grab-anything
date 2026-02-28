@@ -14,7 +14,7 @@ use axum::{
     http::StatusCode,
     response::{IntoResponse, Response},
 };
-use rand::Rng;
+use rand::RngExt;
 use shared::Permission;
 use sqlx::{Row, SqlitePool};
 use uuid::Uuid;
@@ -36,9 +36,8 @@ impl CapabilityToken {
     /// Generate a new random capability token
     /// Uses cryptographically secure random number generator
     pub fn generate() -> Self {
-        let mut rng = rand::thread_rng();
         let mut bytes = [0u8; TOKEN_LENGTH];
-        rng.fill(&mut bytes);
+        rand::rng().fill(&mut bytes);
 
         // Encode as base64url for URL safety (no padding)
         let token = base64_url::encode(&bytes);
