@@ -135,13 +135,10 @@ impl Mutation {
     /// Apply mutation to in-memory list state (idempotent)
     pub fn apply_to_lists(&self, lists: &mut Vec<List>) {
         match self {
-            Mutation::ListAdd(list) => {
-                // Only add if list doesn't already exist (idempotent)
-                if !lists.iter().any(|l| l.id == list.id) {
-                    lists.push(list.clone());
-                    // Re-sort by position
-                    lists.sort_by(|a, b| a.position.partial_cmp(&b.position).unwrap());
-                }
+            Mutation::ListAdd(list) if !lists.iter().any(|l| l.id == list.id) => {
+                // Idempotent: only add if absent.
+                lists.push(list.clone());
+                lists.sort_by(|a, b| a.position.partial_cmp(&b.position).unwrap());
             }
             Mutation::ListUpdateName { id, name, updated_at } => {
                 if let Some(list) = lists.iter_mut().find(|l| l.id == *id) {
@@ -171,13 +168,10 @@ impl Mutation {
     /// Apply mutation to in-memory item state (idempotent)
     pub fn apply_to_items(&self, items: &mut Vec<Item>) {
         match self {
-            Mutation::ItemAdd(item) => {
-                // Only add if item doesn't already exist (idempotent)
-                if !items.iter().any(|i| i.id == item.id) {
-                    items.push(item.clone());
-                    // Re-sort by position
-                    items.sort_by(|a, b| a.position.partial_cmp(&b.position).unwrap());
-                }
+            Mutation::ItemAdd(item) if !items.iter().any(|i| i.id == item.id) => {
+                // Idempotent: only add if absent.
+                items.push(item.clone());
+                items.sort_by(|a, b| a.position.partial_cmp(&b.position).unwrap());
             }
             Mutation::ItemUpdateTitle { id, title, updated_at } => {
                 if let Some(item) = items.iter_mut().find(|i| i.id == *id) {
