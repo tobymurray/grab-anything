@@ -7,7 +7,7 @@ use sqlx::{
 use std::str::FromStr;
 use uuid::Uuid;
 
-use crate::models::{DbItem, DbList, MutationRecord};
+use crate::models::DbItem;
 
 #[derive(Clone)]
 pub struct Database {
@@ -187,58 +187,7 @@ impl Database {
         Ok(())
     }
 
-    /// Ensures a default list exists (used by legacy create_item endpoint)
-    /// Creates "My List" only when needed, not on every backend startup
-    pub async fn ensure_default_list_for_legacy_api(&self) -> Result<DbList> {
-        // Try to get existing default list
-        match self.get_default_list().await {
-            Ok(list) => return Ok(list),
-            Err(_) => {
-                // No default list exists - create one
-            }
-        }
-
-        // Create default list
-        let id = Uuid::new_v4();
-        let now = chrono::Utc::now().timestamp_millis();
-
-        sqlx::query(
-            r#"
-            INSERT INTO lists (id, name, created_at, updated_at, position, is_default)
-            VALUES (?, ?, ?, ?, ?, ?)
-            "#,
-        )
-        .bind(id.to_string())
-        .bind("My List")
-        .bind(now)
-        .bind(now)
-        .bind(1.0)
-        .bind(1) // is_default = true
-        .execute(&self.pool)
-        .await?;
-
-        tracing::info!("✅ Created default list on-demand with id: {}", id);
-
-        self.get_list(id)
-            .await?
-            .ok_or_else(|| anyhow::anyhow!("Failed to retrieve newly created list"))
-    }
-
     // Items CRUD
-    pub async fn get_all_items(&self) -> Result<Vec<DbItem>> {
-        let items = sqlx::query_as::<_, DbItem>(
-            r#"
-            SELECT id, list_id, title, completed, position, created_at, updated_at
-            FROM items
-            ORDER BY position ASC
-            "#,
-        )
-        .fetch_all(&self.pool)
-        .await?;
-
-        Ok(items)
-    }
-
     pub async fn get_item(&self, id: Uuid) -> Result<Option<DbItem>> {
         let item = sqlx::query_as::<_, DbItem>(
             r#"
@@ -332,22 +281,6 @@ impl Database {
             }
             None => Ok(None),
         }
-    }
-
-    pub async fn get_mutations_since(&self, timestamp: i64) -> Result<Vec<MutationRecord>> {
-        let records = sqlx::query_as::<_, MutationRecord>(
-            r#"
-            SELECT id, mutation_type, target_id, list_id, data, timestamp, device_id, sequence_number
-            FROM mutations
-            WHERE timestamp > ?
-            ORDER BY timestamp ASC, device_id ASC, sequence_number ASC
-            "#,
-        )
-        .bind(timestamp)
-        .fetch_all(&self.pool)
-        .await?;
-
-        Ok(records)
     }
 
     // List operations
