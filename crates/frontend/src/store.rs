@@ -594,7 +594,7 @@ impl ItemStore {
         let online_callback = Closure::<dyn FnMut(web_sys::Event)>::new(move |_event: web_sys::Event| {
             log_debug!("🌐 Network: ONLINE - triggering immediate sync");
             network_signal.set(true);
-            store_for_online.trigger_immediate_sync();
+            store_for_online.run_sync("network-online", false);
         });
 
         let _ = window.add_event_listener_with_callback("online", online_callback.as_ref().unchecked_ref());
@@ -612,80 +612,32 @@ impl ItemStore {
     }
 
     /// Trigger immediate sync (called when network comes back online)
-    fn trigger_immediate_sync(&self) {
+    /// Single HTTP-sync handler used by every trigger (immediate, periodic, WS
+    /// reconnect, broadcast-overflow resync).
+    ///
+    /// `label` is used only for logging.
+    ///
+    /// `force_when_empty`:
+    ///   - `false` (immediate, periodic): skip the round-trip when there are no
+    ///     pending mutations to flush.
+    ///   - `true` (reconnect, resync): fire even with an empty queue so the
+    ///     `last_sync_timestamp` fetches server mutations missed during the gap.
+    ///
+    /// On success: clears the pending queue and applies any server mutations.
+    /// On failure: retriable errors leave pending intact; non-retriable errors
+    /// move the (sorted) pending batch to `failed_mutations` and clear pending.
+    fn run_sync(&self, label: &'static str, force_when_empty: bool) {
         if !self.config.enable_server_sync.get_untracked() {
             return;
         }
 
         let mut pending = self.pending_mutations.get_untracked();
-        if !pending.is_empty() {
-            log_debug!("🔄 Immediate sync: {} pending mutations", pending.len());
-
-            // Sort mutations by dependency to ensure lists sync before items
-            Mutation::sort_by_dependency(&mut pending);
-            log_debug!("📋 Sorted mutations by dependency (lists first)");
-
-            let store_copy = *self;
-            let pending_mutations = self.pending_mutations;
-            let failed_mutations = self.failed_mutations;
-            let db = self.db;
-
-            store_copy.sync_with_token(pending.clone(), move |result| match result {
-                Ok(server_mutations) => {
-                    // HTTP sync successful - clear pending queue
-                    pending_mutations.set(Vec::new());
-                    log_debug!("✅ Immediate sync complete, cleared pending queue");
-
-                    // Persist cleared queue to IndexedDB
-                    db.with_value(|db| {
-                        db.clear_pending_mutations();
-                    });
-
-                    if !server_mutations.is_empty() {
-                        log_debug!("📥 Applying {} mutations from server", server_mutations.len());
-                        store_copy.apply_server_mutations(server_mutations);
-                    }
-                }
-                Err(e) => {
-                    log_debug!("❌ Immediate sync failed: {} (retriable: {})", e, e.is_retriable());
-
-                    // Classify error and handle accordingly
-                    if !e.is_retriable() {
-                        // Move to failed mutations queue
-                        failed_mutations.update(|failed| {
-                            for mutation in &pending {
-                                failed.push((mutation.clone(), e.clone()));
-                            }
-                        });
-                        // Clear pending queue since these are now in failed queue
-                        pending_mutations.set(Vec::new());
-                        db.with_value(|db| {
-                            db.clear_pending_mutations();
-                        });
-                        log_debug!("⚠️  Moved {} mutations to failed queue (non-retriable)", pending.len());
-                    }
-                    // For retriable errors, mutations stay in pending queue and will retry
-                }
-            });
-        }
-    }
-
-    /// HTTP sync triggered on WebSocket reconnection.
-    /// Unlike `trigger_immediate_sync`, this always fires even with an empty pending queue,
-    /// so it fetches server mutations missed during the disconnect window via `last_sync_timestamp`.
-    fn trigger_reconnect_sync(&self) {
-        if !self.config.enable_server_sync.get_untracked() {
+        if pending.is_empty() && !force_when_empty {
             return;
         }
-
-        let mut pending = self.pending_mutations.get_untracked();
-        let pending_count = pending.len();
         Mutation::sort_by_dependency(&mut pending);
 
-        log_debug!(
-            "🔄 WS reconnect sync: flushing {} pending mutations + fetching missed server mutations",
-            pending_count
-        );
+        log_debug!("🔄 {} sync: {} pending mutation(s)", label, pending.len());
 
         let store_copy = *self;
         let pending_mutations = self.pending_mutations;
@@ -694,24 +646,23 @@ impl ItemStore {
 
         store_copy.sync_with_token(pending.clone(), move |result| match result {
             Ok(server_mutations) => {
-                if pending_count > 0 {
+                if !pending.is_empty() {
                     pending_mutations.set(Vec::new());
                     db.with_value(|db| db.clear_pending_mutations());
-                    log_debug!("✅ WS reconnect sync: cleared {} pending mutations", pending_count);
+                    log_debug!("✅ {} sync: cleared {} pending mutation(s)", label, pending.len());
                 }
                 if !server_mutations.is_empty() {
                     log_debug!(
-                        "📥 WS reconnect sync: applying {} missed server mutations",
+                        "📥 {} sync: applying {} mutation(s) from server",
+                        label,
                         server_mutations.len()
                     );
                     store_copy.apply_server_mutations(server_mutations);
-                } else {
-                    log_debug!("✅ WS reconnect sync: no missed server mutations");
                 }
             }
             Err(e) => {
-                log_debug!("❌ WS reconnect sync failed: {} (retriable: {})", e, e.is_retriable());
-                if !e.is_retriable() && pending_count > 0 {
+                log_debug!("❌ {} sync failed: {} (retriable: {})", label, e, e.is_retriable());
+                if !e.is_retriable() && !pending.is_empty() {
                     failed_mutations.update(|failed| {
                         for mutation in &pending {
                             failed.push((mutation.clone(), e.clone()));
@@ -719,8 +670,13 @@ impl ItemStore {
                     });
                     pending_mutations.set(Vec::new());
                     db.with_value(|db| db.clear_pending_mutations());
+                    log_debug!(
+                        "⚠️  {} sync: moved {} mutation(s) to failed queue (non-retriable)",
+                        label,
+                        pending.len()
+                    );
                 }
-                // For retriable errors, mutations stay in pending queue and will retry
+                // Retriable errors: leave pending queue alone for the next trigger.
             }
         });
     }
@@ -739,7 +695,7 @@ impl ItemStore {
 
             if connected && !was_connected {
                 log_debug!("🔗 WebSocket reconnected — triggering HTTP sync for missed mutations");
-                store.trigger_reconnect_sync();
+                store.run_sync("ws-reconnect", true);
             }
         });
     }
@@ -757,83 +713,19 @@ impl ItemStore {
                     "📡 Broadcast overflow detected ({} total missed) — triggering HTTP sync",
                     missed
                 );
-                store.trigger_reconnect_sync();
+                store.run_sync("ws-resync", true);
             }
         });
     }
 
     fn start_periodic_sync(&self) {
-        let pending_mutations = self.pending_mutations;
-        let failed_mutations = self.failed_mutations;
         let store_copy = *self;
-        let sync_enabled = self.config.enable_server_sync;
         let sync_interval = self.config.sync_interval_ms;
-        let db = self.db;
 
         leptos::task::spawn_local(async move {
             loop {
-                // Wait for sync interval
                 gloo_timers::future::TimeoutFuture::new(sync_interval).await;
-
-                // Only sync if enabled
-                if !sync_enabled.get_untracked() {
-                    continue;
-                }
-
-                // Get pending mutations (don't clear yet - wait for confirmation)
-                let mut mutations = pending_mutations.with_untracked(|p| p.clone());
-
-                if !mutations.is_empty() {
-                    // Sort mutations by dependency to ensure lists sync before items
-                    Mutation::sort_by_dependency(&mut mutations);
-
-                    log_debug!(
-                        "📤 Syncing {} mutations to server via HTTP (dependency-ordered)",
-                        mutations.len()
-                    );
-
-                    // Sync with server (with token authentication)
-                    store_copy.sync_with_token(mutations.clone(), move |result| match result {
-                        Ok(server_mutations) => {
-                            // HTTP sync successful - clear pending queue
-                            pending_mutations.set(Vec::new());
-                            log_debug!("✅ HTTP sync complete, cleared pending queue");
-
-                            // Persist cleared queue to IndexedDB
-                            db.with_value(|db| {
-                                db.clear_pending_mutations();
-                            });
-
-                            if !server_mutations.is_empty() {
-                                log_debug!("📥 Applying {} mutations from server", server_mutations.len());
-                                store_copy.apply_server_mutations(server_mutations);
-                            }
-                        }
-                        Err(e) => {
-                            log_debug!("❌ Periodic sync failed: {} (retriable: {})", e, e.is_retriable());
-
-                            // Classify error and handle accordingly
-                            if !e.is_retriable() {
-                                // Move to failed mutations queue
-                                failed_mutations.update(|failed| {
-                                    for mutation in &mutations {
-                                        failed.push((mutation.clone(), e.clone()));
-                                    }
-                                });
-                                // Clear pending queue since these are now in failed queue
-                                pending_mutations.set(Vec::new());
-                                db.with_value(|db| {
-                                    db.clear_pending_mutations();
-                                });
-                                log_debug!(
-                                    "⚠️  Moved {} mutations to failed queue (non-retriable)",
-                                    mutations.len()
-                                );
-                            }
-                            // For retriable errors, mutations stay in pending queue and will retry
-                        }
-                    });
-                }
+                store_copy.run_sync("periodic", false);
             }
         });
     }
