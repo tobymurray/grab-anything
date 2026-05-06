@@ -448,9 +448,33 @@ impl Database {
     ) -> Result<()> {
         let mut tx = self.pool.begin().await?;
 
+        // For item update/delete mutations, resolve the list_id from the DB before logging.
+        // The item still exists at this point (log is written before the actual mutation),
+        // so the lookup is safe. This ensures all mutation log rows carry a non-NULL list_id.
+        let resolved_list_id: Option<Uuid> = match mutation {
+            Mutation::ItemUpdateTitle { id, .. }
+            | Mutation::ItemSetComplete { id, .. }
+            | Mutation::ItemUpdatePosition { id, .. }
+            | Mutation::ItemDelete(id) => {
+                let row: Option<(String,)> = sqlx::query_as("SELECT list_id FROM items WHERE id = ?")
+                    .bind(id.to_string())
+                    .fetch_optional(&mut *tx)
+                    .await?;
+                row.and_then(|(s,)| Uuid::parse_str(&s).ok())
+            }
+            _ => mutation.list_id(),
+        };
+
         // Log mutation first (audit trail)
-        self.log_unified_mutation_tx(&mut tx, mutation, timestamp, device_id, sequence_number)
-            .await?;
+        self.log_unified_mutation_tx(
+            &mut tx,
+            mutation,
+            resolved_list_id,
+            timestamp,
+            device_id,
+            sequence_number,
+        )
+        .await?;
 
         // Apply mutation to appropriate table
         match mutation {
@@ -656,17 +680,21 @@ impl Database {
         Ok(())
     }
 
-    /// Log a unified mutation to the mutations table (standalone)
+    /// Log a unified mutation to the mutations table (standalone, outside a transaction).
+    ///
+    /// `list_id` must be supplied by the caller. For list mutations and `ItemAdd` the
+    /// list_id is available from the mutation itself; for item update/delete the caller
+    /// should pass the item's list_id (resolved before any deletion takes place).
     pub async fn log_unified_mutation(
         &self,
         mutation: &Mutation,
+        list_id: Option<Uuid>,
         timestamp: i64,
         device_id: &str,
         sequence_number: i64,
     ) -> Result<()> {
         let mutation_type = mutation.mutation_type();
         let target_id = mutation.target_id();
-        let list_id = mutation.list_id();
         let data = serde_json::to_string(mutation)?;
 
         sqlx::query(
@@ -688,18 +716,23 @@ impl Database {
         Ok(())
     }
 
-    /// Log a unified mutation within an existing transaction
+    /// Log a unified mutation within an existing transaction.
+    ///
+    /// `resolved_list_id` overrides the list_id embedded in the mutation.  Callers
+    /// that have already done a DB lookup (e.g. for item update/delete mutations
+    /// that don't carry a list_id) pass the pre-resolved value here.
     async fn log_unified_mutation_tx(
         &self,
         tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
         mutation: &Mutation,
+        resolved_list_id: Option<Uuid>,
         timestamp: i64,
         device_id: &str,
         sequence_number: i64,
     ) -> Result<()> {
         let mutation_type = mutation.mutation_type();
         let target_id = mutation.target_id();
-        let list_id = mutation.list_id();
+        let list_id = resolved_list_id;
         let data = serde_json::to_string(mutation)?;
 
         sqlx::query(
@@ -719,6 +752,43 @@ impl Database {
         .await?;
 
         Ok(())
+    }
+
+    /// Get mutations for a specific list since a given timestamp.
+    ///
+    /// Because all mutation log rows now carry a non-NULL `list_id` (resolved
+    /// during `apply_mutation`), this query correctly filters to only the
+    /// mutations that affect the requested list.
+    pub async fn get_mutations_since_unified_for_list(
+        &self,
+        timestamp: i64,
+        list_id: Uuid,
+    ) -> Result<Vec<(Mutation, i64, String, i64)>> {
+        let records = sqlx::query(
+            r#"
+            SELECT data, timestamp, device_id, sequence_number
+            FROM mutations
+            WHERE timestamp > ? AND list_id = ?
+            ORDER BY timestamp ASC, device_id ASC, sequence_number ASC
+            "#,
+        )
+        .bind(timestamp)
+        .bind(list_id.to_string())
+        .fetch_all(&self.pool)
+        .await?;
+
+        let mut mutations = Vec::new();
+        for record in records {
+            let data: String = record.try_get("data")?;
+            let ts: i64 = record.try_get("timestamp")?;
+            let device_id: String = record.try_get("device_id")?;
+            let sequence_number: i64 = record.try_get("sequence_number")?;
+
+            let mutation: Mutation = serde_json::from_str(&data)?;
+            mutations.push((mutation, ts, device_id, sequence_number));
+        }
+
+        Ok(mutations)
     }
 
     /// Get mutations since a given timestamp, ordered by (timestamp, device_id, sequence_number)

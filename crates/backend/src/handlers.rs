@@ -7,9 +7,12 @@ use axum::{
     http::StatusCode,
     response::{IntoResponse, Response},
 };
-use futures::{sink::SinkExt, stream::StreamExt};
-use serde::Deserialize;
+use futures::{
+    sink::SinkExt,
+    stream::{SplitSink, SplitStream, StreamExt},
+};
 use shared::{Mutation, WsMessage};
+use std::{collections::HashSet, sync::Arc};
 use tracing::{debug, error, info, warn};
 use uuid::Uuid;
 
@@ -37,7 +40,10 @@ async fn resolve_list_id(state: &AppState, mutation: &Mutation) -> Option<Uuid> 
 }
 
 use crate::{
-    capability::{AuthError, create_token, list_tokens_for_list, require_write, revoke_token, verify_token_string},
+    capability::{
+        AuthError, ExtractToken, TokenQuery, create_token, list_tokens_for_list, require_write, revoke_token,
+        verify_token, verify_token_string,
+    },
     models::{
         CreateItemRequest, CreateListRequest, CreateTokenRequest, CreateTokenResponse, DbItem, DbList, SyncRequest,
         SyncResponse, TokenInfoResponse, UpdateItemRequest,
@@ -45,18 +51,13 @@ use crate::{
     state::AppState,
 };
 
-/// Query parameter for token extraction
-#[derive(Deserialize)]
-pub struct TokenQuery {
-    pub token: String,
-}
-
 /// Error type for handlers
 #[derive(Debug)]
 pub enum ApiError {
     Database(anyhow::Error),
     NotFound,
     BadRequest(String),
+    Forbidden(String),
 }
 
 impl IntoResponse for ApiError {
@@ -68,6 +69,7 @@ impl IntoResponse for ApiError {
             }
             ApiError::NotFound => (StatusCode::NOT_FOUND, "Not found").into_response(),
             ApiError::BadRequest(msg) => (StatusCode::BAD_REQUEST, msg).into_response(),
+            ApiError::Forbidden(msg) => (StatusCode::FORBIDDEN, msg).into_response(),
         }
     }
 }
@@ -78,16 +80,36 @@ impl From<anyhow::Error> for ApiError {
     }
 }
 
-/// GET /api/items - Get all items
-pub async fn get_items(State(state): State<AppState>) -> Result<Json<Vec<DbItem>>, ApiError> {
-    let items = state.db.get_all_items().await?;
+impl From<AuthError> for ApiError {
+    fn from(e: AuthError) -> Self {
+        match e {
+            AuthError::InvalidToken => ApiError::Forbidden("Invalid, expired, or revoked capability token".to_string()),
+            AuthError::InsufficientPermission => {
+                ApiError::Forbidden("Insufficient permissions for this operation".to_string())
+            }
+            AuthError::InternalError => ApiError::Database(anyhow::anyhow!("Auth internal error")),
+        }
+    }
+}
+
+/// GET /api/items - Get all items accessible to the token's list
+pub async fn get_items(
+    ExtractToken(token): ExtractToken,
+    State(state): State<AppState>,
+) -> Result<Json<Vec<DbItem>>, ApiError> {
+    let items = state.db.get_items_for_list(token.list_id).await?;
     Ok(Json(items))
 }
 
-/// GET /api/lists - Get all lists
-pub async fn get_lists(State(state): State<AppState>) -> Result<Json<Vec<DbList>>, ApiError> {
-    let lists = state.db.get_all_lists().await?;
-    Ok(Json(lists))
+/// GET /api/lists - Get the single list the token grants access to
+pub async fn get_lists(
+    ExtractToken(token): ExtractToken,
+    State(state): State<AppState>,
+) -> Result<Json<Vec<DbList>>, ApiError> {
+    match state.db.get_list(token.list_id).await? {
+        Some(list) => Ok(Json(vec![list])),
+        None => Ok(Json(vec![])),
+    }
 }
 
 /// POST /api/lists - Create a new list
@@ -116,22 +138,22 @@ pub async fn create_list(
     Ok(Json(list))
 }
 
-/// POST /api/items - Create a new item
+/// POST /api/items - Create a new item in the token's list (requires write permission)
 pub async fn create_item(
+    ExtractToken(token): ExtractToken,
     State(state): State<AppState>,
     Json(req): Json<CreateItemRequest>,
 ) -> Result<Json<DbItem>, ApiError> {
-    // Get or create the default list (only creates if none exists)
-    let default_list = state.db.ensure_default_list_for_legacy_api().await?;
+    require_write(&token).map_err(ApiError::from)?;
 
-    // Get the highest position for items in the default list
-    let items = state.db.get_items_for_list(default_list.id).await?;
+    // Get the highest position for items in token's list
+    let items = state.db.get_items_for_list(token.list_id).await?;
     let max_position = items.iter().map(|i| i.position).fold(0.0, f64::max);
 
     let now = chrono::Utc::now().timestamp_millis();
     let item = DbItem {
         id: Uuid::new_v4(),
-        list_id: default_list.id,
+        list_id: token.list_id,
         title: req.title,
         completed: false,
         position: max_position + 1.0,
@@ -143,19 +165,31 @@ pub async fn create_item(
     // Log mutation and broadcast using unified mutation system
     let mutation = Mutation::ItemAdd(item.to_item());
     let timestamp = chrono::Utc::now().timestamp_millis();
-    state.db.log_unified_mutation(&mutation, timestamp, "api", 0).await?;
-    state.broadcast_to_list(default_list.id, mutation);
+    state
+        .db
+        .log_unified_mutation(&mutation, Some(token.list_id), timestamp, "api", 0)
+        .await?;
+    state.broadcast_to_list(token.list_id, mutation);
 
     Ok(Json(item))
 }
 
-/// POST /api/items/:id - Update an item
+/// POST /api/items/:id - Update an item (requires write permission; token must own the item's list)
 pub async fn update_item(
+    ExtractToken(token): ExtractToken,
     State(state): State<AppState>,
     Path(id): Path<Uuid>,
     Json(req): Json<UpdateItemRequest>,
 ) -> Result<Json<DbItem>, ApiError> {
+    require_write(&token).map_err(ApiError::from)?;
+
     let mut item = state.db.get_item(id).await?.ok_or(ApiError::NotFound)?;
+
+    if item.list_id != token.list_id {
+        return Err(ApiError::Forbidden(
+            "This token does not grant access to this item".to_string(),
+        ));
+    }
 
     let mut mutations = Vec::new();
     let now = chrono::Utc::now().timestamp_millis();
@@ -198,40 +232,67 @@ pub async fn update_item(
 
     // Log and broadcast mutations using unified mutation system
     for (idx, mutation) in mutations.iter().enumerate() {
-        state.db.log_unified_mutation(mutation, now, "api", idx as i64).await?;
+        state
+            .db
+            .log_unified_mutation(mutation, Some(item.list_id), now, "api", idx as i64)
+            .await?;
         state.broadcast_to_list(item.list_id, mutation.clone());
     }
 
     Ok(Json(item))
 }
 
-/// DELETE /api/items/:id - Delete an item
-pub async fn delete_item(State(state): State<AppState>, Path(id): Path<Uuid>) -> Result<StatusCode, ApiError> {
+/// DELETE /api/items/:id - Delete an item (requires write permission; token must own the item's list)
+pub async fn delete_item(
+    ExtractToken(token): ExtractToken,
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+) -> Result<StatusCode, ApiError> {
+    require_write(&token).map_err(ApiError::from)?;
+
     // Resolve list_id BEFORE deleting: the row is gone after delete_item().
-    let list_id = state.db.get_item_list_id(id).await?;
+    let list_id = state.db.get_item_list_id(id).await?.ok_or(ApiError::NotFound)?;
+
+    if list_id != token.list_id {
+        return Err(ApiError::Forbidden(
+            "This token does not grant access to this item".to_string(),
+        ));
+    }
 
     state.db.delete_item(id).await?;
 
     // Log mutation and broadcast using unified mutation system
     let mutation = Mutation::ItemDelete(id);
     let timestamp = chrono::Utc::now().timestamp_millis();
-    state.db.log_unified_mutation(&mutation, timestamp, "api", 0).await?;
-    if let Some(list_id) = list_id {
-        state.broadcast_to_list(list_id, mutation);
-    }
+    state
+        .db
+        .log_unified_mutation(&mutation, Some(list_id), timestamp, "api", 0)
+        .await?;
+    state.broadcast_to_list(list_id, mutation);
 
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// POST /api/sync - Sync mutations with server
+/// POST /api/sync - Sync mutations with server (requires write permission)
+///
+/// Incoming mutations are validated against `token.list_id`: any mutation that
+/// targets a different list is rejected with 403. Returned mutations are also
+/// filtered to only those belonging to `token.list_id`.
 pub async fn sync_mutations(
+    ExtractToken(token): ExtractToken,
     State(state): State<AppState>,
     Json(req): Json<SyncRequest>,
 ) -> Result<Json<SyncResponse>, ApiError> {
-    tracing::info!("📥 Sync request with {} mutations", req.mutations.len());
+    require_write(&token).map_err(ApiError::from)?;
 
-    // Apply client mutations to server using unified mutation system
-    // Mutations should already be dependency-ordered (lists before items) by frontend
+    tracing::info!(
+        "📥 Sync request with {} mutations for list {}",
+        req.mutations.len(),
+        token.list_id
+    );
+
+    // Apply client mutations to server using unified mutation system.
+    // Mutations should already be dependency-ordered (lists before items) by frontend.
     for (idx, mutation) in req.mutations.iter().enumerate() {
         tracing::debug!(
             "Processing mutation {}/{}: {} (target: {})",
@@ -245,15 +306,28 @@ pub async fn sync_mutations(
         // so we must capture its list_id while it still exists.
         let list_id = resolve_list_id(&state, mutation).await;
 
-        // Use the unified apply_mutation() which handles:
-        // - Idempotency (INSERT OR IGNORE, tombstone checking)
-        // - Foreign key validation (list existence for items)
-        // - Cascade deletes (via FK constraints)
-        // - Mutation logging (audit trail)
-        // - Tombstone checking (prevents resurrection)
+        // Validate: if we can resolve the list_id, it must match the token.
+        // If list_id is None (item not found / already deleted), apply anyway —
+        // it will be a no-op and no broadcast is needed.
+        if let Some(lid) = list_id
+            && lid != token.list_id
+        {
+            tracing::warn!(
+                mutation_type = mutation.mutation_type(),
+                target_id = %mutation.target_id(),
+                mutation_list = %lid,
+                token_list = %token.list_id,
+                "Rejected mutation: list_id mismatch"
+            );
+            return Err(ApiError::Forbidden(format!(
+                "Mutation targets list {lid} but token grants access to {}",
+                token.list_id
+            )));
+        }
+
         let timestamp = chrono::Utc::now().timestamp_millis();
         let device_id = req.device_id.as_deref().unwrap_or("unknown");
-        let sequence_number = idx as i64; // Use mutation index as sequence number
+        let sequence_number = idx as i64;
 
         match state
             .db
@@ -267,13 +341,11 @@ pub async fn sync_mutations(
                     source = "http_sync",
                     "✅ Applied mutation"
                 );
-                // Broadcast to WebSocket clients (only if we know the list_id)
-                if let Some(list_id) = list_id {
-                    state.broadcast_to_list(list_id, mutation.clone());
+                if let Some(lid) = list_id {
+                    state.broadcast_to_list(lid, mutation.clone());
                 }
             }
             Err(e) => {
-                // Foreign key errors and other failures
                 tracing::error!(
                     mutation_type = mutation.mutation_type(),
                     target_id = %mutation.target_id(),
@@ -281,17 +353,18 @@ pub async fn sync_mutations(
                     source = "http_sync",
                     "❌ Failed to apply mutation"
                 );
-                // Return error to client so they can handle it
                 return Err(ApiError::BadRequest(e.to_string()));
             }
         }
     }
 
-    // Get mutations from server since client's last sync
+    // Return only the mutations for this list since the client's last sync.
     let last_sync = req.last_sync_timestamp.unwrap_or(0);
-    let mutation_tuples = state.db.get_mutations_since_unified(last_sync).await?;
+    let mutation_tuples = state
+        .db
+        .get_mutations_since_unified_for_list(last_sync, token.list_id)
+        .await?;
 
-    // Extract just the mutations (discard metadata for now)
     let mutations: Vec<Mutation> = mutation_tuples
         .into_iter()
         .map(|(mutation, _ts, _device, _seq)| mutation)
@@ -300,9 +373,10 @@ pub async fn sync_mutations(
     let timestamp = chrono::Utc::now().timestamp_millis();
 
     tracing::info!(
-        "📤 Sync response with {} mutations (since timestamp {})",
+        "📤 Sync response with {} mutations (since timestamp {}) for list {}",
         mutations.len(),
-        last_sync
+        last_sync,
+        token.list_id
     );
 
     Ok(Json(SyncResponse { mutations, timestamp }))
@@ -313,27 +387,102 @@ pub async fn websocket_handler(ws: WebSocketUpgrade, State(state): State<AppStat
     ws.on_upgrade(|socket| handle_websocket(socket, state))
 }
 
+/// Wait for the client's first `Auth` message, verify every token, and send `AuthAck`.
+///
+/// Returns `Some(authorized_lists)` on success, or `None` if the auth window
+/// expired, the connection was closed, or the sender could not be flushed.
+async fn ws_auth_phase(
+    sender: &mut SplitSink<WebSocket, Message>,
+    receiver: &mut SplitStream<WebSocket>,
+    state: &AppState,
+) -> Option<HashSet<Uuid>> {
+    // Wait up to `ws_auth_timeout` for the client to send an Auth message.
+    let tokens = tokio::time::timeout(state.ws_auth_timeout, async {
+        while let Some(Ok(msg)) = receiver.next().await {
+            match msg {
+                Message::Text(text) => {
+                    if let Ok(WsMessage::Auth { tokens }) = serde_json::from_str::<WsMessage>(&text) {
+                        return Some(tokens);
+                    }
+                    // Ignore other text frames during the auth window.
+                }
+                Message::Close(_) => return None,
+                _ => {} // binary / ping frames — ignore during auth window
+            }
+        }
+        None // stream ended
+    })
+    .await
+    .ok()
+    .flatten()?; // timeout or None → auth fails
+
+    // Verify each token and collect the set of authorized list_ids.
+    let mut authorized: HashSet<Uuid> = HashSet::new();
+    for token_str in &tokens {
+        match verify_token(state.db.pool(), token_str).await {
+            Ok(Some(info)) => {
+                authorized.insert(info.list_id);
+            }
+            Ok(None) => {
+                warn!("WS auth: invalid/revoked token (ignored)");
+            }
+            Err(e) => {
+                error!("WS auth: DB error verifying token: {e}");
+            }
+        }
+    }
+
+    // Acknowledge — tell the client which lists it is subscribed to.
+    let ack = WsMessage::AuthAck {
+        subscribed_lists: authorized.iter().cloned().collect(),
+    };
+    if let Ok(json) = serde_json::to_string(&ack)
+        && sender.send(Message::Text(json.into())).await.is_ok()
+    {
+        Some(authorized)
+    } else {
+        None // Failed to flush AuthAck
+    }
+}
+
 async fn handle_websocket(socket: WebSocket, state: AppState) {
     let (mut sender, mut receiver) = socket.split();
+
+    // Phase 1: authenticate within the configured timeout window.
+    let Some(authorized) = ws_auth_phase(&mut sender, &mut receiver, &state).await else {
+        warn!("WS client failed to authenticate; closing connection");
+        let _ = sender.close().await;
+        return;
+    };
+
+    let authorized = Arc::new(authorized);
     let mut mutation_rx = state.subscribe_mutations();
 
-    // Create channel for sending messages back from recv task
+    // Create channel for sending messages back from recv task (e.g. Pong).
     let (response_tx, mut response_rx) = tokio::sync::mpsc::unbounded_channel::<Message>();
 
     let ws_clients = state.ws_connect();
     let total_mutations = state.mutation_count.load(std::sync::atomic::Ordering::Relaxed);
-    info!(ws_clients, total_mutations, "WebSocket client connected");
+    info!(
+        ws_clients,
+        total_mutations,
+        authorized_lists = authorized.len(),
+        "WebSocket client authenticated and connected"
+    );
 
-    // Spawn task to forward mutations and responses to client
+    // Spawn task to forward mutations and responses to client.
+    // Only forwards mutations whose list_id is in the client's authorized set.
+    let authorized_send = authorized.clone();
     let mut send_task = tokio::spawn(async move {
         loop {
             tokio::select! {
-                // Forward unified mutations to client
                 result = mutation_rx.recv() => {
                     match result {
-                        Ok((_list_id, mutation)) => {
-                            // _list_id will be used in 6.3 to filter by authorized lists.
-                            // For now (6.1) all mutations are forwarded to all clients.
+                        Ok((list_id, mutation)) => {
+                            // Filter: only forward mutations for authorized lists.
+                            if !authorized_send.contains(&list_id) {
+                                continue;
+                            }
                             let msg = WsMessage::UnifiedMutation {
                                 mutation,
                                 timestamp: shared::current_timestamp_ms(),
@@ -347,8 +496,6 @@ async fn handle_websocket(socket: WebSocket, state: AppState) {
                             }
                         }
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
-                            // The broadcast buffer overflowed; this client missed n mutations.
-                            // Tell it to recover via a full HTTP sync, then keep the WS alive.
                             let queue_depth = mutation_rx.len();
                             warn!(
                                 missed_mutations = n,
@@ -367,7 +514,6 @@ async fn handle_websocket(socket: WebSocket, state: AppState) {
                         }
                     }
                 }
-                // Send responses (like pong)
                 Some(msg) = response_rx.recv() => {
                     if sender.send(msg).await.is_err() {
                         break;
@@ -377,8 +523,10 @@ async fn handle_websocket(socket: WebSocket, state: AppState) {
         }
     });
 
-    // Handle incoming messages from client
+    // Handle incoming messages from client.
+    // Validates that incoming mutations target an authorized list before applying.
     let recv_state = state.clone();
+    let authorized_recv = authorized.clone();
     let mut recv_task = tokio::spawn(async move {
         while let Some(Ok(msg)) = receiver.next().await {
             match msg {
@@ -388,7 +536,6 @@ async fn handle_websocket(socket: WebSocket, state: AppState) {
                     if let Ok(ws_msg) = serde_json::from_str::<WsMessage>(&text) {
                         match ws_msg {
                             WsMessage::Ping => {
-                                // Send pong response
                                 let pong = WsMessage::Pong;
                                 if let Ok(json) = serde_json::to_string(&pong) {
                                     let _ = response_tx.send(Message::Text(json.into()));
@@ -400,12 +547,23 @@ async fn handle_websocket(socket: WebSocket, state: AppState) {
                                 device_id,
                                 sequence_number,
                             } => {
-                                debug!("Received unified mutation: {:?}", mutation.mutation_type());
+                                debug!("Received unified mutation: {}", mutation.mutation_type());
 
                                 // Resolve list_id BEFORE applying: ItemDelete removes the row.
                                 let list_id = resolve_list_id(&recv_state, &mutation).await;
 
-                                // Process unified mutation
+                                // Reject mutations that target an unauthorized list.
+                                if let Some(lid) = list_id
+                                    && !authorized_recv.contains(&lid)
+                                {
+                                    warn!(
+                                        list_id = %lid,
+                                        mutation_type = mutation.mutation_type(),
+                                        "WS client sent mutation for unauthorized list; ignoring"
+                                    );
+                                    continue;
+                                }
+
                                 match process_unified_mutation(
                                     &recv_state,
                                     &mutation,
@@ -416,13 +574,11 @@ async fn handle_websocket(socket: WebSocket, state: AppState) {
                                 .await
                                 {
                                     Ok(_) => {
-                                        // Broadcast to other clients (only if list_id is known)
-                                        if let Some(list_id) = list_id {
-                                            recv_state.broadcast_to_list(list_id, mutation);
+                                        if let Some(lid) = list_id {
+                                            recv_state.broadcast_to_list(lid, mutation);
                                         }
                                     }
                                     Err(e) => {
-                                        // Don't broadcast mutations that failed to apply
                                         warn!("Rejected unified mutation: {}", e);
                                     }
                                 }
@@ -437,7 +593,6 @@ async fn handle_websocket(socket: WebSocket, state: AppState) {
         }
     });
 
-    // Wait for either task to finish
     tokio::select! {
         _ = &mut send_task => {
             recv_task.abort();

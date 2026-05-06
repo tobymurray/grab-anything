@@ -1,7 +1,10 @@
 use shared::Mutation;
-use std::sync::{
-    Arc,
-    atomic::{AtomicU64, AtomicUsize, Ordering},
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicU64, AtomicUsize, Ordering},
+    },
+    time::Duration,
 };
 use tokio::sync::broadcast;
 use tracing::warn;
@@ -16,17 +19,24 @@ pub struct AppState {
     /// Broadcast channel for real-time mutation notifications.
     ///
     /// Each message is `(list_id, mutation)`. WebSocket clients filter by their
-    /// authorized list_ids (enforced in Phase 6.3). In Phase 6.1 the list_id is
-    /// carried but not yet filtered on the receiver side.
+    /// authorized list_ids (enforced in Phase 6.3).
     pub mutation_tx: broadcast::Sender<(Uuid, Mutation)>,
     /// Number of currently connected WebSocket clients.
     pub ws_client_count: Arc<AtomicUsize>,
     /// Total mutations broadcast since server start (monotonically increasing).
     pub mutation_count: Arc<AtomicU64>,
+    /// How long the WebSocket handler waits for the initial `Auth` message before
+    /// closing the connection.  Defaults to 5 s; tests use a shorter value.
+    pub ws_auth_timeout: Duration,
 }
 
 impl AppState {
     pub fn new(db: Database) -> Self {
+        Self::new_with_auth_timeout(db, Duration::from_secs(5))
+    }
+
+    /// Construct with a custom auth timeout (useful for tests that need fast timeouts).
+    pub fn new_with_auth_timeout(db: Database, ws_auth_timeout: Duration) -> Self {
         // Create broadcast channel for real-time mutation notifications.
         // Buffer size of 1000: large enough to absorb bursts without dropping
         // messages to lagged clients. Clients that still lag receive a
@@ -38,6 +48,7 @@ impl AppState {
             mutation_tx: tx,
             ws_client_count: Arc::new(AtomicUsize::new(0)),
             mutation_count: Arc::new(AtomicU64::new(0)),
+            ws_auth_timeout,
         }
     }
 

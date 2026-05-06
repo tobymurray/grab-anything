@@ -3,6 +3,9 @@ name = "backend"
 version = "0.1.0"
 edition = "2024"
 
+[dev-dependencies]
+tokio-tungstenite = "0.28"
+
 [dependencies]
 shared = { path = "../shared" }
 

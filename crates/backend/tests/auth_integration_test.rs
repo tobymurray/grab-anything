@@ -1,0 +1,473 @@
+/// Integration tests for Phase 6.2: token enforcement on HTTP data endpoints.
+///
+/// Each test builds a minimal in-memory app (no CORS/tracing middleware) and
+/// sends requests through the full Axum routing stack using `tower::ServiceExt`.
+use axum::{
+    Router,
+    body::Body,
+    http::{Request, StatusCode, header},
+    routing::{get, post},
+};
+use backend::{capability::create_token, db::Database, handlers, state::AppState};
+use shared::Permission;
+use tower::ServiceExt;
+use uuid::Uuid;
+
+// ─── helpers ────────────────────────────────────────────────────────────────
+
+async fn build_test_app() -> (Router, AppState) {
+    let db = Database::new(":memory:").await.expect("in-memory DB");
+    let state = AppState::new(db);
+
+    let app = Router::new()
+        .route("/api/items", get(handlers::get_items).post(handlers::create_item))
+        .route(
+            "/api/items/{id}",
+            post(handlers::update_item).delete(handlers::delete_item),
+        )
+        .route("/api/lists", get(handlers::get_lists).post(handlers::create_list))
+        .route("/api/lists/{list_id}/tokens", post(handlers::create_list_token))
+        .route("/api/sync", post(handlers::sync_mutations))
+        .with_state(state.clone());
+
+    (app, state)
+}
+
+/// POST /api/lists to create a list, returns the list_id.
+async fn create_list(app: Router, list_id: Uuid) {
+    let body = serde_json::json!({
+        "id": list_id,
+        "name": "Test List",
+        "position": 1.0,
+        "is_default": false
+    });
+
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/lists")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(serde_json::to_vec(&body).unwrap()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(resp.status(), StatusCode::OK, "create_list helper failed");
+}
+
+/// Create a bootstrap (first) capability token for `list_id`, returns the raw token string.
+async fn bootstrap_token(app: Router, list_id: Uuid, permission: &str) -> String {
+    let body = serde_json::json!({
+        "permission": permission,
+        "expires_at": null,
+        "device_id": null
+    });
+
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/lists/{list_id}/tokens"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(serde_json::to_vec(&body).unwrap()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(resp.status(), StatusCode::OK, "bootstrap_token helper failed");
+
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+    let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    value["token"].as_str().unwrap().to_string()
+}
+
+// ─── 403 without token ───────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn test_get_items_no_token_returns_403() {
+    let (app, _state) = build_test_app().await;
+
+    let resp = app
+        .oneshot(Request::builder().uri("/api/items").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn test_get_lists_no_token_returns_403() {
+    let (app, _state) = build_test_app().await;
+
+    let resp = app
+        .oneshot(Request::builder().uri("/api/lists").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn test_post_items_no_token_returns_403() {
+    let (app, _state) = build_test_app().await;
+
+    let body = serde_json::json!({ "title": "Buy milk" });
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/items")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(serde_json::to_vec(&body).unwrap()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn test_sync_no_token_returns_403() {
+    let (app, _state) = build_test_app().await;
+
+    let body = serde_json::json!({
+        "mutations": [],
+        "last_sync_timestamp": null,
+        "device_id": null
+    });
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/sync")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(serde_json::to_vec(&body).unwrap()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+}
+
+// ─── 200 with valid token (Authorization: Bearer) ───────────────────────────
+
+#[tokio::test]
+async fn test_get_lists_bearer_token_returns_200_and_filters_to_one_list() {
+    let (app, _state) = build_test_app().await;
+    let list_id = Uuid::new_v4();
+
+    // Step 1: create list (unauthenticated — bootstrap route)
+    create_list(app.clone(), list_id).await;
+
+    // Step 2: create bootstrap write token
+    let token = bootstrap_token(app.clone(), list_id, "write").await;
+
+    // Step 3: GET /api/lists with Bearer token
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .uri("/api/lists")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+    let lists: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    let arr = lists.as_array().unwrap();
+
+    // Exactly one list returned — the one the token grants access to.
+    assert_eq!(arr.len(), 1);
+    assert_eq!(arr[0]["id"].as_str().unwrap(), list_id.to_string().as_str());
+}
+
+// ─── 200 with valid token (?token= query param) ──────────────────────────────
+
+#[tokio::test]
+async fn test_get_lists_query_param_token_returns_200() {
+    let (app, _state) = build_test_app().await;
+    let list_id = Uuid::new_v4();
+
+    create_list(app.clone(), list_id).await;
+    let token = bootstrap_token(app.clone(), list_id, "write").await;
+
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/lists?token={token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(resp.status(), StatusCode::OK);
+}
+
+// ─── 403 with wrong-list token ───────────────────────────────────────────────
+
+#[tokio::test]
+async fn test_get_lists_wrong_list_token_returns_correct_list_only() {
+    let (app, _state) = build_test_app().await;
+    let list_a = Uuid::new_v4();
+    let list_b = Uuid::new_v4();
+
+    // Create two independent lists and a token for each.
+    create_list(app.clone(), list_a).await;
+    let token_a = bootstrap_token(app.clone(), list_a, "write").await;
+
+    create_list(app.clone(), list_b).await;
+    let token_b = bootstrap_token(app.clone(), list_b, "write").await;
+
+    // Token A should only see list A.
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/lists")
+                .header(header::AUTHORIZATION, format!("Bearer {token_a}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+    let lists: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(lists.as_array().unwrap().len(), 1);
+    assert_eq!(lists[0]["id"].as_str().unwrap(), list_a.to_string().as_str());
+
+    // Token B should only see list B.
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .uri("/api/lists")
+                .header(header::AUTHORIZATION, format!("Bearer {token_b}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+    let lists: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(lists.as_array().unwrap().len(), 1);
+    assert_eq!(lists[0]["id"].as_str().unwrap(), list_b.to_string().as_str());
+}
+
+// ─── read-only token cannot write ────────────────────────────────────────────
+
+#[tokio::test]
+async fn test_read_only_token_cannot_create_item() {
+    let (app, state) = build_test_app().await;
+    let list_id = Uuid::new_v4();
+
+    create_list(app.clone(), list_id).await;
+
+    // Issue a read-only token directly via the DB (bootstrap endpoint always creates write tokens).
+    let read_token = create_token(state.db.pool(), list_id, Permission::Read, None, None)
+        .await
+        .unwrap();
+
+    let body = serde_json::json!({ "title": "Should be rejected" });
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/items")
+                .header(header::AUTHORIZATION, format!("Bearer {}", read_token.token))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(serde_json::to_vec(&body).unwrap()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+}
+
+// ─── item ownership check ────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn test_delete_item_in_other_list_returns_403() {
+    let (app, state) = build_test_app().await;
+    let list_a = Uuid::new_v4();
+    let list_b = Uuid::new_v4();
+
+    create_list(app.clone(), list_a).await;
+    let token_a = bootstrap_token(app.clone(), list_a, "write").await;
+
+    create_list(app.clone(), list_b).await;
+    let token_b = bootstrap_token(app.clone(), list_b, "write").await;
+
+    // Create an item in list_b directly via token_b.
+    let body = serde_json::json!({ "title": "item in list B" });
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/items")
+                .header(header::AUTHORIZATION, format!("Bearer {token_b}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(serde_json::to_vec(&body).unwrap()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+    let item: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    let item_id = item["id"].as_str().unwrap().to_string();
+
+    // Token_a trying to delete an item in list_b → 403.
+    // (We use the pool directly to give token_a write permission for its own list.)
+    let _ = create_token(state.db.pool(), list_a, Permission::Write, None, None)
+        .await
+        .unwrap();
+
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri(format!("/api/items/{item_id}"))
+                .header(header::AUTHORIZATION, format!("Bearer {token_a}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+}
+
+// ─── sync mutation filtering ─────────────────────────────────────────────────
+
+#[tokio::test]
+async fn test_sync_rejects_mutation_for_wrong_list() {
+    let (app, _state) = build_test_app().await;
+    let list_a = Uuid::new_v4();
+    let list_b = Uuid::new_v4();
+
+    create_list(app.clone(), list_a).await;
+    let token_a = bootstrap_token(app.clone(), list_a, "write").await;
+
+    // list_b is not created on the server — a rogue client pretends it exists.
+    let mutation = shared::Mutation::ListAdd(shared::List {
+        id: list_b,
+        name: "Rogue list".to_string(),
+        created_at: 1000,
+        updated_at: 1000,
+        position: 1.0,
+        is_default: false,
+    });
+
+    let body = serde_json::json!({
+        "mutations": [mutation],
+        "last_sync_timestamp": null,
+        "device_id": "test"
+    });
+
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/sync")
+                .header(header::AUTHORIZATION, format!("Bearer {token_a}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(serde_json::to_vec(&body).unwrap()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn test_sync_returns_only_mutations_for_token_list() {
+    let (app, _state) = build_test_app().await;
+    let list_a = Uuid::new_v4();
+    let list_b = Uuid::new_v4();
+
+    // Seed both lists.
+    create_list(app.clone(), list_a).await;
+    let token_a = bootstrap_token(app.clone(), list_a, "write").await;
+
+    create_list(app.clone(), list_b).await;
+    let token_b = bootstrap_token(app.clone(), list_b, "write").await;
+
+    // Sync an item into list_b via token_b.
+    let item_b = shared::Item {
+        id: Uuid::new_v4(),
+        list_id: list_b,
+        title: "B item".to_string(),
+        completed: false,
+        position: 1.0,
+        updated_at: 2000,
+    };
+    let b_mutation = shared::Mutation::ItemAdd(item_b);
+    let body_b = serde_json::json!({
+        "mutations": [b_mutation],
+        "last_sync_timestamp": 0,
+        "device_id": "device-b"
+    });
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/sync")
+                .header(header::AUTHORIZATION, format!("Bearer {token_b}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(serde_json::to_vec(&body_b).unwrap()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    // Now sync token_a from timestamp 0 with no incoming mutations.
+    // The response should contain mutations for list_a only — not the list_b item.
+    let body_a = serde_json::json!({
+        "mutations": [],
+        "last_sync_timestamp": 0,
+        "device_id": "device-a"
+    });
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/sync")
+                .header(header::AUTHORIZATION, format!("Bearer {token_a}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(serde_json::to_vec(&body_a).unwrap()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+    let sync_resp: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    let returned_mutations = sync_resp["mutations"].as_array().unwrap();
+
+    // None of the returned mutations should reference list_b.
+    for m in returned_mutations {
+        // Deserialize and check no ItemAdd refers to list_b.
+        let m_str = serde_json::to_string(m).unwrap();
+        assert!(
+            !m_str.contains(&list_b.to_string()),
+            "Sync for token_a leaked a mutation from list_b: {m_str}"
+        );
+    }
+}

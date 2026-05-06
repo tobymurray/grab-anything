@@ -95,19 +95,19 @@ Ordered work items for grab-anything. Phases 1–4 and most of Phase 5/7 are com
 
 ### 6.2 — Token enforcement on HTTP endpoints
 
-- [ ] Add `ExtractToken` extractor: reads `Authorization: Bearer TOKEN` or `?token=TOKEN`, calls `verify_token()`, yields `TokenInfo { list_id, permission }`
-- [ ] Apply to all data routes: `GET /api/lists`, `POST /api/sync`, `GET/POST/DELETE /api/items`
-- [ ] `POST /api/sync`: filter returned mutations to `token.list_id`; reject incoming mutations that don't match `token.list_id`
-- [ ] `GET /api/lists`: return only the list identified by `token.list_id`
-- [ ] Write integration tests: 403 with no token, 403 with wrong list token, 200 with valid token
+- [x] Add `ExtractToken` extractor: reads `Authorization: Bearer TOKEN` or `?token=TOKEN`, calls `verify_token()`, yields `TokenInfo { list_id, permission }`
+- [x] Apply to all data routes: `GET /api/lists`, `POST /api/sync`, `GET/POST/DELETE /api/items`
+- [x] `POST /api/sync`: filter returned mutations to `token.list_id`; reject incoming mutations that don't match `token.list_id`
+- [x] `GET /api/lists`: return only the list identified by `token.list_id`
+- [x] Write integration tests: 403 with no token, 403 with wrong list token, 200 with valid token
 
 ### 6.3 — WebSocket auth (single connection, multi-list)
 
-- [ ] Add `WsMessage::Auth { tokens: Vec<String> }` and `WsMessage::AuthAck { subscribed_lists: Vec<Uuid> }` variants to shared crate
-- [ ] WS handler: on connect, wait up to 5 s for `Auth` message; verify all tokens; subscribe to each list's broadcast channel; send `AuthAck`
-- [ ] WS send task: filter `(list_id, mutation)` pairs — only forward if `list_id` is in the client's authorized set
-- [ ] WS recv task: verify incoming mutation's `list_id` is in authorized set before applying
-- [ ] Write tests: unauthenticated WS closes after 5 s; authed client receives only its lists' mutations
+- [x] Add `WsMessage::Auth { tokens: Vec<String> }` and `WsMessage::AuthAck { subscribed_lists: Vec<Uuid> }` variants to shared crate
+- [x] WS handler: on connect, wait up to 5 s for `Auth` message; verify all tokens; subscribe to each list's broadcast channel; send `AuthAck`
+- [x] WS send task: filter `(list_id, mutation)` pairs — only forward if `list_id` is in the client's authorized set
+- [x] WS recv task: verify incoming mutation's `list_id` is in authorized set before applying
+- [x] Write tests: unauthenticated WS closes after 5 s; authed client receives only its lists' mutations
 
 ### 6.4 — Frontend: send tokens
 

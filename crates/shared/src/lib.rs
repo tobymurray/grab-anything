@@ -223,11 +223,24 @@ impl Mutation {
         }
     }
 
-    /// Get the list_id if this mutation affects an item
+    /// Get the list_id associated with this mutation.
+    ///
+    /// Returns `Some(list_id)` for list mutations (the list itself) and for
+    /// `ItemAdd` (which embeds list_id). Returns `None` for item update/delete
+    /// mutations, since those don't carry a list_id — callers must resolve it
+    /// from the database if needed.
     pub fn list_id(&self) -> Option<Uuid> {
         match self {
+            Mutation::ListAdd(list) => Some(list.id),
+            Mutation::ListUpdateName { id, .. } => Some(*id),
+            Mutation::ListUpdatePosition { id, .. } => Some(*id),
+            Mutation::ListDelete(id) => Some(*id),
             Mutation::ItemAdd(item) => Some(item.list_id),
-            _ => None,
+            // Item update/delete mutations don't embed list_id; resolve from DB.
+            Mutation::ItemUpdateTitle { .. }
+            | Mutation::ItemSetComplete { .. }
+            | Mutation::ItemUpdatePosition { .. }
+            | Mutation::ItemDelete(_) => None,
         }
     }
 
@@ -471,6 +484,15 @@ pub fn calculate_reorder_position(list_items: &[Item], old_idx: usize, new_idx: 
 /// Both sides must agree on the serialisation format.  Having a single definition
 /// here guarantees that: any change to the protocol is a single-file edit that
 /// produces compile errors on every call site in both crates.
+///
+/// ## Auth handshake (Phase 6.3)
+///
+/// On connect the server waits up to 5 s for a client `Auth` message:
+/// 1. Client → Server: `Auth { tokens: [token1, token2, ...] }`
+/// 2. Server verifies each token, builds the authorized list-id set.
+/// 3. Server → Client: `AuthAck { subscribed_lists: [list_id1, ...] }`
+/// 4. Server only forwards mutations whose `list_id` is in the authorized set.
+/// 5. Server rejects incoming mutations whose `list_id` is not in the set.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type")]
 pub enum WsMessage {
@@ -488,6 +510,16 @@ pub enum WsMessage {
     },
     Ping,
     Pong,
+    /// Sent by the client immediately after connecting to identify which lists it
+    /// is authorised to access.  `tokens` are raw (un-hashed) capability tokens.
+    Auth {
+        tokens: Vec<String>,
+    },
+    /// Server acknowledgement of a successful `Auth` message.
+    /// `subscribed_lists` is the subset of lists the server will stream mutations for.
+    AuthAck {
+        subscribed_lists: Vec<Uuid>,
+    },
 }
 
 #[cfg(test)]

@@ -11,13 +11,56 @@
 
 use anyhow::{Context, Result};
 use axum::{
-    http::StatusCode,
+    extract::{FromRequestParts, Query},
+    http::{StatusCode, header::AUTHORIZATION, request::Parts},
     response::{IntoResponse, Response},
 };
 use rand::RngExt;
+use serde::Deserialize;
 use shared::Permission;
 use sqlx::{Row, SqlitePool};
 use uuid::Uuid;
+
+use crate::state::AppState;
+
+/// Query parameter struct for token extraction (used by both the extractor
+/// and the token management endpoints that accept `?token=...`).
+#[derive(Deserialize)]
+pub struct TokenQuery {
+    pub token: String,
+}
+
+/// Axum extractor that reads a capability token from either:
+///   - `Authorization: Bearer TOKEN` header, or
+///   - `?token=TOKEN` query parameter (fallback)
+///
+/// On success, yields the verified [`TokenInfo`]. On failure, returns a
+/// [`AuthError::InvalidToken`] rejection (HTTP 403).
+pub struct ExtractToken(pub TokenInfo);
+
+impl FromRequestParts<AppState> for ExtractToken {
+    type Rejection = AuthError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, Self::Rejection> {
+        // Prefer Authorization: Bearer {token} header.
+        let token_str = if let Some(auth_header) = parts.headers.get(AUTHORIZATION) {
+            let header_val = auth_header.to_str().map_err(|_| AuthError::InvalidToken)?;
+            header_val
+                .strip_prefix("Bearer ")
+                .ok_or(AuthError::InvalidToken)?
+                .to_string()
+        } else {
+            // Fall back to ?token=TOKEN query parameter.
+            let Query(TokenQuery { token }) = Query::<TokenQuery>::from_request_parts(parts, state)
+                .await
+                .map_err(|_| AuthError::InvalidToken)?;
+            token
+        };
+
+        let token_info = verify_token_string(&token_str, state.db.pool()).await?;
+        Ok(ExtractToken(token_info))
+    }
+}
 
 /// Length of raw token in bytes (128 bits = 16 bytes)
 const TOKEN_LENGTH: usize = 16;
