@@ -260,29 +260,6 @@ impl Database {
         Ok(())
     }
 
-    /// Return the list_id for an item. Used to route broadcast messages for item
-    /// mutations that don't embed their list_id (ItemDelete, ItemUpdateTitle, etc.).
-    /// Must be called BEFORE the item is deleted; returns None if the item is not found.
-    pub async fn get_item_list_id(&self, item_id: Uuid) -> Result<Option<Uuid>> {
-        let row = sqlx::query(
-            r#"
-            SELECT list_id FROM items WHERE id = ?
-            "#,
-        )
-        .bind(item_id.to_string())
-        .fetch_optional(&self.pool)
-        .await?;
-
-        match row {
-            Some(row) => {
-                use sqlx::Row;
-                let list_id_str: String = row.try_get("list_id")?;
-                Ok(Some(Uuid::parse_str(&list_id_str)?))
-            }
-            None => Ok(None),
-        }
-    }
-
     // List operations
     pub async fn get_all_lists(&self) -> Result<Vec<crate::models::DbList>> {
         let lists = sqlx::query_as::<_, crate::models::DbList>(
@@ -381,33 +358,10 @@ impl Database {
     ) -> Result<()> {
         let mut tx = self.pool.begin().await?;
 
-        // For item update/delete mutations, resolve the list_id from the DB before logging.
-        // The item still exists at this point (log is written before the actual mutation),
-        // so the lookup is safe. This ensures all mutation log rows carry a non-NULL list_id.
-        let resolved_list_id: Option<Uuid> = match mutation {
-            Mutation::ItemUpdateTitle { id, .. }
-            | Mutation::ItemSetComplete { id, .. }
-            | Mutation::ItemUpdatePosition { id, .. }
-            | Mutation::ItemDelete(id) => {
-                let row: Option<(String,)> = sqlx::query_as("SELECT list_id FROM items WHERE id = ?")
-                    .bind(id.to_string())
-                    .fetch_optional(&mut *tx)
-                    .await?;
-                row.and_then(|(s,)| Uuid::parse_str(&s).ok())
-            }
-            _ => mutation.list_id(),
-        };
-
-        // Log mutation first (audit trail)
-        self.log_unified_mutation_tx(
-            &mut tx,
-            mutation,
-            resolved_list_id,
-            timestamp,
-            device_id,
-            sequence_number,
-        )
-        .await?;
+        // Log mutation first (audit trail).  Every variant carries its list_id,
+        // so the audit row's list_id column is always populated.
+        self.log_unified_mutation_tx(&mut tx, mutation, timestamp, device_id, sequence_number)
+            .await?;
 
         // Apply mutation to appropriate table
         match mutation {
@@ -548,7 +502,9 @@ impl Database {
                 .await?;
             }
 
-            Mutation::ItemUpdateTitle { id, title, updated_at } => {
+            Mutation::ItemUpdateTitle {
+                id, title, updated_at, ..
+            } => {
                 sqlx::query(
                     r#"
                     UPDATE items
@@ -567,6 +523,7 @@ impl Database {
                 id,
                 completed,
                 updated_at,
+                ..
             } => {
                 sqlx::query(
                     r#"
@@ -586,6 +543,7 @@ impl Database {
                 id,
                 position,
                 updated_at,
+                ..
             } => {
                 sqlx::query(
                     r#"
@@ -601,7 +559,7 @@ impl Database {
                 .await?;
             }
 
-            Mutation::ItemDelete(id) => {
+            Mutation::ItemDelete { id, .. } => {
                 sqlx::query("DELETE FROM items WHERE id = ?")
                     .bind(id.to_string())
                     .execute(&mut *tx)
@@ -615,31 +573,24 @@ impl Database {
 
     /// Log a unified mutation to the mutations table (standalone, outside a transaction).
     ///
-    /// `list_id` must be supplied by the caller. For list mutations and `ItemAdd` the
-    /// list_id is available from the mutation itself; for item update/delete the caller
-    /// should pass the item's list_id (resolved before any deletion takes place).
+    /// `list_id` is taken from the mutation itself — every variant carries it.
     pub async fn log_unified_mutation(
         &self,
         mutation: &Mutation,
-        list_id: Option<Uuid>,
         timestamp: i64,
         device_id: &str,
         sequence_number: i64,
     ) -> Result<()> {
-        let mutation_type = mutation.mutation_type();
-        let target_id = mutation.target_id();
-        let data = serde_json::to_string(mutation)?;
-
         sqlx::query(
             r#"
             INSERT INTO mutations (mutation_type, target_id, list_id, data, timestamp, device_id, sequence_number)
             VALUES (?, ?, ?, ?, ?, ?, ?)
             "#,
         )
-        .bind(mutation_type)
-        .bind(target_id.to_string())
-        .bind(list_id.map(|id: Uuid| id.to_string()))
-        .bind(data)
+        .bind(mutation.mutation_type())
+        .bind(mutation.target_id().to_string())
+        .bind(mutation.list_id().to_string())
+        .bind(serde_json::to_string(mutation)?)
         .bind(timestamp)
         .bind(device_id)
         .bind(sequence_number)
@@ -650,34 +601,24 @@ impl Database {
     }
 
     /// Log a unified mutation within an existing transaction.
-    ///
-    /// `resolved_list_id` overrides the list_id embedded in the mutation.  Callers
-    /// that have already done a DB lookup (e.g. for item update/delete mutations
-    /// that don't carry a list_id) pass the pre-resolved value here.
     async fn log_unified_mutation_tx(
         &self,
         tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
         mutation: &Mutation,
-        resolved_list_id: Option<Uuid>,
         timestamp: i64,
         device_id: &str,
         sequence_number: i64,
     ) -> Result<()> {
-        let mutation_type = mutation.mutation_type();
-        let target_id = mutation.target_id();
-        let list_id = resolved_list_id;
-        let data = serde_json::to_string(mutation)?;
-
         sqlx::query(
             r#"
             INSERT INTO mutations (mutation_type, target_id, list_id, data, timestamp, device_id, sequence_number)
             VALUES (?, ?, ?, ?, ?, ?, ?)
             "#,
         )
-        .bind(mutation_type)
-        .bind(target_id.to_string())
-        .bind(list_id.map(|id: Uuid| id.to_string()))
-        .bind(data)
+        .bind(mutation.mutation_type())
+        .bind(mutation.target_id().to_string())
+        .bind(mutation.list_id().to_string())
+        .bind(serde_json::to_string(mutation)?)
         .bind(timestamp)
         .bind(device_id)
         .bind(sequence_number)
@@ -831,11 +772,13 @@ mod tests {
             // Step 3: Update items
             Mutation::ItemSetComplete {
                 id: item1_id,
+                list_id,
                 completed: true,
                 updated_at: 103,
             },
             Mutation::ItemUpdateTitle {
                 id: item2_id,
+                list_id,
                 title: "Dozen Eggs".to_string(),
                 updated_at: 104,
             },

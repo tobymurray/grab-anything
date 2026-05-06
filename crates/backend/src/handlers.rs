@@ -16,29 +16,6 @@ use std::{collections::HashSet, sync::Arc};
 use tracing::{debug, error, info, warn};
 use uuid::Uuid;
 
-/// Resolve the list_id for a mutation so the broadcast can be routed to the
-/// correct per-list channel. Must be called BEFORE applying the mutation because
-/// `ItemDelete` removes the row from the database.
-///
-/// Returns `None` only if the item no longer exists (already deleted by a prior
-/// mutation in the same batch — safe to skip broadcast in that case).
-async fn resolve_list_id(state: &AppState, mutation: &Mutation) -> Option<Uuid> {
-    match mutation {
-        // List mutations: target_id IS the list_id
-        Mutation::ListAdd(list) => Some(list.id),
-        Mutation::ListUpdateName { id, .. } => Some(*id),
-        Mutation::ListUpdatePosition { id, .. } => Some(*id),
-        Mutation::ListDelete(id) => Some(*id),
-        // ItemAdd carries its own list_id
-        Mutation::ItemAdd(item) => Some(item.list_id),
-        // Item update/delete mutations don't embed list_id: look it up
-        Mutation::ItemUpdateTitle { id, .. }
-        | Mutation::ItemSetComplete { id, .. }
-        | Mutation::ItemUpdatePosition { id, .. }
-        | Mutation::ItemDelete(id) => state.db.get_item_list_id(*id).await.ok().flatten(),
-    }
-}
-
 use crate::{
     capability::{
         AuthError, ExtractToken, TokenQuery, create_token, list_tokens_for_list, require_write, revoke_token,
@@ -165,10 +142,7 @@ pub async fn create_item(
     // Log mutation and broadcast using unified mutation system
     let mutation = Mutation::ItemAdd(item.to_item());
     let timestamp = chrono::Utc::now().timestamp_millis();
-    state
-        .db
-        .log_unified_mutation(&mutation, Some(token.list_id), timestamp, "api", 0)
-        .await?;
+    state.db.log_unified_mutation(&mutation, timestamp, "api", 0).await?;
     state.broadcast_to_list(token.list_id, mutation);
 
     Ok(Json(item))
@@ -194,11 +168,14 @@ pub async fn update_item(
     let mut mutations = Vec::new();
     let now = chrono::Utc::now().timestamp_millis();
 
+    let list_id = item.list_id;
+
     if let Some(title) = req.title {
         item.title = title.clone();
         item.updated_at = now;
         mutations.push(Mutation::ItemUpdateTitle {
             id,
+            list_id,
             title,
             updated_at: now,
         });
@@ -211,6 +188,7 @@ pub async fn update_item(
         item.updated_at = now;
         mutations.push(Mutation::ItemSetComplete {
             id,
+            list_id,
             completed,
             updated_at: now,
         });
@@ -223,6 +201,7 @@ pub async fn update_item(
         item.updated_at = now;
         mutations.push(Mutation::ItemUpdatePosition {
             id,
+            list_id,
             position,
             updated_at: now,
         });
@@ -232,11 +211,8 @@ pub async fn update_item(
 
     // Log and broadcast mutations using unified mutation system
     for (idx, mutation) in mutations.iter().enumerate() {
-        state
-            .db
-            .log_unified_mutation(mutation, Some(item.list_id), now, "api", idx as i64)
-            .await?;
-        state.broadcast_to_list(item.list_id, mutation.clone());
+        state.db.log_unified_mutation(mutation, now, "api", idx as i64).await?;
+        state.broadcast_to_list(list_id, mutation.clone());
     }
 
     Ok(Json(item))
@@ -250,8 +226,10 @@ pub async fn delete_item(
 ) -> Result<StatusCode, ApiError> {
     require_write(&token).map_err(ApiError::from)?;
 
-    // Resolve list_id BEFORE deleting: the row is gone after delete_item().
-    let list_id = state.db.get_item_list_id(id).await?.ok_or(ApiError::NotFound)?;
+    // Read the item to check the token owns its list. delete_item() is a no-op
+    // if the row is already gone, so a missing item is reported as NotFound.
+    let item = state.db.get_item(id).await?.ok_or(ApiError::NotFound)?;
+    let list_id = item.list_id;
 
     if list_id != token.list_id {
         return Err(ApiError::Forbidden(
@@ -261,13 +239,9 @@ pub async fn delete_item(
 
     state.db.delete_item(id).await?;
 
-    // Log mutation and broadcast using unified mutation system
-    let mutation = Mutation::ItemDelete(id);
+    let mutation = Mutation::ItemDelete { id, list_id };
     let timestamp = chrono::Utc::now().timestamp_millis();
-    state
-        .db
-        .log_unified_mutation(&mutation, Some(list_id), timestamp, "api", 0)
-        .await?;
+    state.db.log_unified_mutation(&mutation, timestamp, "api", 0).await?;
     state.broadcast_to_list(list_id, mutation);
 
     Ok(StatusCode::NO_CONTENT)
@@ -294,33 +268,18 @@ pub async fn sync_mutations(
     // Apply client mutations to server using unified mutation system.
     // Mutations should already be dependency-ordered (lists before items) by frontend.
     for (idx, mutation) in req.mutations.iter().enumerate() {
-        tracing::debug!(
-            "Processing mutation {}/{}: {} (target: {})",
-            idx + 1,
-            req.mutations.len(),
-            mutation.mutation_type(),
-            mutation.target_id()
-        );
+        let list_id = mutation.list_id();
 
-        // Resolve list_id BEFORE applying: ItemDelete removes the row from the DB,
-        // so we must capture its list_id while it still exists.
-        let list_id = resolve_list_id(&state, mutation).await;
-
-        // Validate: if we can resolve the list_id, it must match the token.
-        // If list_id is None (item not found / already deleted), apply anyway —
-        // it will be a no-op and no broadcast is needed.
-        if let Some(lid) = list_id
-            && lid != token.list_id
-        {
+        if list_id != token.list_id {
             tracing::warn!(
                 mutation_type = mutation.mutation_type(),
                 target_id = %mutation.target_id(),
-                mutation_list = %lid,
+                mutation_list = %list_id,
                 token_list = %token.list_id,
                 "Rejected mutation: list_id mismatch"
             );
             return Err(ApiError::Forbidden(format!(
-                "Mutation targets list {lid} but token grants access to {}",
+                "Mutation targets list {list_id} but token grants access to {}",
                 token.list_id
             )));
         }
@@ -335,15 +294,13 @@ pub async fn sync_mutations(
             .await
         {
             Ok(_) => {
-                tracing::info!(
+                tracing::debug!(
                     mutation_type = mutation.mutation_type(),
                     target_id = %mutation.target_id(),
                     source = "http_sync",
-                    "✅ Applied mutation"
+                    "Applied mutation"
                 );
-                if let Some(lid) = list_id {
-                    state.broadcast_to_list(lid, mutation.clone());
-                }
+                state.broadcast_to_list(list_id, mutation.clone());
             }
             Err(e) => {
                 tracing::error!(
@@ -351,7 +308,7 @@ pub async fn sync_mutations(
                     target_id = %mutation.target_id(),
                     error = %e,
                     source = "http_sync",
-                    "❌ Failed to apply mutation"
+                    "Failed to apply mutation"
                 );
                 return Err(ApiError::BadRequest(e.to_string()));
             }
@@ -549,15 +506,11 @@ async fn handle_websocket(socket: WebSocket, state: AppState) {
                             } => {
                                 debug!("Received unified mutation: {}", mutation.mutation_type());
 
-                                // Resolve list_id BEFORE applying: ItemDelete removes the row.
-                                let list_id = resolve_list_id(&recv_state, &mutation).await;
+                                let list_id = mutation.list_id();
 
-                                // Reject mutations that target an unauthorized list.
-                                if let Some(lid) = list_id
-                                    && !authorized_recv.contains(&lid)
-                                {
+                                if !authorized_recv.contains(&list_id) {
                                     warn!(
-                                        list_id = %lid,
+                                        list_id = %list_id,
                                         mutation_type = mutation.mutation_type(),
                                         "WS client sent mutation for unauthorized list; ignoring"
                                     );
@@ -574,9 +527,7 @@ async fn handle_websocket(socket: WebSocket, state: AppState) {
                                 .await
                                 {
                                     Ok(_) => {
-                                        if let Some(lid) = list_id {
-                                            recv_state.broadcast_to_list(lid, mutation);
-                                        }
+                                        recv_state.broadcast_to_list(list_id, mutation);
                                     }
                                     Err(e) => {
                                         warn!("Rejected unified mutation: {}", e);

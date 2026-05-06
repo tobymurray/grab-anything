@@ -119,16 +119,44 @@ pub fn current_timestamp_ms() -> i64 {
 pub enum Mutation {
     // List mutations
     ListAdd(List),
-    ListUpdateName { id: Uuid, name: String, updated_at: i64 },
-    ListUpdatePosition { id: Uuid, position: f64, updated_at: i64 },
+    ListUpdateName {
+        id: Uuid,
+        name: String,
+        updated_at: i64,
+    },
+    ListUpdatePosition {
+        id: Uuid,
+        position: f64,
+        updated_at: i64,
+    },
     ListDelete(Uuid),
 
-    // Item mutations
+    // Item mutations.  All carry `list_id` so the server can route broadcasts
+    // and gate auth without a database lookup, and so the audit log row always
+    // has a non-NULL list_id even after the row is deleted.
     ItemAdd(Item),
-    ItemUpdateTitle { id: Uuid, title: String, updated_at: i64 },
-    ItemSetComplete { id: Uuid, completed: bool, updated_at: i64 },
-    ItemUpdatePosition { id: Uuid, position: f64, updated_at: i64 },
-    ItemDelete(Uuid),
+    ItemUpdateTitle {
+        id: Uuid,
+        list_id: Uuid,
+        title: String,
+        updated_at: i64,
+    },
+    ItemSetComplete {
+        id: Uuid,
+        list_id: Uuid,
+        completed: bool,
+        updated_at: i64,
+    },
+    ItemUpdatePosition {
+        id: Uuid,
+        list_id: Uuid,
+        position: f64,
+        updated_at: i64,
+    },
+    ItemDelete {
+        id: Uuid,
+        list_id: Uuid,
+    },
 }
 
 impl Mutation {
@@ -173,7 +201,9 @@ impl Mutation {
                 items.push(item.clone());
                 items.sort_by(|a, b| a.position.partial_cmp(&b.position).unwrap());
             }
-            Mutation::ItemUpdateTitle { id, title, updated_at } => {
+            Mutation::ItemUpdateTitle {
+                id, title, updated_at, ..
+            } => {
                 if let Some(item) = items.iter_mut().find(|i| i.id == *id) {
                     item.title = title.clone();
                     item.updated_at = *updated_at;
@@ -183,6 +213,7 @@ impl Mutation {
                 id,
                 completed,
                 updated_at,
+                ..
             } => {
                 if let Some(item) = items.iter_mut().find(|i| i.id == *id) {
                     item.completed = *completed;
@@ -193,6 +224,7 @@ impl Mutation {
                 id,
                 position,
                 updated_at,
+                ..
             } => {
                 if let Some(item) = items.iter_mut().find(|i| i.id == *id) {
                     item.position = *position;
@@ -201,7 +233,7 @@ impl Mutation {
                     items.sort_by(|a, b| a.position.partial_cmp(&b.position).unwrap());
                 }
             }
-            Mutation::ItemDelete(id) => {
+            Mutation::ItemDelete { id, .. } => {
                 items.retain(|i| i.id != *id);
             }
             _ => {} // List mutations don't affect items
@@ -219,28 +251,23 @@ impl Mutation {
             Mutation::ItemUpdateTitle { id, .. } => *id,
             Mutation::ItemSetComplete { id, .. } => *id,
             Mutation::ItemUpdatePosition { id, .. } => *id,
-            Mutation::ItemDelete(id) => *id,
+            Mutation::ItemDelete { id, .. } => *id,
         }
     }
 
-    /// Get the list_id associated with this mutation.
-    ///
-    /// Returns `Some(list_id)` for list mutations (the list itself) and for
-    /// `ItemAdd` (which embeds list_id). Returns `None` for item update/delete
-    /// mutations, since those don't carry a list_id — callers must resolve it
-    /// from the database if needed.
-    pub fn list_id(&self) -> Option<Uuid> {
+    /// Get the list_id this mutation targets.  Every variant carries it, so
+    /// callers never need to consult the database to route a mutation.
+    pub fn list_id(&self) -> Uuid {
         match self {
-            Mutation::ListAdd(list) => Some(list.id),
-            Mutation::ListUpdateName { id, .. } => Some(*id),
-            Mutation::ListUpdatePosition { id, .. } => Some(*id),
-            Mutation::ListDelete(id) => Some(*id),
-            Mutation::ItemAdd(item) => Some(item.list_id),
-            // Item update/delete mutations don't embed list_id; resolve from DB.
-            Mutation::ItemUpdateTitle { .. }
-            | Mutation::ItemSetComplete { .. }
-            | Mutation::ItemUpdatePosition { .. }
-            | Mutation::ItemDelete(_) => None,
+            Mutation::ListAdd(list) => list.id,
+            Mutation::ListUpdateName { id, .. } => *id,
+            Mutation::ListUpdatePosition { id, .. } => *id,
+            Mutation::ListDelete(id) => *id,
+            Mutation::ItemAdd(item) => item.list_id,
+            Mutation::ItemUpdateTitle { list_id, .. } => *list_id,
+            Mutation::ItemSetComplete { list_id, .. } => *list_id,
+            Mutation::ItemUpdatePosition { list_id, .. } => *list_id,
+            Mutation::ItemDelete { list_id, .. } => *list_id,
         }
     }
 
@@ -255,7 +282,7 @@ impl Mutation {
             Mutation::ItemUpdateTitle { .. } => "ItemUpdateTitle",
             Mutation::ItemSetComplete { .. } => "ItemSetComplete",
             Mutation::ItemUpdatePosition { .. } => "ItemUpdatePosition",
-            Mutation::ItemDelete(_) => "ItemDelete",
+            Mutation::ItemDelete { .. } => "ItemDelete",
         }
     }
 
@@ -286,7 +313,7 @@ impl Mutation {
             Mutation::ItemUpdatePosition { .. } => (3, 2),
 
             // Priority 4: Deletions (last - cleanup operations)
-            Mutation::ItemDelete(_) => (4, 0),
+            Mutation::ItemDelete { .. } => (4, 0),
             Mutation::ListDelete(_) => (4, 1), // List deletes last (CASCADE will handle items)
         });
     }
@@ -311,7 +338,7 @@ impl Mutation {
             (ItemUpdateTitle { id: id_a, .. }, ItemUpdateTitle { id: id_b, .. }) => id_a == id_b,
             (ItemSetComplete { id: id_a, .. }, ItemSetComplete { id: id_b, .. }) => id_a == id_b,
             (ItemUpdatePosition { id: id_a, .. }, ItemUpdatePosition { id: id_b, .. }) => id_a == id_b,
-            (ItemDelete(id_a), ItemDelete(id_b)) => id_a == id_b,
+            (ItemDelete { id: id_a, .. }, ItemDelete { id: id_b, .. }) => id_a == id_b,
 
             // Different types are not equal
             _ => false,
@@ -545,6 +572,7 @@ mod tests {
             }),
             Mutation::ItemSetComplete {
                 id: item1_id,
+                list_id,
                 completed: true,
                 updated_at: 100,
             },
@@ -553,6 +581,7 @@ mod tests {
             // Item updates (should be middle)
             Mutation::ItemUpdateTitle {
                 id: item2_id,
+                list_id,
                 title: "Updated".to_string(),
                 updated_at: 100,
             },
@@ -586,7 +615,7 @@ mod tests {
                 updated_at: 100,
             },
             // Item deletion (should be before list deletion)
-            Mutation::ItemDelete(item1_id),
+            Mutation::ItemDelete { id: item1_id, list_id },
         ];
 
         // Sort the mutations
@@ -799,15 +828,18 @@ mod tests {
     #[test]
     fn test_mutations_equal_same_update_title() {
         let item_id = Uuid::now_v7();
+        let list_id = Uuid::now_v7();
 
         let mutation1 = Mutation::ItemUpdateTitle {
             id: item_id,
+            list_id,
             title: "Title 1".to_string(),
             updated_at: 100,
         };
 
         let mutation2 = Mutation::ItemUpdateTitle {
             id: item_id,
+            list_id,
             title: "Title 2".to_string(), // Different title, but same target ID
             updated_at: 200,
         };
@@ -821,15 +853,18 @@ mod tests {
     #[test]
     fn test_mutations_equal_different_mutation_types() {
         let item_id = Uuid::now_v7();
+        let list_id = Uuid::now_v7();
 
         let mutation1 = Mutation::ItemUpdateTitle {
             id: item_id,
+            list_id,
             title: "Title".to_string(),
             updated_at: 100,
         };
 
         let mutation2 = Mutation::ItemSetComplete {
             id: item_id,
+            list_id,
             completed: true,
             updated_at: 100,
         };
@@ -865,9 +900,10 @@ mod tests {
     #[test]
     fn test_mutations_equal_delete_mutations() {
         let item_id = Uuid::now_v7();
+        let list_id = Uuid::now_v7();
 
-        let mutation1 = Mutation::ItemDelete(item_id);
-        let mutation2 = Mutation::ItemDelete(item_id);
+        let mutation1 = Mutation::ItemDelete { id: item_id, list_id };
+        let mutation2 = Mutation::ItemDelete { id: item_id, list_id };
 
         assert!(
             mutation1.equals_for_dedup(&mutation2),
@@ -900,15 +936,18 @@ mod tests {
     fn test_dedup_two_different_items_different_types_both_survive() {
         let item_a = Uuid::now_v7();
         let item_b = Uuid::now_v7();
+        let list_id = Uuid::now_v7();
 
         let mutations = vec![
             Mutation::ItemUpdateTitle {
                 id: item_a,
+                list_id,
                 title: "Updated A".to_string(),
                 updated_at: 100,
             },
             Mutation::ItemSetComplete {
                 id: item_b,
+                list_id,
                 completed: true,
                 updated_at: 100,
             },
@@ -933,19 +972,22 @@ mod tests {
         let item_a = Uuid::now_v7();
         let item_b = Uuid::now_v7();
         let item_c = Uuid::now_v7();
+        let list_id = Uuid::now_v7();
 
         let mutations = vec![
             Mutation::ItemUpdateTitle {
                 id: item_a,
+                list_id,
                 title: "A title".to_string(),
                 updated_at: 100,
             },
             Mutation::ItemSetComplete {
                 id: item_b,
+                list_id,
                 completed: true,
                 updated_at: 100,
             },
-            Mutation::ItemDelete(item_c),
+            Mutation::ItemDelete { id: item_c, list_id },
         ];
 
         let result = dedup_item_mutations(mutations, &[]);
@@ -962,15 +1004,18 @@ mod tests {
     #[test]
     fn test_dedup_same_type_same_item_keeps_last() {
         let item_id = Uuid::now_v7();
+        let list_id = Uuid::now_v7();
 
         let mutations = vec![
             Mutation::ItemUpdateTitle {
                 id: item_id,
+                list_id,
                 title: "First title".to_string(),
                 updated_at: 100,
             },
             Mutation::ItemUpdateTitle {
                 id: item_id,
+                list_id,
                 title: "Second title".to_string(),
                 updated_at: 200,
             },
@@ -996,15 +1041,18 @@ mod tests {
     #[test]
     fn test_dedup_different_types_same_item_both_survive() {
         let item_id = Uuid::now_v7();
+        let list_id = Uuid::now_v7();
 
         let mutations = vec![
             Mutation::ItemUpdateTitle {
                 id: item_id,
+                list_id,
                 title: "Title".to_string(),
                 updated_at: 100,
             },
             Mutation::ItemSetComplete {
                 id: item_id,
+                list_id,
                 completed: true,
                 updated_at: 100,
             },
@@ -1051,15 +1099,18 @@ mod tests {
     #[test]
     fn test_dedup_position_updates_same_item_keeps_last() {
         let item_id = Uuid::now_v7();
+        let list_id = Uuid::now_v7();
 
         let mutations = vec![
             Mutation::ItemUpdatePosition {
                 id: item_id,
+                list_id,
                 position: 1.0,
                 updated_at: 100,
             },
             Mutation::ItemUpdatePosition {
                 id: item_id,
+                list_id,
                 position: 5.0,
                 updated_at: 200,
             },
@@ -1115,6 +1166,7 @@ mod tests {
 
         Mutation::ItemUpdateTitle {
             id: item_id,
+            list_id,
             title: "New".to_string(),
             updated_at: mutation_ts,
         }
@@ -1143,6 +1195,7 @@ mod tests {
 
         Mutation::ItemSetComplete {
             id: item_id,
+            list_id,
             completed: true,
             updated_at: mutation_ts,
         }
@@ -1171,6 +1224,7 @@ mod tests {
 
         Mutation::ItemUpdatePosition {
             id: item_id,
+            list_id,
             position: 5.0,
             updated_at: mutation_ts,
         }
@@ -1706,8 +1760,10 @@ mod tests {
     #[test]
     fn test_item_mutation_wins_server_older_skipped() {
         let item_id = Uuid::now_v7();
+        let list_id = Uuid::now_v7();
         let stale = Mutation::ItemUpdateTitle {
             id: item_id,
+            list_id,
             title: "stale".to_string(),
             updated_at: 100,
         };
@@ -1722,8 +1778,10 @@ mod tests {
     #[test]
     fn test_item_mutation_wins_server_newer_applied() {
         let item_id = Uuid::now_v7();
+        let list_id = Uuid::now_v7();
         let fresh = Mutation::ItemUpdateTitle {
             id: item_id,
+            list_id,
             title: "fresh".to_string(),
             updated_at: 200,
         };
@@ -1737,8 +1795,10 @@ mod tests {
     #[test]
     fn test_item_mutation_wins_equal_timestamp_skipped() {
         let item_id = Uuid::now_v7();
+        let list_id = Uuid::now_v7();
         let m = Mutation::ItemSetComplete {
             id: item_id,
+            list_id,
             completed: true,
             updated_at: 100,
         };
@@ -1752,8 +1812,10 @@ mod tests {
     #[test]
     fn test_item_mutation_wins_no_local_item_always_applies() {
         let item_id = Uuid::now_v7();
+        let list_id = Uuid::now_v7();
         let m = Mutation::ItemUpdateTitle {
             id: item_id,
+            list_id,
             title: "title".to_string(),
             updated_at: 1,
         };
@@ -1782,7 +1844,10 @@ mod tests {
     /// ItemDelete always returns true regardless of local timestamp.
     #[test]
     fn test_item_mutation_wins_item_delete_always_applies() {
-        let m = Mutation::ItemDelete(Uuid::now_v7());
+        let m = Mutation::ItemDelete {
+            id: Uuid::now_v7(),
+            list_id: Uuid::now_v7(),
+        };
         assert!(item_mutation_wins_lww(&m, Some(i64::MAX)));
     }
 
@@ -1862,8 +1927,9 @@ mod tests {
     #[test]
     fn test_ws_message_unified_mutation_serialises_with_type_tag() {
         let item_id = Uuid::now_v7();
+        let list_id = Uuid::now_v7();
         let msg = WsMessage::UnifiedMutation {
-            mutation: Mutation::ItemDelete(item_id),
+            mutation: Mutation::ItemDelete { id: item_id, list_id },
             timestamp: 12345,
             device_id: "test-device".to_string(),
             sequence_number: 7,

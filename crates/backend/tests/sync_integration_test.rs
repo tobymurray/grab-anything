@@ -74,11 +74,13 @@ async fn test_dependency_ordered_sync_succeeds() {
         // Step 3: Update items
         Mutation::ItemSetComplete {
             id: item1_id,
+            list_id,
             completed: true,
             updated_at: 103,
         },
         Mutation::ItemUpdateTitle {
             id: item2_id,
+            list_id,
             title: "Dozen Eggs".to_string(),
             updated_at: 104,
         },
@@ -345,6 +347,7 @@ async fn test_real_world_offline_scenario() {
         // User completes the milk item
         Mutation::ItemSetComplete {
             id: milk_id,
+            list_id,
             completed: true,
             updated_at: 1004,
         },

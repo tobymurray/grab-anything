@@ -132,7 +132,7 @@ impl ItemStore {
                                     db.update(item);
                                 }
                             }
-                            Mutation::ItemDelete(id) => {
+                            Mutation::ItemDelete { id, .. } => {
                                 db.delete(*id);
                             }
                         }
@@ -391,7 +391,7 @@ impl ItemStore {
                         db.update(item);
                     }
                 }
-                Mutation::ItemDelete(id) => {
+                Mutation::ItemDelete { id, .. } => {
                     log_debug!("🗑️  Deleting from DB: {:?}", id);
                     db.delete(*id);
                 }
@@ -463,7 +463,7 @@ impl ItemStore {
                 | Mutation::ItemUpdateTitle { .. }
                 | Mutation::ItemSetComplete { .. }
                 | Mutation::ItemUpdatePosition { .. }
-                | Mutation::ItemDelete(_) => {
+                | Mutation::ItemDelete { .. } => {
                     item_mutations.push(mutation);
                 }
             }
@@ -540,7 +540,7 @@ impl ItemStore {
                         db.update(item);
                     }
                 }
-                Mutation::ItemDelete(id) => {
+                Mutation::ItemDelete { id, .. } => {
                     db.delete(*id);
                 }
                 _ => {} // List mutations don't persist to items DB
@@ -925,35 +925,53 @@ impl ItemStore {
         self.apply_unified_mutation(Mutation::ItemAdd(item));
     }
 
+    /// Resolve `list_id` for an item from the local snapshot, returning `None`
+    /// if the item isn't in memory (in which case the caller should skip the
+    /// mutation — it would be a no-op locally anyway).
+    fn list_id_for_item(&self, id: Uuid) -> Option<Uuid> {
+        self.items
+            .with_untracked(|items| items.iter().find(|i| i.id == id).map(|i| i.list_id))
+    }
+
     pub fn update_title(&self, id: Uuid, title: String) {
+        let Some(list_id) = self.list_id_for_item(id) else {
+            return;
+        };
         self.apply_unified_mutation(Mutation::ItemUpdateTitle {
             id,
+            list_id,
             title,
             updated_at: shared::current_timestamp_ms(),
         });
     }
 
     pub fn toggle_complete(&self, id: Uuid) {
-        // Get the current state and send the opposite value
-        let new_state = self.items.with_untracked(|items| {
+        // Read current state and list_id together from the local snapshot.
+        let Some((list_id, completed)) = self.items.with_untracked(|items| {
             items
                 .iter()
                 .find(|i| i.id == id)
-                .map(|item| !item.completed)
-                .unwrap_or(true) // Default to true if item not found
-        });
+                .map(|item| (item.list_id, !item.completed))
+        }) else {
+            return;
+        };
 
         self.apply_unified_mutation(Mutation::ItemSetComplete {
             id,
-            completed: new_state,
+            list_id,
+            completed,
             updated_at: shared::current_timestamp_ms(),
         });
     }
 
     /// Helper to apply a position update to an item
     fn apply_position_update(&self, item_id: Uuid, position: f64) {
+        let Some(list_id) = self.list_id_for_item(item_id) else {
+            return;
+        };
         self.apply_unified_mutation(Mutation::ItemUpdatePosition {
             id: item_id,
+            list_id,
             position,
             updated_at: shared::current_timestamp_ms(),
         });
@@ -965,7 +983,11 @@ impl ItemStore {
     }
 
     pub fn delete_item(&self, id: Uuid) {
-        self.apply_unified_mutation(Mutation::ItemDelete(id));
+        // If the item is already gone locally, skip — the mutation would be a no-op.
+        let Some(list_id) = self.list_id_for_item(id) else {
+            return;
+        };
+        self.apply_unified_mutation(Mutation::ItemDelete { id, list_id });
     }
 
     // List management methods
@@ -1090,7 +1112,7 @@ impl ItemStore {
 
                     // For delete mutations, we can't determine the list_id
                     // Conservative approach: keep them (backend will handle gracefully)
-                    Mutation::ItemDelete(_) => true,
+                    Mutation::ItemDelete { .. } => true,
                 }
             });
         });
@@ -1252,7 +1274,7 @@ impl ItemStore {
             Mutation::ItemUpdatePosition { id, .. } => self
                 .items
                 .with_untracked(|items| items.iter().find(|item| item.id == *id).map(|item| item.list_id)),
-            Mutation::ItemDelete(id) => self
+            Mutation::ItemDelete { id, .. } => self
                 .items
                 .with_untracked(|items| items.iter().find(|item| item.id == *id).map(|item| item.list_id)),
         });
@@ -1379,11 +1401,13 @@ mod tests {
             }),
             Mutation::ItemUpdateTitle {
                 id: item_id,
+                list_id,
                 title: "Title 1".to_string(),
                 updated_at: 101,
             },
             Mutation::ItemSetComplete {
                 id: item_id,
+                list_id,
                 completed: true,
                 updated_at: 102,
             },
@@ -1392,6 +1416,7 @@ mod tests {
         // Add another title update (should dedupe the previous one)
         let new_mutation = Mutation::ItemUpdateTitle {
             id: item_id,
+            list_id,
             title: "Title 2".to_string(),
             updated_at: 103,
         };
@@ -1469,6 +1494,7 @@ mod tests {
         // Step 3: Update first item title
         let mutation3 = Mutation::ItemUpdateTitle {
             id: item1_id,
+            list_id,
             title: "Milk (2L)".to_string(),
             updated_at: 102,
         };
@@ -1481,6 +1507,7 @@ mod tests {
         // Step 4: Update first item title again (should dedupe previous update)
         let mutation4 = Mutation::ItemUpdateTitle {
             id: item1_id,
+            list_id,
             title: "Milk (Organic 2L)".to_string(),
             updated_at: 103,
         };
@@ -1584,14 +1611,17 @@ mod tests {
         // ItemUpdateTitle and ItemSetComplete for the same item ID must NOT collapse —
         // they update different fields.
         let item_id = Uuid::new_v4();
+        let list_id = Uuid::new_v4();
 
         let title_mutation = Mutation::ItemUpdateTitle {
             id: item_id,
+            list_id,
             title: "Eggs".to_string(),
             updated_at: 100,
         };
         let complete_mutation = Mutation::ItemSetComplete {
             id: item_id,
+            list_id,
             completed: true,
             updated_at: 101,
         };
@@ -1654,20 +1684,23 @@ mod tests {
         let now = 100i64;
 
         let mut mutations = vec![
-            Mutation::ItemDelete(item_id),
+            Mutation::ItemDelete { id: item_id, list_id },
             Mutation::ListDelete(list_id),
             Mutation::ItemUpdatePosition {
                 id: item_id,
+                list_id,
                 position: 3.0,
                 updated_at: now,
             },
             Mutation::ItemSetComplete {
                 id: item_id,
+                list_id,
                 completed: true,
                 updated_at: now,
             },
             Mutation::ItemUpdateTitle {
                 id: item_id,
+                list_id,
                 title: "Updated".to_string(),
                 updated_at: now,
             },
@@ -1816,7 +1849,7 @@ mod tests {
                 .find(|i| i.id == *id)
                 .map(|i| i.list_id != list_id)
                 .unwrap_or(true),
-            Mutation::ItemDelete(_) => true,
+            Mutation::ItemDelete { .. } => true,
         });
         // Old code: direct push (no dedup against ListDelete)
         old_pending.push(Mutation::ListDelete(list_id));
@@ -1839,7 +1872,7 @@ mod tests {
                 .find(|i| i.id == *id)
                 .map(|i| i.list_id != list_id)
                 .unwrap_or(true),
-            Mutation::ItemDelete(_) => true,
+            Mutation::ItemDelete { .. } => true,
         });
         // New code: apply_unified_mutation dedup then push
         let delete_mutation = Mutation::ListDelete(list_id);
