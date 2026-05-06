@@ -171,6 +171,23 @@ impl ItemStore {
             known_tokens.set(tokens);
         });
 
+        // When a new token is added (bootstrap mint, share-link import) the
+        // WebSocket's authorized list set — frozen at handshake time — no longer
+        // covers it.  Cycle the connection so the next `Auth` message carries
+        // the new set.  Skip the first run so we don't reconnect on the initial
+        // empty seed.
+        let initialized = StoredValue::new(false);
+        let ws_for_effect = ws;
+        Effect::new(move |_| {
+            // Subscribe to the signal.
+            let _ = known_tokens.get();
+            if initialized.get_value() {
+                ws_for_effect.request_reconnect();
+            } else {
+                initialized.set_value(true);
+            }
+        });
+
         // Load lists from IndexedDB first (for instant UI)
         db.load_lists({
             move |loaded_lists| {

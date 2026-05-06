@@ -23,6 +23,9 @@ pub struct WebSocketService {
     /// store to trigger an HTTP sync.
     resync_trigger: RwSignal<u64>,
     sender: StoredValue<mpsc::UnboundedSender<MutationWithMetadata>>,
+    /// Sending on this channel breaks the current connection so the outer
+    /// reconnect loop picks up the latest token set.
+    reconnect_tx: StoredValue<mpsc::UnboundedSender<()>>,
 }
 
 impl WebSocketService {
@@ -40,17 +43,29 @@ impl WebSocketService {
         let resync_trigger = RwSignal::new(0u64);
         let (tx, rx) = mpsc::unbounded::<MutationWithMetadata>();
         let sender = StoredValue::new(tx);
+        let (reconnect_sender, reconnect_rx) = mpsc::unbounded::<()>();
+        let reconnect_tx = StoredValue::new(reconnect_sender);
 
         let service = Self {
             connected,
             resync_trigger,
             sender,
+            reconnect_tx,
         };
 
         // Start connection in background
-        service.connect(on_unified_mutation, tokens_provider, rx);
+        service.connect(on_unified_mutation, tokens_provider, rx, reconnect_rx);
 
         service
+    }
+
+    /// Drop the current WebSocket connection so it reconnects on the next
+    /// outer loop iteration.  Used after a new capability token is added so
+    /// the next `Auth` handshake covers it.
+    pub fn request_reconnect(&self) {
+        self.reconnect_tx.with_value(|tx| {
+            let _ = tx.unbounded_send(());
+        });
     }
 
     /// Check if WebSocket is connected
@@ -75,6 +90,7 @@ impl WebSocketService {
         on_unified_mutation: impl Fn(Mutation) + 'static + Clone,
         tokens_provider: impl Fn() -> Vec<String> + 'static + Clone,
         mutation_rx: mpsc::UnboundedReceiver<MutationWithMetadata>,
+        reconnect_rx: mpsc::UnboundedReceiver<()>,
     ) {
         let connected = self.connected;
         let resync_trigger = self.resync_trigger;
@@ -82,6 +98,7 @@ impl WebSocketService {
 
         leptos::task::spawn_local(async move {
             let mut rx = mutation_rx;
+            let mut reconnect_rx = reconnect_rx;
             let mut backoff_ms: u32 = 1_000;
 
             loop {
@@ -93,6 +110,7 @@ impl WebSocketService {
                     on_unified_mutation.clone(),
                     tokens_provider.clone(),
                     &mut rx,
+                    &mut reconnect_rx,
                     sender,
                 )
                 .await
@@ -130,8 +148,12 @@ impl WebSocketService {
         on_unified_mutation: impl Fn(Mutation) + 'static,
         tokens_provider: impl Fn() -> Vec<String> + 'static,
         mutation_rx: &mut mpsc::UnboundedReceiver<MutationWithMetadata>,
+        reconnect_rx: &mut mpsc::UnboundedReceiver<()>,
         _sender: StoredValue<mpsc::UnboundedSender<MutationWithMetadata>>,
     ) -> Result<(), String> {
+        // Drain any reconnect signals from before this attempt — we're about
+        // to use the latest token set anyway.
+        while reconnect_rx.try_recv().is_ok() {}
         // Get WebSocket URL from configuration
         let config = FrontendConfig::get();
         let ws_url = config.ws_endpoint();
@@ -272,6 +294,13 @@ impl WebSocketService {
                     } else {
                         log_debug!("⚠️ Mutation channel returned None");
                     }
+                }
+                // Reconnect requested (e.g. after a new capability token was
+                // saved): break out so the outer loop reconnects with the
+                // updated token set.
+                _ = reconnect_rx.next().fuse() => {
+                    log_debug!("🔄 Reconnect requested (token set changed); cycling WS");
+                    break;
                 }
                 complete => {
                     log_debug!("⚠️ Both streams completed");
