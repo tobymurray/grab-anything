@@ -32,6 +32,10 @@ pub struct ItemStore {
     device_id: StoredValue<String>,
     /// Per-device monotonic counter for mutation ordering
     sequence_number: RwSignal<i64>,
+    /// All capability tokens this client knows about. Read by the WS service
+    /// when sending the `Auth` handshake; appended to when a new bootstrap
+    /// or shared-link token is saved.
+    known_tokens: RwSignal<Vec<String>>,
 }
 
 impl ItemStore {
@@ -57,79 +61,88 @@ impl ItemStore {
         // Initialize sequence number
         let sequence_number = RwSignal::new(0i64);
 
+        // Tokens used by the WS auth handshake (Phase 6.3). Seeded from
+        // IndexedDB below; appended whenever a new token is minted/imported.
+        let known_tokens = RwSignal::new(Vec::<String>::new());
+
         // Create WebSocket service to handle real-time sync with unified mutations
-        let ws = WebSocketService::new({
-            let db = db_stored;
-            move |mutation| {
-                log_debug!(
-                    "📥 Applying unified mutation from WebSocket: {:?}",
-                    mutation.mutation_type()
-                );
+        let ws = WebSocketService::new(
+            {
+                let db = db_stored;
+                move |mutation| {
+                    log_debug!(
+                        "📥 Applying unified mutation from WebSocket: {:?}",
+                        mutation.mutation_type()
+                    );
 
-                // Apply to lists state
-                lists.update(|lists| {
-                    mutation.apply_to_lists(lists);
-                });
+                    // Apply to lists state
+                    lists.update(|lists| {
+                        mutation.apply_to_lists(lists);
+                    });
 
-                // Apply to items state
-                items.update(|items| {
-                    mutation.apply_to_items(items);
-                });
+                    // Apply to items state
+                    items.update(|items| {
+                        mutation.apply_to_items(items);
+                    });
 
-                // Remove from pending queue (mutation confirmed by server)
-                pending_mutations.update(|pending| {
-                    let original_len = pending.len();
-                    pending.retain(|m: &Mutation| !m.equals_for_dedup(&mutation));
-                    let removed = original_len - pending.len();
-                    if removed > 0 {
-                        log_debug!(
-                            "✅ Removed {} mutation(s) from pending queue (confirmed by server)",
-                            removed
-                        );
-                        // Persist updated queue
-                        db.with_value(|db| {
-                            db.save_pending_mutations(pending.clone());
-                        });
-                    }
-                });
-
-                // Persist to IndexedDB based on mutation type
-                db.with_value(|db| {
-                    match &mutation {
-                        // List mutations - persist to IndexedDB individually
-                        Mutation::ListAdd(list) => {
-                            db.add_list(list.clone());
+                    // Remove from pending queue (mutation confirmed by server)
+                    pending_mutations.update(|pending| {
+                        let original_len = pending.len();
+                        pending.retain(|m: &Mutation| !m.equals_for_dedup(&mutation));
+                        let removed = original_len - pending.len();
+                        if removed > 0 {
+                            log_debug!(
+                                "✅ Removed {} mutation(s) from pending queue (confirmed by server)",
+                                removed
+                            );
+                            // Persist updated queue
+                            db.with_value(|db| {
+                                db.save_pending_mutations(pending.clone());
+                            });
                         }
-                        Mutation::ListUpdateName { id, .. } | Mutation::ListUpdatePosition { id, .. } => {
-                            if let Some(list) =
-                                lists.with_untracked(|lists| lists.iter().find(|l| l.id == *id).cloned())
-                            {
-                                db.update_list(list);
+                    });
+
+                    // Persist to IndexedDB based on mutation type
+                    db.with_value(|db| {
+                        match &mutation {
+                            // List mutations - persist to IndexedDB individually
+                            Mutation::ListAdd(list) => {
+                                db.add_list(list.clone());
+                            }
+                            Mutation::ListUpdateName { id, .. } | Mutation::ListUpdatePosition { id, .. } => {
+                                if let Some(list) =
+                                    lists.with_untracked(|lists| lists.iter().find(|l| l.id == *id).cloned())
+                                {
+                                    db.update_list(list);
+                                }
+                            }
+                            Mutation::ListDelete(id) => {
+                                db.delete_list(*id);
+                            }
+                            // Item mutations
+                            Mutation::ItemAdd(item) => {
+                                db.add(item.clone());
+                            }
+                            Mutation::ItemUpdateTitle { id, .. }
+                            | Mutation::ItemSetComplete { id, .. }
+                            | Mutation::ItemUpdatePosition { id, .. } => {
+                                if let Some(item) =
+                                    items.with_untracked(|items| items.iter().find(|i| i.id == *id).cloned())
+                                {
+                                    db.update(item);
+                                }
+                            }
+                            Mutation::ItemDelete(id) => {
+                                db.delete(*id);
                             }
                         }
-                        Mutation::ListDelete(id) => {
-                            db.delete_list(*id);
-                        }
-                        // Item mutations
-                        Mutation::ItemAdd(item) => {
-                            db.add(item.clone());
-                        }
-                        Mutation::ItemUpdateTitle { id, .. }
-                        | Mutation::ItemSetComplete { id, .. }
-                        | Mutation::ItemUpdatePosition { id, .. } => {
-                            if let Some(item) =
-                                items.with_untracked(|items| items.iter().find(|i| i.id == *id).cloned())
-                            {
-                                db.update(item);
-                            }
-                        }
-                        Mutation::ItemDelete(id) => {
-                            db.delete(*id);
-                        }
-                    }
-                });
-            }
-        });
+                    });
+                }
+            },
+            // tokens_provider: read the latest set of known tokens for each
+            // (re)connection attempt so newly minted tokens are picked up.
+            move || known_tokens.get_untracked(),
+        );
 
         // Initialize current_list_id from localStorage or fetch from backend
         let current_list_id = RwSignal::new(Self::get_cached_default_list_id());
@@ -147,7 +160,16 @@ impl ItemStore {
             current_list_id,
             device_id,
             sequence_number,
+            known_tokens,
         };
+
+        // Seed known tokens from IndexedDB so the WS auth handshake on the
+        // next (re)connect carries every token this client has stored.
+        db.load_all_tokens(move |stored| {
+            let tokens: Vec<String> = stored.into_iter().map(|t| t.token).collect();
+            log_debug!("🔑 Seeded {} token(s) for WS auth", tokens.len());
+            known_tokens.set(tokens);
+        });
 
         // Load lists from IndexedDB first (for instant UI)
         db.load_lists({
@@ -994,6 +1016,7 @@ impl ItemStore {
 
         // Create bootstrap token for the new list (extra logic, runs after mutation is applied)
         let db = self.db;
+        let known_tokens = self.known_tokens;
         let config = crate::app_config::FrontendConfig::get();
         leptos::task::spawn_local(async move {
             match create_bootstrap_token(list_id, &config).await {
@@ -1003,6 +1026,8 @@ impl ItemStore {
                         list_id,
                         token_response.permission
                     );
+                    // Make the new token available to the WS auth handshake on next reconnect.
+                    known_tokens.update(|t| t.push(token_response.token.clone()));
                     // Store token in IndexedDB
                     db.with_value(|db| {
                         db.save_token(list_id, token_response.token, token_response.permission);

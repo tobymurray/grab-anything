@@ -26,9 +26,16 @@ pub struct WebSocketService {
 }
 
 impl WebSocketService {
-    /// Create a new WebSocket service
-    /// on_unified_mutation: callback for when a unified mutation is received from the server
-    pub fn new(on_unified_mutation: impl Fn(Mutation) + 'static + Clone) -> Self {
+    /// Create a new WebSocket service.
+    ///
+    /// - `on_unified_mutation`: callback fired for each `WsMessage::UnifiedMutation` from the server.
+    /// - `tokens_provider`: returns the set of capability tokens this client should
+    ///   present in the `WsMessage::Auth` handshake. Called once per connection
+    ///   attempt, so newly minted tokens are picked up on the next reconnect.
+    pub fn new(
+        on_unified_mutation: impl Fn(Mutation) + 'static + Clone,
+        tokens_provider: impl Fn() -> Vec<String> + 'static + Clone,
+    ) -> Self {
         let connected = RwSignal::new(false);
         let resync_trigger = RwSignal::new(0u64);
         let (tx, rx) = mpsc::unbounded::<MutationWithMetadata>();
@@ -41,7 +48,7 @@ impl WebSocketService {
         };
 
         // Start connection in background
-        service.connect(on_unified_mutation, rx);
+        service.connect(on_unified_mutation, tokens_provider, rx);
 
         service
     }
@@ -66,6 +73,7 @@ impl WebSocketService {
     fn connect(
         &self,
         on_unified_mutation: impl Fn(Mutation) + 'static + Clone,
+        tokens_provider: impl Fn() -> Vec<String> + 'static + Clone,
         mutation_rx: mpsc::UnboundedReceiver<MutationWithMetadata>,
     ) {
         let connected = self.connected;
@@ -79,20 +87,26 @@ impl WebSocketService {
             loop {
                 log_debug!("🔌 Attempting WebSocket connection...");
 
-                let succeeded =
-                    match Self::connect_impl(connected, resync_trigger, on_unified_mutation.clone(), &mut rx, sender)
-                        .await
-                    {
-                        Ok(_) => {
-                            log_debug!("✅ WebSocket session completed");
-                            true
-                        }
-                        Err(e) => {
-                            log_debug!("❌ WebSocket error: {}", e);
-                            connected.set(false);
-                            false
-                        }
-                    };
+                let succeeded = match Self::connect_impl(
+                    connected,
+                    resync_trigger,
+                    on_unified_mutation.clone(),
+                    tokens_provider.clone(),
+                    &mut rx,
+                    sender,
+                )
+                .await
+                {
+                    Ok(_) => {
+                        log_debug!("✅ WebSocket session completed");
+                        true
+                    }
+                    Err(e) => {
+                        log_debug!("❌ WebSocket error: {}", e);
+                        connected.set(false);
+                        false
+                    }
+                };
 
                 if succeeded {
                     // Reset backoff after a successful connection
@@ -114,6 +128,7 @@ impl WebSocketService {
         connected: RwSignal<bool>,
         resync_trigger: RwSignal<u64>,
         on_unified_mutation: impl Fn(Mutation) + 'static,
+        tokens_provider: impl Fn() -> Vec<String> + 'static,
         mutation_rx: &mut mpsc::UnboundedReceiver<MutationWithMetadata>,
         _sender: StoredValue<mpsc::UnboundedSender<MutationWithMetadata>>,
     ) -> Result<(), String> {
@@ -147,6 +162,22 @@ impl WebSocketService {
         let (mut write, mut read) = ws.split();
 
         log_debug!("✅ WebSocket connected to: {}", ws_url);
+
+        // Phase 6.3 handshake: server expects an `Auth` message within its
+        // `ws_auth_timeout` window (5 s by default) and will close the
+        // connection otherwise. We send it before any mutation traffic.
+        let tokens = tokens_provider();
+        log_debug!("🔑 Sending WS Auth with {} token(s)", tokens.len());
+        let auth_msg = WsMessage::Auth { tokens };
+        match serde_json::to_string(&auth_msg) {
+            Ok(json) => {
+                if let Err(e) = write.send(Message::Text(json)).await {
+                    return Err(format!("Failed to send Auth message: {e:?}"));
+                }
+            }
+            Err(e) => return Err(format!("Failed to serialize Auth message: {e:?}")),
+        }
+
         connected.set(true);
 
         loop {
@@ -174,6 +205,12 @@ impl WebSocketService {
                                     }
                                     WsMessage::Pong => {
                                         log_debug!("💓 Pong received");
+                                    }
+                                    WsMessage::AuthAck { subscribed_lists } => {
+                                        log_debug!(
+                                            "🔑 WS auth acknowledged: subscribed to {} list(s)",
+                                            subscribed_lists.len()
+                                        );
                                     }
                                     _ => {
                                         log_debug!("📥 Other message: {:?}", ws_msg);

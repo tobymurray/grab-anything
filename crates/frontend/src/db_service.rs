@@ -43,6 +43,8 @@ pub enum DbRequest {
     SaveToken(StoredToken),
     /// Load token for a specific list
     LoadToken(Uuid, mpsc::UnboundedSender<Option<StoredToken>>),
+    /// Load every stored capability token (for WS auth handshake on startup)
+    LoadAllTokens(mpsc::UnboundedSender<Vec<StoredToken>>),
     /// Delete token for a list (after revocation)
     DeleteToken(Uuid),
 }
@@ -416,6 +418,36 @@ impl DbService {
                             }
                         }
                     }
+                    DbRequest::LoadAllTokens(resp_tx) => {
+                        log_debug!("🔍 Loading all tokens from IndexedDB...");
+                        match db
+                            .transaction(&["tokens"])
+                            .run(|tx| async move {
+                                let entries = tx.object_store("tokens")?.get_all(None).await.unwrap_or_default();
+                                let tokens: Vec<StoredToken> = entries
+                                    .into_iter()
+                                    .filter_map(|v| match serde_wasm_bindgen::from_value::<StoredToken>(v.clone()) {
+                                        Ok(t) => Some(t),
+                                        Err(e) => {
+                                            log_debug!("❌ Failed to deserialize token: {:?}", e);
+                                            None
+                                        }
+                                    })
+                                    .collect();
+                                log_debug!("📦 Loaded {} tokens from IndexedDB", tokens.len());
+                                Ok::<Vec<StoredToken>, DbError<()>>(tokens)
+                            })
+                            .await
+                        {
+                            Ok(tokens) => {
+                                let _ = resp_tx.unbounded_send(tokens);
+                            }
+                            Err(e) => {
+                                log_debug!("❌ Error loading all tokens: {:?}", e);
+                                let _ = resp_tx.unbounded_send(Vec::new());
+                            }
+                        }
+                    }
                     DbRequest::DeleteToken(list_id) => {
                         log_debug!("🗑️  Deleting token for list {}", list_id);
                         let list_id_str = list_id.to_string();
@@ -563,6 +595,19 @@ impl DbService {
             let _ = tx.unbounded_send(DbRequest::LoadToken(list_id, resp_tx));
             if let Some(token) = resp_rx.next().await {
                 callback(token);
+            }
+        });
+    }
+
+    /// Load every stored capability token. Used at startup to seed the WS auth
+    /// handshake before opening the WebSocket.
+    pub fn load_all_tokens(&self, callback: impl FnOnce(Vec<StoredToken>) + 'static) {
+        let tx = self.sender.clone();
+        spawn_local(async move {
+            let (resp_tx, mut resp_rx) = mpsc::unbounded();
+            let _ = tx.unbounded_send(DbRequest::LoadAllTokens(resp_tx));
+            if let Some(tokens) = resp_rx.next().await {
+                callback(tokens);
             }
         });
     }
