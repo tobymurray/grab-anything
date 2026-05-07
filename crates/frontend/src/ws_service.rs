@@ -156,6 +156,7 @@ impl WebSocketService {
         });
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn connect_impl(
         connected: RwSignal<bool>,
         authenticated: RwSignal<bool>,
