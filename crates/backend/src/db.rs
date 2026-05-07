@@ -26,7 +26,9 @@ impl Database {
         // ON DELETE CASCADE rules and FK constraints in the schema are active.
         // SQLx 0.8 sets this by default, but we make the intent explicit here
         // so it cannot be silently removed by a future library version change.
-        let options = SqliteConnectOptions::from_str(database_url)?.foreign_keys(true);
+        let options = SqliteConnectOptions::from_str(database_url)?
+            .create_if_missing(true)
+            .foreign_keys(true);
 
         let pool = SqlitePoolOptions::new()
             .max_connections(5)

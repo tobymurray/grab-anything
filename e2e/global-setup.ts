@@ -1,0 +1,123 @@
+import { spawn, ChildProcess, execSync } from "child_process";
+import * as fs from "fs";
+import * as path from "path";
+import * as http from "http";
+
+const REPO_ROOT = path.resolve(__dirname, "..");
+const BACKEND_PORT = 17301;
+const FRONTEND_PORT = 17380;
+const DB_PATH = `/tmp/grab-anything-e2e-${Date.now()}.db`;
+
+function waitForPort(port: number, timeoutMs = 30_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  return new Promise((resolve, reject) => {
+    function attempt() {
+      const req = http.get(`http://localhost:${port}/`, () => {
+        resolve();
+      });
+      req.on("error", () => {
+        if (Date.now() > deadline) {
+          reject(new Error(`Port ${port} not ready after ${timeoutMs}ms`));
+        } else {
+          setTimeout(attempt, 300);
+        }
+      });
+      req.setTimeout(500, () => {
+        req.destroy();
+        if (Date.now() > deadline) {
+          reject(new Error(`Port ${port} not ready after ${timeoutMs}ms`));
+        } else {
+          setTimeout(attempt, 300);
+        }
+      });
+    }
+    attempt();
+  });
+}
+
+let backendProc: ChildProcess;
+let frontendProc: ChildProcess;
+
+function clearPort(port: number) {
+  try {
+    execSync(`fuser -k ${port}/tcp 2>/dev/null`, { stdio: "ignore" });
+    // Give the OS a moment to release the port
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 300);
+  } catch {
+    // fuser returns non-zero if nothing was killed — that's fine
+  }
+}
+
+export default async function globalSetup() {
+  // Clear any leftover processes from previous runs
+  clearPort(BACKEND_PORT);
+  clearPort(FRONTEND_PORT);
+
+  // Write DB path and ports to a file so teardown and tests can read them
+  fs.writeFileSync(
+    path.join(__dirname, ".e2e-state.json"),
+    JSON.stringify({ dbPath: DB_PATH, backendPort: BACKEND_PORT, frontendPort: FRONTEND_PORT })
+  );
+
+  console.log(`\n[setup] Starting backend on :${BACKEND_PORT} with DB ${DB_PATH}`);
+  backendProc = spawn(
+    path.join(REPO_ROOT, "target/debug/backend"),
+    [],
+    {
+      cwd: REPO_ROOT,
+      env: {
+        ...process.env,
+        BIND_ADDRESS: `0.0.0.0:${BACKEND_PORT}`,
+        DATABASE_URL: `sqlite:${DB_PATH}`,
+        CORS_ORIGINS: `http://localhost:${FRONTEND_PORT}`,
+        RUST_LOG: "backend=info",
+      },
+      stdio: ["ignore", "pipe", "pipe"],
+    }
+  );
+  let backendExited = false;
+  backendProc.stdout?.on("data", (d) => process.stdout.write(`[backend] ${d}`));
+  backendProc.stderr?.on("data", (d) => process.stderr.write(`[backend] ${d}`));
+  backendProc.on("exit", (code) => {
+    backendExited = true;
+    if (code !== null && code !== 0) console.error(`[backend] exited with code ${code}`);
+  });
+
+  // Store PIDs for teardown
+  fs.writeFileSync(
+    path.join(__dirname, ".e2e-pids.json"),
+    JSON.stringify({ backendPid: backendProc.pid })
+  );
+
+  console.log(`[setup] Waiting for backend on :${BACKEND_PORT}...`);
+  await waitForPort(BACKEND_PORT, 15_000);
+  if (backendExited) throw new Error("Backend crashed during startup — see logs above");
+  console.log(`[setup] Backend ready.`);
+
+  console.log(`[setup] Starting trunk serve on :${FRONTEND_PORT}...`);
+  frontendProc = spawn(
+    "trunk",
+    ["serve", "--port", String(FRONTEND_PORT), "--no-autoreload"],
+    {
+      cwd: path.join(REPO_ROOT, "crates/frontend"),
+      env: {
+        ...process.env,
+        API_URL: `http://localhost:${BACKEND_PORT}`,
+        WS_URL: `ws://localhost:${BACKEND_PORT}`,
+      },
+      stdio: ["ignore", "pipe", "pipe"],
+    }
+  );
+  frontendProc.stdout?.on("data", (d) => process.stdout.write(`[frontend] ${d}`));
+  frontendProc.stderr?.on("data", (d) => process.stderr.write(`[frontend] ${d}`));
+
+  // Update PIDs file with frontend PID
+  fs.writeFileSync(
+    path.join(__dirname, ".e2e-pids.json"),
+    JSON.stringify({ backendPid: backendProc.pid, frontendPid: frontendProc.pid })
+  );
+
+  console.log(`[setup] Waiting for frontend on :${FRONTEND_PORT}...`);
+  await waitForPort(FRONTEND_PORT, 120_000); // trunk build takes a while
+  console.log(`[setup] Frontend ready. Running tests.\n`);
+}
