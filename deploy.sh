@@ -84,7 +84,10 @@ ssh $REMOTE_USER@$REMOTE_HOST "cat > $REMOTE_PATH/backend/.env << 'EOF'
 BIND_ADDRESS=127.0.0.1:5000
 DATABASE_URL=sqlite:$REMOTE_PATH/data/grocery_list.db
 CORS_ORIGINS=https://$DOMAIN
+STATIC_FILES_PATH=$REMOTE_PATH/frontend
 RUST_LOG=backend=info,tower_http=info
+# Set to 'on' once every device has imported its token via /join/{token}
+BOOTSTRAP_AUTH=off
 EOF"
 
 echo "✅ Backend configured"
@@ -104,7 +107,9 @@ WorkingDirectory=$REMOTE_PATH/backend
 Environment=\"BIND_ADDRESS=127.0.0.1:5000\"
 Environment=\"DATABASE_URL=sqlite:$REMOTE_PATH/data/grocery_list.db\"
 Environment=\"CORS_ORIGINS=https://$DOMAIN\"
+Environment=\"STATIC_FILES_PATH=$REMOTE_PATH/frontend\"
 Environment=\"RUST_LOG=backend=info,tower_http=info\"
+Environment=\"BOOTSTRAP_AUTH=off\"
 ExecStart=$REMOTE_PATH/backend/grab-anything-backend
 Restart=always
 RestartSec=5
@@ -175,11 +180,30 @@ echo ""
 echo "🧹 Cleaning up..."
 rm -rf .deploy
 
+# External smoke test (runs locally, verifies the public URL is reachable via Caddy)
+echo ""
+echo "🔍 External smoke test..."
+sleep 3
+if curl -fs --max-time 10 "https://$DOMAIN/health" > /dev/null; then
+    echo "✅ https://$DOMAIN/health is reachable"
+else
+    echo "❌ https://$DOMAIN/health did not respond — check Caddy config and TLS"
+    exit 1
+fi
+
 echo ""
 echo "✅ Deployment complete!"
 echo ""
 echo "🌐 Your app is live at: https://$DOMAIN"
 echo ""
+echo "⚠️  NEXT STEP — Enable auth enforcement:"
+echo "    BOOTSTRAP_AUTH is currently 'off'. Once every device has visited the app"
+echo "    and obtained a token (via the Share / Join flow), flip it to 'on':"
+echo ""
+echo "    ssh $REMOTE_USER@$REMOTE_HOST"
+echo "    sed -i 's/BOOTSTRAP_AUTH=off/BOOTSTRAP_AUTH=on/' $REMOTE_PATH/backend/.env"
+echo "    sudo systemctl restart grab-anything"
+echo ""
 echo "📊 Check logs:"
-echo "  Backend: ssh $REMOTE_USER@$REMOTE_HOST tail -f $REMOTE_PATH/logs/backend.log"
-echo "  Caddy: ssh $REMOTE_USER@$REMOTE_HOST sudo journalctl -u caddy -f"
+echo "  Backend: ssh $REMOTE_USER@$REMOTE_HOST 'tail -f $REMOTE_PATH/logs/backend.log'"
+echo "  Caddy:   ssh $REMOTE_USER@$REMOTE_HOST 'sudo journalctl -u caddy -f'"
