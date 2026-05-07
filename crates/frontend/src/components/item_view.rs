@@ -6,9 +6,14 @@ use wasm_bindgen::JsCast;
 #[component]
 pub fn ItemView(item: Item, store: ItemStore) -> impl IntoView {
     let (title, set_title) = signal(item.title.clone());
-    let (completed, set_completed) = signal(item.completed);
     let (editing, set_editing) = signal(false);
     let id = item.id;
+    // Derive completed from the store so WS mutations in other tabs update the class.
+    let completed = Memo::new(move |_| {
+        store.items().with(|items| {
+            items.iter().find(|i| i.id == id).map(|i| i.completed).unwrap_or(false)
+        })
+    });
 
     let save = move |value: &str| {
         let value = value.trim();
@@ -39,7 +44,6 @@ pub fn ItemView(item: Item, store: ItemStore) -> impl IntoView {
                     class="toggle"
                     prop:checked=move || completed.get()
                     on:change=move |_| {
-                        set_completed.update(|v| *v = !*v);
                         store.toggle_complete(id);
                     }
                 />

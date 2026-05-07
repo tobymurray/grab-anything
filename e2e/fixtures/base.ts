@@ -1,23 +1,25 @@
-import { test as base, Page } from "@playwright/test";
-import * as path from "path";
+import { test as base, Page, expect } from "@playwright/test";
+import { spawn } from "child_process";
 import * as fs from "fs";
+import * as path from "path";
+import * as http from "http";
 
 export type ConsoleMessage = { type: string; text: string };
+
+// ── Fixtures ──────────────────────────────────────────────────────────────────
 
 export const test = base.extend<{
   consoleMessages: ConsoleMessage[];
   snap: (name: string) => Promise<void>;
+  backendControl: { stop(): Promise<void>; start(): Promise<void> };
 }>({
   consoleMessages: [
     async ({ page }, use) => {
       const messages: ConsoleMessage[] = [];
       page.on("console", (msg) => {
         messages.push({ type: msg.type(), text: msg.text() });
-        if (msg.type() === "error") {
-          console.error(`[browser error] ${msg.text()}`);
-        } else if (msg.type() === "warning") {
-          console.warn(`[browser warn] ${msg.text()}`);
-        }
+        if (msg.type() === "error") console.error(`[browser error] ${msg.text()}`);
+        else if (msg.type() === "warning") console.warn(`[browser warn] ${msg.text()}`);
       });
       page.on("pageerror", (err) => {
         console.error(`[page error] ${err.message}`);
@@ -30,24 +32,221 @@ export const test = base.extend<{
 
   snap: [
     async ({ page }, use) => {
-      const screenshotDir = path.resolve(__dirname, "../../screenshots");
-      if (!fs.existsSync(screenshotDir)) fs.mkdirSync(screenshotDir, { recursive: true });
-      const fn = async (name: string) => {
-        const file = path.join(screenshotDir, `${name}.png`);
+      const dir = path.resolve(__dirname, "../../screenshots");
+      if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+      await use(async (name: string) => {
+        const file = path.join(dir, `${name}.png`);
         await page.screenshot({ path: file, fullPage: true });
         console.log(`[screenshot] ${file}`);
-      };
-      await use(fn);
+      });
+    },
+    { scope: "test" },
+  ],
+
+  backendControl: [
+    async ({}, use) => {
+      const stateFile = path.join(__dirname, "../.e2e-state.json");
+      const pidsFile = path.join(__dirname, "../.e2e-pids.json");
+      const repoRoot = path.join(__dirname, "../..");
+
+      const state = JSON.parse(fs.readFileSync(stateFile, "utf8"));
+
+      let stopped = false;
+
+      async function startBackend() {
+        const proc = spawn(
+          path.join(repoRoot, "target/debug/backend"),
+          [],
+          {
+            cwd: repoRoot,
+            env: {
+              ...process.env,
+              BIND_ADDRESS: `0.0.0.0:${state.backendPort}`,
+              DATABASE_URL: `sqlite:${state.dbPath}`,
+              RUST_LOG: "backend=warn",
+            },
+            stdio: "ignore",
+          }
+        );
+        const pids = fs.existsSync(pidsFile)
+          ? JSON.parse(fs.readFileSync(pidsFile, "utf8"))
+          : {};
+        pids.backendPid = proc.pid;
+        fs.writeFileSync(pidsFile, JSON.stringify(pids));
+        await waitForHttp(`http://localhost:${state.backendPort}/`, 10_000);
+        stopped = false;
+      }
+
+      await use({
+        async stop() {
+          if (fs.existsSync(pidsFile)) {
+            const { backendPid } = JSON.parse(fs.readFileSync(pidsFile, "utf8"));
+            if (backendPid) try { process.kill(backendPid, "SIGTERM"); } catch {}
+          }
+          await new Promise((r) => setTimeout(r, 800));
+          stopped = true;
+        },
+        start: startBackend,
+      });
+
+      // Teardown: restart backend if it was stopped during the test
+      if (stopped) {
+        await startBackend();
+      }
     },
     { scope: "test" },
   ],
 });
 
-/** Wait for the Leptos WASM app to mount and become interactive. */
+// ── Browser helpers ───────────────────────────────────────────────────────────
+
+/** Wait for the Leptos WASM app to mount. Works for both Dashboard and ItemListView. */
 export async function waitForApp(page: Page) {
-  await page.waitForSelector(".dashboard, .item-list-view", {
+  await page.waitForSelector(".dashboard, .todoapp", {
     state: "visible",
     timeout: 15_000,
+  });
+}
+
+/** Create a new list and navigate to it. Returns the list UUID. */
+export async function navigateToList(page: Page, name: string): Promise<string> {
+  await page.goto("/");
+  await waitForApp(page);
+  const input = page.locator('input[placeholder="New list name..."]');
+  await input.fill(name);
+  await input.press("Enter");
+  await expect(page.locator(".list-card h3", { hasText: name })).toBeVisible({ timeout: 5_000 });
+  await page.locator(".list-card", { hasText: name }).click();
+  await page.waitForSelector(".todoapp", { state: "visible", timeout: 10_000 });
+  const url = page.url();
+  const m = url.match(/\/list\/([0-9a-f-]+)/);
+  return m ? m[1] : "";
+}
+
+/** Type a title into the item input and wait for it to appear. */
+export async function addItem(page: Page, title: string): Promise<void> {
+  const input = page.locator('input[placeholder="Grab anything?"]');
+  await input.fill(title);
+  await input.press("Enter");
+  await expect(page.locator("li.item label", { hasText: title })).toBeVisible({ timeout: 5_000 });
+}
+
+/**
+ * Seed a list + its token into IndexedDB so the frontend can authenticate.
+ * Call this after navigating to any page (so IndexedDB exists), then reload.
+ */
+export async function seedListWithToken(
+  page: Page,
+  listId: string,
+  listName: string,
+  token: string
+): Promise<void> {
+  await page.evaluate(
+    ({ listId, listName, token }) => {
+      return new Promise<void>((resolve, reject) => {
+        const req = indexedDB.open("database", 5);
+        req.onerror = () => reject(req.error);
+        req.onsuccess = () => {
+          const db = req.result;
+          const now = Date.now();
+
+          const tx = db.transaction(["lists", "tokens"], "readwrite");
+          tx.onerror = () => reject(tx.error);
+          tx.oncomplete = () => resolve();
+
+          // Store the list
+          tx.objectStore("lists").put({
+            id: listId,
+            name: listName,
+            created_at: now,
+            updated_at: now,
+            position: 1.0,
+            is_default: false,
+          });
+
+          // Store the token
+          tx.objectStore("tokens").put({
+            list_id: listId,
+            token,
+            permission: "Write",
+            created_at: now,
+          });
+        };
+      });
+    },
+    { listId, listName, token }
+  );
+}
+
+/** Read the stored token for a list from IndexedDB. */
+export async function getTokenForList(page: Page, listId: string): Promise<string | null> {
+  return page.evaluate(async (id) => {
+    return new Promise<string | null>((resolve) => {
+      const req = indexedDB.open("database", 5);
+      req.onsuccess = () => {
+        const db = req.result;
+        if (!db.objectStoreNames.contains("tokens")) { resolve(null); return; }
+        const tx = db.transaction("tokens", "readonly");
+        const getReq = tx.objectStore("tokens").get(id);
+        getReq.onsuccess = () => resolve(getReq.result?.token ?? null);
+        getReq.onerror = () => resolve(null);
+      };
+      req.onerror = () => resolve(null);
+    });
+  }, listId);
+}
+
+// ── API helpers (Node.js side) ────────────────────────────────────────────────
+
+export function getState(): { backendPort: number; frontendPort: number; dbPath: string } {
+  return JSON.parse(
+    fs.readFileSync(path.join(__dirname, "../.e2e-state.json"), "utf8")
+  );
+}
+
+export function backendUrl(endpoint: string): string {
+  const { backendPort } = getState();
+  return `http://localhost:${backendPort}/api/${endpoint.replace(/^\//, "")}`;
+}
+
+/** Create a list + bootstrap token via the backend API (no auth required). */
+export async function apiCreateListWithToken(
+  listId: string,
+  name: string
+): Promise<string> {
+  // Create list (unauthenticated)
+  const listRes = await fetch(backendUrl("lists"), {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ id: listId, name, position: 1.0, is_default: false }),
+  });
+  if (!listRes.ok) throw new Error(`POST /api/lists failed: ${listRes.status}`);
+
+  // Bootstrap first token (no auth needed for first token on a list)
+  const tokRes = await fetch(backendUrl(`lists/${listId}/tokens`), {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ permission: "write", expires_at: null }),
+  });
+  if (!tokRes.ok) throw new Error(`POST /api/lists/${listId}/tokens failed: ${tokRes.status}`);
+  const { token } = await tokRes.json();
+  return token as string;
+}
+
+// ── Internal ──────────────────────────────────────────────────────────────────
+
+function waitForHttp(url: string, timeoutMs: number): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  return new Promise((resolve, reject) => {
+    function attempt() {
+      const req = http.get(url, () => resolve());
+      req.on("error", () => {
+        if (Date.now() > deadline) reject(new Error(`${url} not ready after ${timeoutMs}ms`));
+        else setTimeout(attempt, 300);
+      });
+      req.setTimeout(500, () => { req.destroy(); setTimeout(attempt, 300); });
+    }
+    attempt();
   });
 }
 

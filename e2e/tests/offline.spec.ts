@@ -1,0 +1,75 @@
+import { test, expect, navigateToList, addItem, getState, apiCreateListWithToken, seedListWithToken, waitForApp } from "../fixtures/base";
+import { v4 as uuidv4 } from "uuid";
+
+test.describe("Offline behavior", () => {
+  test("offline banner is hidden when online", async ({ page }) => {
+    await navigateToList(page, `OfflineBanner-${Date.now()}`);
+    // Banner exists but should not have the 'visible' class
+    await expect(page.locator("div.offline-banner")).not.toHaveClass(/visible/);
+  });
+
+  test("offline banner appears when network is cut", async ({ page, snap }) => {
+    await navigateToList(page, `OfflineCut-${Date.now()}`);
+    await page.context().setOffline(true);
+    // Banner should become visible once the WS notices the disconnect
+    await expect(page.locator("div.offline-banner")).toHaveClass(/visible/, { timeout: 15_000 });
+    await snap("offline-banner-visible");
+    await page.context().setOffline(false);
+  });
+
+  test("item created offline appears in UI immediately", async ({ page, snap }) => {
+    await navigateToList(page, `OfflineCreate-${Date.now()}`);
+    await page.context().setOffline(true);
+    await expect(page.locator("div.offline-banner")).toHaveClass(/visible/, { timeout: 15_000 });
+
+    // Create item while offline — should appear without a server round-trip
+    const input = page.locator('input[placeholder="Grab anything?"]');
+    await input.fill("Offline item");
+    await input.press("Enter");
+
+    await expect(page.locator("li.item label", { hasText: "Offline item" })).toBeVisible({
+      timeout: 3_000,
+    });
+    await snap("offline-item-created");
+    await page.context().setOffline(false);
+  });
+
+  test("offline items sync to server when reconnected", async ({ page, snap }) => {
+    // Use API-created list+token so HTTP sync has auth credentials
+    const listId = uuidv4();
+    const token = await apiCreateListWithToken(listId, `OfflineSync-${Date.now()}`);
+
+    await page.goto("/");
+    await waitForApp(page);
+    await seedListWithToken(page, listId, `OfflineSync`, token);
+    await page.reload();
+    await page.goto(`/list/${listId}`);
+    await page.waitForSelector(".todoapp", { state: "visible", timeout: 10_000 });
+    await page.waitForTimeout(1_500);
+
+    // Go offline and create item
+    await page.context().setOffline(true);
+    await expect(page.locator("div.offline-banner")).toHaveClass(/visible/, { timeout: 15_000 });
+    await addItem(page, "Queued item");
+    await snap("offline-sync-queued");
+
+    // Go online — HTTP sync should pick it up within 6s (5s interval + margin)
+    await page.context().setOffline(false);
+    await expect(page.locator("div.offline-banner")).not.toHaveClass(/visible/, {
+      timeout: 10_000,
+    });
+
+    // Wait for sync cycle
+    await page.waitForTimeout(7_000);
+
+    // Verify via API
+    const { backendPort } = getState();
+    const res = await fetch(`http://localhost:${backendPort}/api/items`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    const items = (await res.json()) as Array<{ title: string }>;
+    const found = items.some((i) => i.title === "Queued item");
+    expect(found, `"Queued item" not found in server items: ${JSON.stringify(items)}`).toBe(true);
+    await snap("offline-sync-resolved");
+  });
+});
