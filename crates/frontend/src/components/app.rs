@@ -5,7 +5,7 @@ use leptos_router::{
 };
 
 use crate::{
-    components::{dashboard::Dashboard, item_list_view::ItemListView},
+    components::{dashboard::Dashboard, item_list_view::ItemListView, join_view::JoinView},
     config::AppConfig,
     db_service::DbService,
     store::ItemStore,
@@ -25,6 +25,7 @@ pub fn App() -> impl IntoView {
             <Routes fallback=|| "Page not found.">
                 <Route path=path!("/") view=move || view! { <Dashboard store=store /> } />
                 <Route path=path!("/list/:id") view=move || view! { <ListViewRoute store=store /> } />
+                <Route path=path!("/join/:token") view=move || view! { <JoinView store=store /> } />
             </Routes>
         </Router>
     }

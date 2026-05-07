@@ -973,6 +973,37 @@ impl ItemStore {
         });
     }
 
+    /// Mint a new share token for a list and return it via callback.
+    /// Loads the existing token for the list from IndexedDB, then calls the
+    /// authenticated token-creation endpoint to mint a fresh share token.
+    pub fn mint_share_token(&self, list_id: Uuid, callback: impl FnOnce(Result<String, String>) + 'static) {
+        let db = self.db;
+        let config = crate::app_config::FrontendConfig::get();
+        db.with_value(move |db| {
+            db.load_token(list_id, move |stored_token| {
+                let Some(stored) = stored_token else {
+                    callback(Err("No token found for this list".to_string()));
+                    return;
+                };
+                let existing_token = stored.token;
+                leptos::task::spawn_local(async move {
+                    let result = create_share_token(list_id, &existing_token, &config).await;
+                    callback(result);
+                });
+            });
+        });
+    }
+
+    /// Save an imported token (from a share link) to IndexedDB and add it to the
+    /// known_tokens signal so the next WS reconnect picks it up.
+    pub fn import_token(&self, list_id: Uuid, token: String, permission: String) {
+        self.known_tokens.update(|t| t.push(token.clone()));
+        let db = self.db;
+        db.with_value(move |db| {
+            db.save_token(list_id, token, permission);
+        });
+    }
+
     /// Delete a list (cannot delete default list)
     pub fn delete_list(&self, list_id: Uuid) {
         // Check if it's the default list
@@ -1214,6 +1245,40 @@ impl ItemStore {
             self.sync.sync(mutations, None, device_id, callback);
         }
     }
+}
+
+/// Create a new share token for an existing list using an existing write token for auth.
+async fn create_share_token(
+    list_id: Uuid,
+    existing_token: &str,
+    config: &crate::app_config::FrontendConfig,
+) -> Result<String, String> {
+    let url = format!(
+        "{}/api/lists/{}/tokens/authorized?token={}",
+        config.api_url, list_id, existing_token
+    );
+    let request_body = serde_json::json!({
+        "permission": "write",
+        "expires_at": null,
+        "device_id": crate::device_id::get_or_create_device_id()
+    });
+
+    let response = gloo_net::http::Request::post(&url)
+        .json(&request_body)
+        .map_err(|e| format!("Failed to serialize request: {:?}", e))?
+        .send()
+        .await
+        .map_err(|e| format!("Network error: {:?}", e))?;
+
+    if !response.ok() {
+        return Err(format!("HTTP error {}: {}", response.status(), response.status_text()));
+    }
+
+    response
+        .json::<TokenResponse>()
+        .await
+        .map(|r| r.token)
+        .map_err(|e| format!("Failed to parse response: {:?}", e))
 }
 
 /// Create a bootstrap token for a newly created list

@@ -2,6 +2,7 @@ use leptos::prelude::*;
 use leptos_router::hooks::use_navigate;
 use shared::List;
 use uuid::Uuid;
+use wasm_bindgen_futures;
 
 use crate::store::ItemStore;
 
@@ -84,6 +85,7 @@ fn ListCard(list: List, store: ItemStore, #[prop(into)] is_current: Signal<bool>
             .with(|items| items.iter().filter(|item| item.list_id == list_id).count())
     };
 
+    let share_state = RwSignal::new(0u8); // 0=idle 1=working 2=copied 3=error
     let delete_confirmation = RwSignal::new(false);
     let navigate = use_navigate();
 
@@ -120,6 +122,50 @@ fn ListCard(list: List, store: ItemStore, #[prop(into)] is_current: Signal<bool>
                 {is_default.then(|| view! {
                     <span class="default-badge">"Default"</span>
                 })}
+                <button
+                    class="share-button"
+                    on:click=move |ev| {
+                        ev.stop_propagation();
+                        if share_state.get() == 1 { return; }
+                        share_state.set(1);
+                        store.mint_share_token(list_id, move |result| {
+                            match result {
+                                Ok(token) => {
+                                    let origin = web_sys::window()
+                                        .and_then(|w| w.location().origin().ok())
+                                        .unwrap_or_default();
+                                    let join_url = format!("{}/join/{}", origin, token);
+                                    if let Some(window) = web_sys::window() {
+                                        let clipboard = window.navigator().clipboard();
+                                        let promise = clipboard.write_text(&join_url);
+                                        leptos::task::spawn_local(async move {
+                                            let _ = wasm_bindgen_futures::JsFuture::from(promise).await;
+                                            share_state.set(2);
+                                            gloo_timers::future::TimeoutFuture::new(2_000).await;
+                                            share_state.set(0);
+                                        });
+                                    } else {
+                                        share_state.set(2);
+                                    }
+                                }
+                                Err(_) => {
+                                    share_state.set(3);
+                                    leptos::task::spawn_local(async move {
+                                        gloo_timers::future::TimeoutFuture::new(2_000).await;
+                                        share_state.set(0);
+                                    });
+                                }
+                            }
+                        });
+                    }
+                >
+                    {move || match share_state.get() {
+                        1 => "Sharing...",
+                        2 => "Copied!",
+                        3 => "Error",
+                        _ => "Share",
+                    }}
+                </button>
             </div>
 
             {(!is_default).then(|| view! {
