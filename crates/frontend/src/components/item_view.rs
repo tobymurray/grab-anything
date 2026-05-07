@@ -43,8 +43,9 @@ pub fn ItemView(item: Item, store: ItemStore) -> impl IntoView {
                     type="checkbox"
                     class="toggle"
                     prop:checked=move || completed.get()
-                    on:change=move |_| {
-                        store.toggle_complete(id);
+                    on:change=move |ev| {
+                        let input: web_sys::HtmlInputElement = ev.target().unwrap().unchecked_into();
+                        store.set_complete(id, input.checked());
                     }
                 />
                 <label on:dblclick=move |_| set_editing.set(true)>{move || title.get()}</label>

@@ -864,17 +864,8 @@ impl ItemStore {
         });
     }
 
-    pub fn toggle_complete(&self, id: Uuid) {
-        // Read current state and list_id together from the local snapshot.
-        let Some((list_id, completed)) = self.items.with_untracked(|items| {
-            items
-                .iter()
-                .find(|i| i.id == id)
-                .map(|item| (item.list_id, !item.completed))
-        }) else {
-            return;
-        };
-
+    pub fn set_complete(&self, id: Uuid, completed: bool) {
+        let Some(list_id) = self.list_id_for_item(id) else { return };
         self.apply_unified_mutation(Mutation::ItemSetComplete {
             id,
             list_id,
