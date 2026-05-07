@@ -406,10 +406,15 @@ async fn handle_websocket(socket: WebSocket, state: AppState) {
     let (mut sender, mut receiver) = socket.split();
 
     // Phase 1: authenticate within the configured timeout window.
-    let Some(authorized) = ws_auth_phase(&mut sender, &mut receiver, &state).await else {
-        warn!("WS client failed to authenticate; closing connection");
-        let _ = sender.close().await;
-        return;
+    let authorized = if state.auth_required {
+        let Some(auth) = ws_auth_phase(&mut sender, &mut receiver, &state).await else {
+            warn!("WS client failed to authenticate; closing connection");
+            let _ = sender.close().await;
+            return;
+        };
+        auth
+    } else {
+        std::collections::HashSet::new()
     };
 
     let authorized = Arc::new(authorized);
@@ -430,6 +435,7 @@ async fn handle_websocket(socket: WebSocket, state: AppState) {
     // Spawn task to forward mutations and responses to client.
     // Only forwards mutations whose list_id is in the client's authorized set.
     let authorized_send = authorized.clone();
+    let bypass_auth = !state.auth_required;
     let mut send_task = tokio::spawn(async move {
         loop {
             tokio::select! {
@@ -437,7 +443,7 @@ async fn handle_websocket(socket: WebSocket, state: AppState) {
                     match result {
                         Ok((list_id, mutation)) => {
                             // Filter: only forward mutations for authorized lists.
-                            if !authorized_send.contains(&list_id) {
+                            if !bypass_auth && !authorized_send.contains(&list_id) {
                                 continue;
                             }
                             let msg = WsMessage::UnifiedMutation {
@@ -483,6 +489,7 @@ async fn handle_websocket(socket: WebSocket, state: AppState) {
     // Handle incoming messages from client.
     // Validates that incoming mutations target an authorized list before applying.
     let recv_state = state.clone();
+    let bypass_auth_recv = !state.auth_required;
     let authorized_recv = authorized.clone();
     let mut recv_task = tokio::spawn(async move {
         while let Some(Ok(msg)) = receiver.next().await {
@@ -508,7 +515,7 @@ async fn handle_websocket(socket: WebSocket, state: AppState) {
 
                                 let list_id = mutation.list_id();
 
-                                if !authorized_recv.contains(&list_id) {
+                                if !bypass_auth_recv && !authorized_recv.contains(&list_id) {
                                     warn!(
                                         list_id = %list_id,
                                         mutation_type = mutation.mutation_type(),

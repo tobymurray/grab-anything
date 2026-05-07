@@ -13,6 +13,11 @@ pub struct Config {
 
     /// Path to serve static files from
     pub static_files_path: String,
+
+    /// Whether auth checks are enforced.
+    /// Set `BOOTSTRAP_AUTH=off` to bypass all auth (useful for bootstrapping an
+    /// existing deployed instance that has no tokens yet).
+    pub auth_required: bool,
 }
 
 impl Config {
@@ -34,11 +39,16 @@ impl Config {
 
         let static_files_path = std::env::var("STATIC_FILES_PATH").unwrap_or_else(|_| "../frontend/dist".to_string());
 
+        let auth_required = std::env::var("BOOTSTRAP_AUTH")
+            .map(|v| v.to_lowercase() != "off")
+            .unwrap_or(true);
+
         Ok(Config {
             bind_address,
             database_url,
             cors_origins,
             static_files_path,
+            auth_required,
         })
     }
 
@@ -57,6 +67,13 @@ impl Config {
             tracing::warn!(
                 "⚠️  CORS_ORIGINS set to '*' - this allows all origins! \
                  This is insecure for production. Set specific origins instead."
+            );
+        }
+
+        // Warn about auth bypass
+        if !self.auth_required {
+            tracing::warn!(
+                "⚠️  BOOTSTRAP_AUTH=off — authentication bypassed. Set to 'on' after all devices have tokens."
             );
         }
 
@@ -79,5 +96,6 @@ impl Config {
         tracing::info!("   Database: {}", self.database_url);
         tracing::info!("   CORS origins: {:?}", self.cors_origins);
         tracing::info!("   Static files: {}", self.static_files_path);
+        tracing::info!("   Auth required: {}", self.auth_required);
     }
 }

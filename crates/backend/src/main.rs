@@ -1,11 +1,12 @@
 use anyhow::Context;
 use axum::{
     Router,
+    http::HeaderValue,
     routing::{get, post},
 };
 use tower::ServiceBuilder;
 use tower_http::{
-    cors::{Any, CorsLayer},
+    cors::{AllowOrigin, Any, CorsLayer},
     request_id::{MakeRequestUuid, PropagateRequestIdLayer, SetRequestIdLayer},
     services::ServeDir,
     trace::TraceLayer,
@@ -44,22 +45,25 @@ async fn main() -> anyhow::Result<()> {
     info!("✅ Database initialized successfully");
 
     // Create app state
-    let state = AppState::new(db);
+    let mut state = AppState::new(db);
+    state.auth_required = config.auth_required;
 
     // Configure CORS with allowed origins
-    // For production, configure via CORS_ORIGINS environment variable
-    // For now, allow all origins for development
-    if config.cors_origins.iter().any(|o| o == "*") {
+    let cors = if config.cors_origins.iter().any(|o| o == "*") {
         tracing::warn!("🔓 CORS configured to allow ALL origins (insecure for production!)");
+        CorsLayer::new().allow_origin(Any).allow_methods(Any).allow_headers(Any)
     } else {
         tracing::info!("🔒 CORS allowed origins: {:?}", config.cors_origins);
-        tracing::warn!(
-            "⚠️  CORS is configured but currently allowing all origins. \
-            To enable strict CORS, update main.rs to parse origins into HeaderValues"
-        );
-    }
-
-    let cors = CorsLayer::new().allow_origin(Any).allow_methods(Any).allow_headers(Any);
+        let origins: Vec<HeaderValue> = config
+            .cors_origins
+            .iter()
+            .filter_map(|o| o.parse::<HeaderValue>().ok())
+            .collect();
+        CorsLayer::new()
+            .allow_origin(AllowOrigin::list(origins))
+            .allow_methods(Any)
+            .allow_headers(Any)
+    };
 
     // Middleware stack (ServiceBuilder applies outermost-first):
     // 1. SetRequestId  – generates X-Request-Id for each request

@@ -42,6 +42,15 @@ impl FromRequestParts<AppState> for ExtractToken {
     type Rejection = AuthError;
 
     async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, Self::Rejection> {
+        if !state.auth_required {
+            return Ok(ExtractToken(TokenInfo {
+                list_id: uuid::Uuid::nil(),
+                permission: shared::Permission::Write,
+                created_at: 0,
+                expires_at: None,
+            }));
+        }
+
         // Prefer Authorization: Bearer {token} header.
         let token_str = if let Some(auth_header) = parts.headers.get(AUTHORIZATION) {
             let header_val = auth_header.to_str().map_err(|_| AuthError::InvalidToken)?;
