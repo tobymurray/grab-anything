@@ -10,9 +10,9 @@ pub fn ItemView(item: Item, store: ItemStore) -> impl IntoView {
     let id = item.id;
     // Derive completed from the store so WS mutations in other tabs update the class.
     let completed = Memo::new(move |_| {
-        store.items().with(|items| {
-            items.iter().find(|i| i.id == id).map(|i| i.completed).unwrap_or(false)
-        })
+        store
+            .items()
+            .with(|items| items.iter().find(|i| i.id == id).map(|i| i.completed).unwrap_or(false))
     });
 
     let save = move |value: &str| {

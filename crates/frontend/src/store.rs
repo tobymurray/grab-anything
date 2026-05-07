@@ -865,7 +865,9 @@ impl ItemStore {
     }
 
     pub fn set_complete(&self, id: Uuid, completed: bool) {
-        let Some(list_id) = self.list_id_for_item(id) else { return };
+        let Some(list_id) = self.list_id_for_item(id) else {
+            return;
+        };
         self.apply_unified_mutation(Mutation::ItemSetComplete {
             id,
             list_id,
