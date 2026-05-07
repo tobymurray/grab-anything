@@ -1,6 +1,9 @@
 import { test, expect, navigateToList, addItem, getState, apiCreateListWithToken, seedListWithToken, waitForApp } from "../fixtures/base";
 import { v4 as uuidv4 } from "uuid";
 
+const WS_CONNECTED_SELECTOR = '.todoapp[data-ws-state="connected"], .todoapp[data-ws-state="authenticated"]';
+const WS_AUTH_SELECTOR = '.todoapp[data-ws-state="authenticated"]';
+
 test.describe("WebSocket reconnection", () => {
   /**
    * These tests kill and restart the backend mid-test via the backendControl
@@ -30,8 +33,8 @@ test.describe("WebSocket reconnection", () => {
     await snap("ws-reconnect-offline");
 
     await backendControl.start();
-    // Give WS time to reconnect (backoff starts at 1s)
-    await page.waitForTimeout(3_000);
+    // Wait for WS to reconnect (no token for this list so state reaches "connected", not "authenticated")
+    await page.waitForSelector(WS_CONNECTED_SELECTOR, { timeout: 10_000 });
     // Item should still be visible after reconnect
     await expect(page.locator("li.item label", { hasText: "Before outage" })).toBeVisible();
     await snap("ws-reconnect-recovered");
@@ -51,8 +54,7 @@ test.describe("WebSocket reconnection", () => {
     await seedListWithToken(page, listId, "WsSync", token);
     await page.reload();
     await page.goto(`/list/${listId}`);
-    await page.waitForSelector(".todoapp", { state: "visible", timeout: 10_000 });
-    await page.waitForTimeout(2_500);
+    await page.waitForSelector(WS_AUTH_SELECTOR, { timeout: 10_000 });
 
     // Create an item while online first (confirmed on server)
     await addItem(page, "Pre-outage item");

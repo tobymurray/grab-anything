@@ -1,6 +1,9 @@
 import { test, expect, waitForApp, seedListWithToken, apiCreateListWithToken } from "../fixtures/base";
 import { v4 as uuidv4 } from "uuid";
 
+const WS_AUTH_SELECTOR = '.todoapp[data-ws-state="authenticated"]';
+const WS_AUTH_TIMEOUT = 10_000;
+
 /**
  * Multi-tab sync tests.
  *
@@ -14,7 +17,7 @@ import { v4 as uuidv4 } from "uuid";
 test.describe("Multi-Tab Sync (WebSocket broadcast)", () => {
   let listId: string;
   let token: string;
-  const SYNC_TIMEOUT = 15_000; // WS broadcast < 1s; HTTP poll ≤ 5s + margin; extra for auth reconnect
+  const SYNC_TIMEOUT = 15_000; // WS broadcast < 1s; HTTP poll ≤ 5s + margin
 
   test.beforeEach(async ({ page, context }) => {
     listId = uuidv4();
@@ -30,16 +33,14 @@ test.describe("Multi-Tab Sync (WebSocket broadcast)", () => {
     await page.waitForSelector(".todoapp,  .dashboard", { state: "visible", timeout: 10_000 });
     // Navigate to the list
     await page.goto(`/list/${listId}`);
-    await page.waitForSelector(".todoapp", { state: "visible", timeout: 10_000 });
-    // Give WS time to authenticate: first connect (empty tokens) + 1s backoff + reconnect with token
-    await page.waitForTimeout(3_000);
+    // Wait for WS to authenticate (first connect has empty tokens; reconnects after IndexedDB loads)
+    await page.waitForSelector(WS_AUTH_SELECTOR, { timeout: WS_AUTH_TIMEOUT });
   });
 
   test("item created in tab 1 appears in tab 2", async ({ page, context, snap }) => {
     const page2 = await context.newPage();
     await page2.goto(`/list/${listId}`);
-    await page2.waitForSelector(".todoapp", { state: "visible", timeout: 10_000 });
-    await page2.waitForTimeout(3_000); // let WS auth complete (first connect + 1s backoff + reconnect with token)
+    await page2.waitForSelector(WS_AUTH_SELECTOR, { timeout: WS_AUTH_TIMEOUT });
 
     // Create item in tab 1
     const input = page.locator('input[placeholder="Grab anything?"]');
@@ -74,8 +75,7 @@ test.describe("Multi-Tab Sync (WebSocket broadcast)", () => {
 
     const page2 = await context.newPage();
     await page2.goto(`/list/${listId}`);
-    await page2.waitForSelector(".todoapp", { state: "visible", timeout: 10_000 });
-    await page2.waitForTimeout(3_000); // let WS auth complete (first connect + 1s backoff + reconnect with token)
+    await page2.waitForSelector(WS_AUTH_SELECTOR, { timeout: WS_AUTH_TIMEOUT });
 
     // Switch both tabs to All filter so completed items remain visible
     await page.locator("ul.filters a", { hasText: "All" }).click();
@@ -118,8 +118,7 @@ test.describe("Multi-Tab Sync (WebSocket broadcast)", () => {
 
     const page2 = await context.newPage();
     await page2.goto(`/list/${listId}`);
-    await page2.waitForSelector(".todoapp", { state: "visible", timeout: 10_000 });
-    await page2.waitForTimeout(1_500);
+    await page2.waitForSelector(WS_AUTH_SELECTOR, { timeout: WS_AUTH_TIMEOUT });
 
     await expect(page.locator("li.item", { hasText: "Delete via tab 1" })).toBeVisible({
       timeout: SYNC_TIMEOUT,

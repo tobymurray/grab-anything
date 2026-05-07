@@ -18,6 +18,9 @@ pub struct MutationWithMetadata {
 #[derive(Clone, Copy)]
 pub struct WebSocketService {
     connected: RwSignal<bool>,
+    /// True after the server sends AuthAck with at least one subscribed list.
+    /// Cleared on disconnect. Useful for tests waiting on `[data-ws-state="authenticated"]`.
+    authenticated: RwSignal<bool>,
     /// Cumulative count of mutations missed due to broadcast channel overflow.
     /// Incremented each time the server sends ResyncRequired. Watched by the
     /// store to trigger an HTTP sync.
@@ -40,6 +43,7 @@ impl WebSocketService {
         tokens_provider: impl Fn() -> Vec<String> + 'static + Clone,
     ) -> Self {
         let connected = RwSignal::new(false);
+        let authenticated = RwSignal::new(false);
         let resync_trigger = RwSignal::new(0u64);
         let (tx, rx) = mpsc::unbounded::<MutationWithMetadata>();
         let sender = StoredValue::new(tx);
@@ -48,6 +52,7 @@ impl WebSocketService {
 
         let service = Self {
             connected,
+            authenticated,
             resync_trigger,
             sender,
             reconnect_tx,
@@ -78,6 +83,12 @@ impl WebSocketService {
         self.connected.read_only()
     }
 
+    /// Reactive signal that is true once the server sends AuthAck with ≥1 subscribed list.
+    /// Resets to false on every disconnect. Use `[data-ws-state="authenticated"]` in tests.
+    pub fn authenticated_signal(&self) -> ReadSignal<bool> {
+        self.authenticated.read_only()
+    }
+
     /// Reactive signal that increments whenever the server reports a broadcast overflow.
     /// Watch this to trigger an HTTP resync.
     pub fn resync_signal(&self) -> ReadSignal<u64> {
@@ -93,6 +104,7 @@ impl WebSocketService {
         reconnect_rx: mpsc::UnboundedReceiver<()>,
     ) {
         let connected = self.connected;
+        let authenticated = self.authenticated;
         let resync_trigger = self.resync_trigger;
         let sender = self.sender;
 
@@ -106,6 +118,7 @@ impl WebSocketService {
 
                 let succeeded = match Self::connect_impl(
                     connected,
+                    authenticated,
                     resync_trigger,
                     on_unified_mutation.clone(),
                     tokens_provider.clone(),
@@ -122,6 +135,7 @@ impl WebSocketService {
                     Err(e) => {
                         log_debug!("❌ WebSocket error: {}", e);
                         connected.set(false);
+                        authenticated.set(false);
                         false
                     }
                 };
@@ -144,6 +158,7 @@ impl WebSocketService {
 
     async fn connect_impl(
         connected: RwSignal<bool>,
+        authenticated: RwSignal<bool>,
         resync_trigger: RwSignal<u64>,
         on_unified_mutation: impl Fn(Mutation) + 'static,
         tokens_provider: impl Fn() -> Vec<String> + 'static,
@@ -233,6 +248,9 @@ impl WebSocketService {
                                             "🔑 WS auth acknowledged: subscribed to {} list(s)",
                                             subscribed_lists.len()
                                         );
+                                        if !subscribed_lists.is_empty() {
+                                            authenticated.set(true);
+                                        }
                                     }
                                     _ => {
                                         log_debug!("📥 Other message: {:?}", ws_msg);
@@ -310,6 +328,7 @@ impl WebSocketService {
         }
 
         connected.set(false);
+        authenticated.set(false);
         Ok(())
     }
 

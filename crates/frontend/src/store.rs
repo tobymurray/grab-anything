@@ -745,6 +745,16 @@ impl ItemStore {
         self.network_online
     }
 
+    /// True while the WebSocket TCP connection is up (Auth sent; AuthAck may or may not have arrived).
+    pub fn ws_connected_signal(&self) -> ReadSignal<bool> {
+        self.ws.connected_signal()
+    }
+
+    /// True once the server sends AuthAck with ≥1 subscribed list; false while disconnected.
+    pub fn ws_authenticated_signal(&self) -> ReadSignal<bool> {
+        self.ws.authenticated_signal()
+    }
+
     /// Get the failed mutations queue (for displaying errors to user)
     pub fn failed_mutations(&self) -> RwSignal<Vec<(Mutation, SyncError)>> {
         self.failed_mutations

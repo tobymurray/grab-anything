@@ -176,7 +176,14 @@ pub fn ItemListView(store: ItemStore) -> impl IntoView {
 
     view! {
         <main>
-            <section class="todoapp">
+            <section
+                class="todoapp"
+                data-ws-state=move || {
+                    if store.ws_authenticated_signal().get() { "authenticated" }
+                    else if store.ws_connected_signal().get() { "connected" }
+                    else { "disconnected" }
+                }
+            >
                 // Offline indicator banner
                 <div
                     class="offline-banner"
