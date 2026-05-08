@@ -61,8 +61,8 @@ echo "✅ Deployment package ready"
 echo ""
 echo "🌐 Copying files to $REMOTE_HOST..."
 
-# Create remote directories
-ssh $REMOTE_USER@$REMOTE_HOST "mkdir -p $REMOTE_PATH/{backend,frontend,data,logs}"
+# Create remote directories; ensure home dir is traversable by caddy
+ssh $REMOTE_USER@$REMOTE_HOST "mkdir -p $REMOTE_PATH/{backend,frontend,data,logs} && chmod o+x ~"
 
 # Copy backend
 echo "  → Backend binary..."
