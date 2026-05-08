@@ -186,16 +186,16 @@ impl SyncService {
                             let result = fetch_all_items().await;
 
                             match &result {
-                                Ok(items) => {
-                                    log_debug!("✅ Successfully received {} items from server", items.len());
+                                Ok(_items) => {
+                                    log_debug!("✅ Successfully received {} items from server", _items.len());
                                     // Update last_sync_timestamp to now so subsequent syncs
                                     // only fetch new mutations
                                     let now = shared::current_timestamp_ms();
                                     last_sync_timestamp.set(Some(now));
                                     log_debug!("Updated last_sync_timestamp to {}", now);
                                 }
-                                Err(e) => {
-                                    log_debug!("❌ ERROR fetching items: {} (retriable: {})", e, e.is_retriable());
+                                Err(_e) => {
+                                    log_debug!("❌ ERROR fetching items: {} (retriable: {})", _e, _e.is_retriable());
                                 }
                             }
 
@@ -212,15 +212,15 @@ impl SyncService {
                             let result = sync_mutations(mutations, last_sync, token, device_id).await;
 
                             match &result {
-                                Ok((server_mutations, new_timestamp)) => {
+                                Ok((_server_mutations, new_timestamp)) => {
                                     log_debug!(
                                         "✅ Sync successful: received {} mutations from server",
-                                        server_mutations.len()
+                                        _server_mutations.len()
                                     );
                                     last_sync_timestamp.set(Some(*new_timestamp));
                                 }
-                                Err(e) => {
-                                    log_debug!("❌ Sync failed: {} (retriable: {})", e, e.is_retriable());
+                                Err(_e) => {
+                                    log_debug!("❌ Sync failed: {} (retriable: {})", _e, _e.is_retriable());
                                 }
                             }
 

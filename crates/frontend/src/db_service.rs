@@ -174,8 +174,8 @@ impl DbService {
                                             log_debug!("✅ Loaded: {} (pos: {})", item.title, item.position);
                                             Some(item)
                                         }
-                                        Err(e) => {
-                                            log_debug!("❌ Failed to deserialize: {:?}", e);
+                                        Err(_e) => {
+                                            log_debug!("❌ Failed to deserialize: {:?}", _e);
                                             log_debug!("Failed value:");
                                             log_debug!("{:?}", v);
                                             None
@@ -224,8 +224,8 @@ impl DbService {
                                                 log_debug!("📦 Loaded {} pending mutations (unified format)", m.len());
                                                 m
                                             }
-                                            Err(e) => {
-                                                log_debug!("❌ Failed to deserialize pending mutations: {:?}", e);
+                                            Err(_e) => {
+                                                log_debug!("❌ Failed to deserialize pending mutations: {:?}", _e);
                                                 Vec::new()
                                             }
                                         }
@@ -234,8 +234,8 @@ impl DbService {
                                         log_debug!("ℹ️  No pending mutations found");
                                         Vec::new()
                                     }
-                                    Err(e) => {
-                                        log_debug!("❌ Error loading pending mutations: {:?}", e);
+                                    Err(_e) => {
+                                        log_debug!("❌ Error loading pending mutations: {:?}", _e);
                                         Vec::new()
                                     }
                                 };
@@ -336,8 +336,8 @@ impl DbService {
                                             log_debug!("✅ Loaded list: {} (pos: {})", list.name, list.position);
                                             Some(list)
                                         }
-                                        Err(e) => {
-                                            log_debug!("❌ Failed to deserialize list: {:?}", e);
+                                        Err(_e) => {
+                                            log_debug!("❌ Failed to deserialize list: {:?}", _e);
                                             None
                                         }
                                     })
@@ -352,8 +352,8 @@ impl DbService {
                                 log_debug!("✅ Sending {} lists to callback", lists.len());
                                 let _ = resp_tx.unbounded_send(lists);
                             }
-                            Err(e) => {
-                                log_debug!("❌ ERROR loading lists from IndexedDB: {:?}", e);
+                            Err(_e) => {
+                                log_debug!("❌ ERROR loading lists from IndexedDB: {:?}", _e);
                                 // Send empty list so callback still fires
                                 let _ = resp_tx.unbounded_send(Vec::new());
                             }
@@ -379,7 +379,7 @@ impl DbService {
                     DbRequest::LoadToken(list_id, resp_tx) => {
                         log_debug!("🔍 Loading token for list {}", list_id);
                         let list_id_str = list_id.to_string();
-                        let list_id_clone = list_id;
+                        let _list_id_clone = list_id;
                         match db
                             .transaction(&["tokens"])
                             .run(move |tx| async move {
@@ -389,20 +389,20 @@ impl DbService {
                                 match result {
                                     Ok(Some(js_val)) => match serde_wasm_bindgen::from_value::<StoredToken>(js_val) {
                                         Ok(token) => {
-                                            log_debug!("✅ Token found for list {}", list_id_clone);
+                                            log_debug!("✅ Token found for list {}", _list_id_clone);
                                             Ok(Some(token))
                                         }
-                                        Err(e) => {
-                                            log_debug!("❌ Failed to deserialize token: {:?}", e);
+                                        Err(_e) => {
+                                            log_debug!("❌ Failed to deserialize token: {:?}", _e);
                                             Ok(None)
                                         }
                                     },
                                     Ok(None) => {
-                                        log_debug!("ℹ️  No token found for list {}", list_id_clone);
+                                        log_debug!("ℹ️  No token found for list {}", _list_id_clone);
                                         Ok(None)
                                     }
-                                    Err(e) => {
-                                        log_debug!("❌ Error loading token: {:?}", e);
+                                    Err(_e) => {
+                                        log_debug!("❌ Error loading token: {:?}", _e);
                                         Ok(None)
                                     }
                                 }
@@ -412,8 +412,8 @@ impl DbService {
                             Ok(token) => {
                                 let _ = resp_tx.unbounded_send(token);
                             }
-                            Err(e) => {
-                                log_debug!("❌ Transaction error: {:?}", e);
+                            Err(_e) => {
+                                log_debug!("❌ Transaction error: {:?}", _e);
                                 let _ = resp_tx.unbounded_send(None);
                             }
                         }
@@ -428,8 +428,8 @@ impl DbService {
                                     .into_iter()
                                     .filter_map(|v| match serde_wasm_bindgen::from_value::<StoredToken>(v.clone()) {
                                         Ok(t) => Some(t),
-                                        Err(e) => {
-                                            log_debug!("❌ Failed to deserialize token: {:?}", e);
+                                        Err(_e) => {
+                                            log_debug!("❌ Failed to deserialize token: {:?}", _e);
                                             None
                                         }
                                     })
@@ -442,8 +442,8 @@ impl DbService {
                             Ok(tokens) => {
                                 let _ = resp_tx.unbounded_send(tokens);
                             }
-                            Err(e) => {
-                                log_debug!("❌ Error loading all tokens: {:?}", e);
+                            Err(_e) => {
+                                log_debug!("❌ Error loading all tokens: {:?}", _e);
                                 let _ = resp_tx.unbounded_send(Vec::new());
                             }
                         }

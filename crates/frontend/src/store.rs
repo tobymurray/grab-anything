@@ -261,8 +261,8 @@ impl ItemStore {
                                     db.save_lists(merged_lists);
                                 });
                             }
-                            Err(e) => {
-                                log_debug!("⚠️ Failed to fetch lists from backend: {}. Using local data.", e);
+                            Err(_e) => {
+                                log_debug!("⚠️ Failed to fetch lists from backend: {}. Using local data.", _e);
                             }
                         }
                     });
@@ -296,20 +296,20 @@ impl ItemStore {
                                 items.update(|local_items| {
                                     // LWW merge: server item wins if its updated_at is strictly later,
                                     // otherwise keep the local version (includes offline edits).
-                                    let before = local_items.len();
+                                    let _before = local_items.len();
                                     *local_items = shared::merge_items_lww(std::mem::take(local_items), server_items);
                                     log_debug!(
                                         "Merged server data (LWW): {} items total ({} were local)",
                                         local_items.len(),
-                                        before
+                                        _before
                                     );
                                 });
                             }
-                            Err(e) => {
+                            Err(_e) => {
                                 log_debug!(
                                     "⚠️ Failed to fetch items from server: {} (retriable: {})",
-                                    e,
-                                    e.is_retriable()
+                                    _e,
+                                    _e.is_retriable()
                                 );
                                 // Items from IndexedDB are already loaded, so app still works
                             }
@@ -626,7 +626,7 @@ impl ItemStore {
     /// On success: clears the pending queue and applies any server mutations.
     /// On failure: retriable errors leave pending intact; non-retriable errors
     /// move the (sorted) pending batch to `failed_mutations` and clear pending.
-    fn run_sync(&self, label: &'static str, force_when_empty: bool) {
+    fn run_sync(&self, _label: &'static str, force_when_empty: bool) {
         if !self.config.enable_server_sync.get_untracked() {
             return;
         }
@@ -637,7 +637,7 @@ impl ItemStore {
         }
         Mutation::sort_by_dependency(&mut pending);
 
-        log_debug!("🔄 {} sync: {} pending mutation(s)", label, pending.len());
+        log_debug!("🔄 {} sync: {} pending mutation(s)", _label, pending.len());
 
         let store_copy = *self;
         let pending_mutations = self.pending_mutations;
@@ -649,19 +649,19 @@ impl ItemStore {
                 if !pending.is_empty() {
                     pending_mutations.set(Vec::new());
                     db.with_value(|db| db.clear_pending_mutations());
-                    log_debug!("✅ {} sync: cleared {} pending mutation(s)", label, pending.len());
+                    log_debug!("✅ {} sync: cleared {} pending mutation(s)", _label, pending.len());
                 }
                 if !server_mutations.is_empty() {
                     log_debug!(
                         "📥 {} sync: applying {} mutation(s) from server",
-                        label,
+                        _label,
                         server_mutations.len()
                     );
                     store_copy.apply_server_mutations(server_mutations);
                 }
             }
             Err(e) => {
-                log_debug!("❌ {} sync failed: {} (retriable: {})", label, e, e.is_retriable());
+                log_debug!("❌ {} sync failed: {} (retriable: {})", _label, e, e.is_retriable());
                 if !e.is_retriable() && !pending.is_empty() {
                     failed_mutations.update(|failed| {
                         for mutation in &pending {
@@ -672,7 +672,7 @@ impl ItemStore {
                     db.with_value(|db| db.clear_pending_mutations());
                     log_debug!(
                         "⚠️  {} sync: moved {} mutation(s) to failed queue (non-retriable)",
-                        label,
+                        _label,
                         pending.len()
                     );
                 }
@@ -799,29 +799,29 @@ impl ItemStore {
                 log_debug!("📥 Received {} items from server", server_items.len());
                 items.update(|local_items| {
                     // Merge strategy: add server items that don't exist locally
-                    let mut added = 0;
-                    let mut updated = 0;
+                    let mut _added = 0;
+                    let mut _updated = 0;
 
                     for server_item in server_items {
                         if let Some(_local_item) = local_items.iter_mut().find(|i| i.id == server_item.id) {
                             // Item exists locally - could implement LWW (Last Write Wins) here
                             // For now, keep local version to avoid overwriting user changes
-                            updated += 1;
+                            _updated += 1;
                         } else {
                             // New item from server
                             local_items.push(server_item);
-                            added += 1;
+                            _added += 1;
                         }
                     }
 
                     // Re-sort by position after merge
                     local_items.sort_by(|a, b| a.position.partial_cmp(&b.position).unwrap());
 
-                    log_debug!("✅ Sync complete: {} new items, {} existing items", added, updated);
+                    log_debug!("✅ Sync complete: {} new items, {} existing items", _added, _updated);
                 });
             }
-            Err(e) => {
-                log_debug!("❌ Sync failed: {} (retriable: {})", e, e.is_retriable());
+            Err(_e) => {
+                log_debug!("❌ Sync failed: {} (retriable: {})", _e, _e.is_retriable());
             }
         });
     }
@@ -967,8 +967,8 @@ impl ItemStore {
                         db.save_token(list_id, token_response.token, token_response.permission);
                     });
                 }
-                Err(e) => {
-                    log_debug!("❌ Failed to create bootstrap token: {:?}", e);
+                Err(_e) => {
+                    log_debug!("❌ Failed to create bootstrap token: {:?}", _e);
                     // Continue in offline mode - user can still use list locally
                 }
             }
@@ -1162,12 +1162,12 @@ impl ItemStore {
                         );
                     }
                 }
-                Err(e) => {
-                    log_debug!("⚠️ Failed to sync list to backend: {}", e);
+                Err(_e) => {
+                    log_debug!("⚠️ Failed to sync list to backend: {}", _e);
                 }
             },
-            Err(e) => {
-                log_debug!("⚠️ Failed to create sync request: {}", e);
+            Err(_e) => {
+                log_debug!("⚠️ Failed to create sync request: {}", _e);
             }
         }
     }

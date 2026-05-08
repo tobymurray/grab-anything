@@ -132,8 +132,8 @@ impl WebSocketService {
                         log_debug!("✅ WebSocket session completed");
                         true
                     }
-                    Err(e) => {
-                        log_debug!("❌ WebSocket error: {}", e);
+                    Err(_e) => {
+                        log_debug!("❌ WebSocket error: {}", _e);
                         connected.set(false);
                         authenticated.set(false);
                         false
@@ -261,8 +261,8 @@ impl WebSocketService {
                                 log_debug!("⚠️ Failed to parse message: {}", text);
                             }
                         }
-                        Some(Err(e)) => {
-                            log_debug!("❌ WebSocket read error: {:?}", e);
+                        Some(Err(_e)) => {
+                            log_debug!("❌ WebSocket read error: {:?}", _e);
                             break;
                         }
                         None => {
@@ -300,14 +300,14 @@ impl WebSocketService {
                                     Ok(_) => {
                                         log_debug!("✅ Unified mutation sent successfully via WebSocket!");
                                     }
-                                    Err(e) => {
-                                        log_debug!("❌ WebSocket send error: {:?}", e);
+                                    Err(_e) => {
+                                        log_debug!("❌ WebSocket send error: {:?}", _e);
                                         break;
                                     }
                                 }
                             }
-                            Err(e) => {
-                                log_debug!("❌ JSON serialization error: {:?}", e);
+                            Err(_e) => {
+                                log_debug!("❌ JSON serialization error: {:?}", _e);
                             }
                         }
                     } else {
