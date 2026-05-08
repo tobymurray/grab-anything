@@ -6,7 +6,7 @@ REMOTE_USER="toby"
 REMOTE_HOST="172.105.96.166"
 REMOTE_PATH="/home/toby/grab-anything"
 DOMAIN="grabanything.technicallyrural.com"
-API_URL="https://$DOMAIN/api"
+API_URL="https://$DOMAIN"
 
 echo "🚀 Deploying Grab Anything to $REMOTE_HOST"
 
