@@ -17,7 +17,7 @@ grabanything.technicallyrural.com {
                 format json
         }
 
-        root * /var/lib/caddy/grab-anything/frontend
+        root * /home/toby/grab-anything/frontend
 
         handle /health {
                 reverse_proxy 127.0.0.1:5000
