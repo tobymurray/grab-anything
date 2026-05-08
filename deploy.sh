@@ -92,10 +92,13 @@ EOF"
 
 echo "✅ Backend configured"
 
-# Step 6: Setup systemd service (if not exists)
+# Step 6: Setup systemd service
 echo ""
 echo "⚙️  Setting up systemd service..."
-ssh $REMOTE_USER@$REMOTE_HOST "sudo tee /etc/systemd/system/grab-anything.service > /dev/null << 'EOF'
+
+# Build the unit file locally (variable substitution happens here, on the local shell)
+SERVICE_TMP=$(mktemp)
+cat > "$SERVICE_TMP" << EOF
 [Unit]
 Description=Grab Anything Backend API
 After=network.target
@@ -104,12 +107,12 @@ After=network.target
 Type=simple
 User=$REMOTE_USER
 WorkingDirectory=$REMOTE_PATH/backend
-Environment=\"BIND_ADDRESS=127.0.0.1:5000\"
-Environment=\"DATABASE_URL=sqlite:$REMOTE_PATH/data/grocery_list.db\"
-Environment=\"CORS_ORIGINS=https://$DOMAIN\"
-Environment=\"STATIC_FILES_PATH=$REMOTE_PATH/frontend\"
-Environment=\"RUST_LOG=backend=info,tower_http=info\"
-Environment=\"BOOTSTRAP_AUTH=off\"
+Environment="BIND_ADDRESS=127.0.0.1:5000"
+Environment="DATABASE_URL=sqlite:$REMOTE_PATH/data/grocery_list.db"
+Environment="CORS_ORIGINS=https://$DOMAIN"
+Environment="STATIC_FILES_PATH=$REMOTE_PATH/frontend"
+Environment="RUST_LOG=backend=info,tower_http=info"
+Environment="BOOTSTRAP_AUTH=off"
 ExecStart=$REMOTE_PATH/backend/grab-anything-backend
 Restart=always
 RestartSec=5
@@ -118,62 +121,57 @@ StandardError=append:$REMOTE_PATH/logs/backend-error.log
 
 [Install]
 WantedBy=multi-user.target
-EOF"
+EOF
+
+scp "$SERVICE_TMP" $REMOTE_USER@$REMOTE_HOST:/tmp/grab-anything.service
+rm "$SERVICE_TMP"
+ssh -t $REMOTE_USER@$REMOTE_HOST \
+    "sudo mv /tmp/grab-anything.service /etc/systemd/system/grab-anything.service \
+  && sudo chmod 644 /etc/systemd/system/grab-anything.service"
 
 echo "✅ Systemd service configured"
 
-# Step 7: Copy reference Caddyfile (don't overwrite existing)
+# Step 7: Install Caddyfile
+# deploy.sh owns the full Caddyfile (all sites). It backs up the existing one
+# and replaces it atomically. Edit deployment/Caddyfile to add/change sites.
 echo ""
-echo "⚙️  Copying Caddyfile reference..."
-scp deployment/Caddyfile $REMOTE_USER@$REMOTE_HOST:$REMOTE_PATH/Caddyfile.reference
-
-echo ""
-echo "⚠️  MANUAL STEP REQUIRED:"
-echo "    Your Caddyfile already has other sites configured."
-echo "    Reference config copied to: $REMOTE_PATH/Caddyfile.reference"
-echo "    Please merge the grabanything.technicallyrural.com block into /etc/caddy/Caddyfile"
-echo ""
-echo "    Or run: sudo cp $REMOTE_PATH/Caddyfile.reference /etc/caddy/Caddyfile"
-echo "    (This will replace your entire Caddyfile - make sure to backup first!)"
-echo ""
-read -p "Press Enter when Caddyfile is updated..."
-
-echo "✅ Caddyfile ready"
+echo "⚙️  Installing Caddyfile..."
+scp deployment/Caddyfile $REMOTE_USER@$REMOTE_HOST:/tmp/Caddyfile.new
+ssh -t $REMOTE_USER@$REMOTE_HOST \
+    "sudo cp /etc/caddy/Caddyfile /etc/caddy/Caddyfile.bak \
+  && sudo mv /tmp/Caddyfile.new /etc/caddy/Caddyfile \
+  && echo '✅ Caddyfile installed (backup at /etc/caddy/Caddyfile.bak)'"
 
 # Step 8: Enable and restart services
 echo ""
 echo "🔄 Restarting services..."
 
-ssh $REMOTE_USER@$REMOTE_HOST << 'EOFREMOTE'
-# Reload systemd
+# Build the restart script locally so we can run it with a single ssh -t call
+RESTART_TMP=$(mktemp)
+cat > "$RESTART_TMP" << 'EOFSCRIPT'
+#!/bin/bash
+set -e
 sudo systemctl daemon-reload
-
-# Enable and restart backend
 sudo systemctl enable grab-anything
 sudo systemctl restart grab-anything
-
-# Validate and reload Caddy
-sudo caddy validate --config /etc/caddy/Caddyfile || exit 1
+sudo caddy validate --config /etc/caddy/Caddyfile
 sudo systemctl reload caddy
-
-# Wait a moment for services to start
 sleep 2
-
-# Check backend status
 echo ""
 echo "Backend status:"
 sudo systemctl status grab-anything --no-pager | head -10
-
-# Check Caddy status
 echo ""
 echo "Caddy status:"
 sudo systemctl status caddy --no-pager | head -10
-
-# Test backend health
 echo ""
 echo "Backend health check:"
 curl -f http://127.0.0.1:5000/health && echo " ✅ Backend healthy" || echo " ❌ Backend unhealthy"
-EOFREMOTE
+rm -- "$0"
+EOFSCRIPT
+
+scp "$RESTART_TMP" $REMOTE_USER@$REMOTE_HOST:/tmp/deploy-restart.sh
+rm "$RESTART_TMP"
+ssh -t $REMOTE_USER@$REMOTE_HOST "bash /tmp/deploy-restart.sh"
 
 # Cleanup
 echo ""
