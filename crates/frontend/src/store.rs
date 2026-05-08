@@ -980,15 +980,29 @@ impl ItemStore {
     /// authenticated token-creation endpoint to mint a fresh share token.
     pub fn mint_share_token(&self, list_id: Uuid, callback: impl FnOnce(Result<String, String>) + 'static) {
         let db = self.db;
+        let known_tokens = self.known_tokens;
         let config = crate::app_config::FrontendConfig::get();
-        db.with_value(move |db| {
-            db.load_token(list_id, move |stored_token| {
-                let Some(stored) = stored_token else {
-                    callback(Err("No token found for this list".to_string()));
-                    return;
-                };
-                let existing_token = stored.token;
+        db.with_value(move |db_ref| {
+            db_ref.load_token(list_id, move |stored_token| {
                 leptos::task::spawn_local(async move {
+                    // If no token is stored (e.g. bootstrap failed on a previous deploy),
+                    // mint one now before creating the share token.
+                    let existing_token = match stored_token {
+                        Some(t) => t.token,
+                        None => match create_bootstrap_token(list_id, &config).await {
+                            Ok(t) => {
+                                known_tokens.update(|v| v.push(t.token.clone()));
+                                db.with_value(|db_ref| {
+                                    db_ref.save_token(list_id, t.token.clone(), t.permission.clone());
+                                });
+                                t.token
+                            }
+                            Err(e) => {
+                                callback(Err(format!("Could not obtain token: {e}")));
+                                return;
+                            }
+                        },
+                    };
                     let result = create_share_token(list_id, &existing_token, &config).await;
                     callback(result);
                 });
