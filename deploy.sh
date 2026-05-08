@@ -64,30 +64,34 @@ echo "🌐 Copying files to $REMOTE_HOST..."
 # Create remote directories; ensure home dir is traversable by caddy
 ssh $REMOTE_USER@$REMOTE_HOST "mkdir -p $REMOTE_PATH/{backend,frontend,data,logs} && chmod o+x ~"
 
-# Copy backend
+# Copy backend — scp to a temp name then mv so the replacement is atomic.
+# Avoids "Text file busy" when systemd tries to restart while scp is writing.
 echo "  → Backend binary..."
-scp .deploy/backend/grab-anything-backend $REMOTE_USER@$REMOTE_HOST:$REMOTE_PATH/backend/
+scp .deploy/backend/grab-anything-backend $REMOTE_USER@$REMOTE_HOST:$REMOTE_PATH/backend/grab-anything-backend.new
+ssh $REMOTE_USER@$REMOTE_HOST "chmod +x $REMOTE_PATH/backend/grab-anything-backend.new \
+  && mv $REMOTE_PATH/backend/grab-anything-backend.new $REMOTE_PATH/backend/grab-anything-backend"
 
 # Copy frontend
 echo "  → Frontend files..."
 rsync -az --delete .deploy/frontend/ $REMOTE_USER@$REMOTE_HOST:$REMOTE_PATH/frontend/
 
-# Make backend executable
-ssh $REMOTE_USER@$REMOTE_HOST "chmod +x $REMOTE_PATH/backend/grab-anything-backend"
-
 echo "✅ Files copied"
 
 # Step 5: Create/update backend .env
+# Preserve BOOTSTRAP_AUTH if already set to 'on' on the server so a redeploy
+# doesn't silently re-open auth after it has been locked down.
 echo ""
 echo "⚙️  Configuring backend..."
+BOOTSTRAP_AUTH=$(ssh $REMOTE_USER@$REMOTE_HOST \
+    "grep '^BOOTSTRAP_AUTH=' $REMOTE_PATH/backend/.env 2>/dev/null | cut -d= -f2 || echo 'off'")
+echo "  BOOTSTRAP_AUTH=${BOOTSTRAP_AUTH} (preserved from server; default: off)"
 ssh $REMOTE_USER@$REMOTE_HOST "cat > $REMOTE_PATH/backend/.env << 'EOF'
 BIND_ADDRESS=127.0.0.1:5000
 DATABASE_URL=sqlite:$REMOTE_PATH/data/grocery_list.db
 CORS_ORIGINS=https://$DOMAIN
 STATIC_FILES_PATH=$REMOTE_PATH/frontend
 RUST_LOG=backend=info,tower_http=info
-# Set to 'on' once every device has imported its token via /join/{token}
-BOOTSTRAP_AUTH=off
+BOOTSTRAP_AUTH=$BOOTSTRAP_AUTH
 EOF"
 
 echo "✅ Backend configured"
@@ -112,7 +116,7 @@ Environment="DATABASE_URL=sqlite:$REMOTE_PATH/data/grocery_list.db"
 Environment="CORS_ORIGINS=https://$DOMAIN"
 Environment="STATIC_FILES_PATH=$REMOTE_PATH/frontend"
 Environment="RUST_LOG=backend=info,tower_http=info"
-Environment="BOOTSTRAP_AUTH=off"
+Environment="BOOTSTRAP_AUTH=$BOOTSTRAP_AUTH"
 ExecStart=$REMOTE_PATH/backend/grab-anything-backend
 Restart=always
 RestartSec=5
