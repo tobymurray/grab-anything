@@ -1,5 +1,6 @@
 import * as fs from "fs";
 import * as path from "path";
+import { execSync } from "child_process";
 
 export default async function globalTeardown() {
   const pidsFile = path.join(__dirname, ".e2e-pids.json");
@@ -23,6 +24,12 @@ export default async function globalTeardown() {
     }
     fs.unlinkSync(stateFile);
   }
+
+  // Kill any Firefox/WebKit/Chromium processes that Playwright launched but
+  // didn't clean up (happens on test timeout or early runner exit).
+  try {
+    execSync("pkill -f '.cache/ms-playwright' 2>/dev/null || true", { stdio: "ignore" });
+  } catch {}
 
   console.log("\n[teardown] Servers stopped, test database cleaned up.");
 }
