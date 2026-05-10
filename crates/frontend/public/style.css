@@ -345,6 +345,79 @@ label {
     50% { opacity: 0.8; }
 }
 
+/* Failed-mutation error banner */
+.error-banner {
+    display: none;
+    background: linear-gradient(135deg, #c0392b 0%, #e74c3c 100%);
+    color: white;
+    padding: 12px 16px;
+    font-size: 14px;
+    font-weight: 500;
+    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.2);
+    position: sticky;
+    top: 0;
+    z-index: 100;
+}
+
+.error-banner.visible {
+    display: flex;
+    align-items: flex-start;
+    gap: 10px;
+}
+
+.error-banner-icon {
+    font-size: 18px;
+    flex-shrink: 0;
+}
+
+.error-banner-body {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    line-height: 1.4;
+}
+
+.error-banner-detail {
+    font-weight: 400;
+    opacity: 0.9;
+    font-size: 13px;
+}
+
+.error-banner-actions {
+    display: flex;
+    gap: 8px;
+    flex-shrink: 0;
+    align-items: center;
+}
+
+.error-banner-btn {
+    padding: 4px 12px;
+    border-radius: 4px;
+    font-size: 13px;
+    font-weight: 600;
+    cursor: pointer;
+    border: none;
+}
+
+.error-banner-btn-retry {
+    background: white;
+    color: #c0392b;
+}
+
+.error-banner-btn-retry:hover {
+    background: #f8f8f8;
+}
+
+.error-banner-btn-dismiss {
+    background: rgba(255, 255, 255, 0.2);
+    color: white;
+}
+
+.error-banner-btn-dismiss:hover {
+    background: rgba(255, 255, 255, 0.3);
+}
+
 /* Mobile touch improvements for SortableJS */
 @media (max-width: 768px) {
     /* Make drag handle more prominent on mobile */
