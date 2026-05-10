@@ -5,10 +5,7 @@ use leptos_router::{
 };
 
 use crate::{
-    components::{
-        dashboard::Dashboard, error_banner::ErrorBanner, item_list_view::ItemListView,
-        join_view::JoinView,
-    },
+    components::{dashboard::Dashboard, error_banner::ErrorBanner, item_list_view::ItemListView, join_view::JoinView},
     config::AppConfig,
     db_service::DbService,
     store::ItemStore,

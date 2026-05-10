@@ -196,7 +196,8 @@ impl DbService {
                             .transaction(&["pending_mutations"])
                             .rw()
                             .run(|tx| async move {
-                                let js_val = serde_wasm_bindgen::to_value(&mutations).expect("Mutation serialization failed");
+                                let js_val =
+                                    serde_wasm_bindgen::to_value(&mutations).expect("Mutation serialization failed");
                                 tx.object_store("pending_mutations")?
                                     .put_kv(&JsValue::from_str("pending"), &js_val)
                                     .await?;
@@ -310,7 +311,8 @@ impl DbService {
 
                                 // Add all lists
                                 for list in lists {
-                                    let js_val = serde_wasm_bindgen::to_value(&list).expect("List serialization failed");
+                                    let js_val =
+                                        serde_wasm_bindgen::to_value(&list).expect("List serialization failed");
                                     tx.object_store("lists")?.add(&js_val).await?;
                                 }
                                 log_debug!("✅ Lists saved to IndexedDB");
@@ -369,7 +371,8 @@ impl DbService {
                             .transaction(&["tokens"])
                             .rw()
                             .run(|tx| async move {
-                                let js_val = serde_wasm_bindgen::to_value(&stored_token).expect("Token serialization failed");
+                                let js_val =
+                                    serde_wasm_bindgen::to_value(&stored_token).expect("Token serialization failed");
                                 tx.object_store("tokens")?.put(&js_val).await?;
                                 log_debug!("✅ Token saved");
                                 Ok::<(), DbError<()>>(())
