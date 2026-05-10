@@ -62,7 +62,7 @@ impl DbService {
         spawn_local(async move {
             log_debug!("🔧 Opening IndexedDB...");
 
-            let factory = Factory::<()>::get().unwrap();
+            let factory = Factory::<()>::get().expect("IndexedDB not available in this browser context");
 
             // Bump version to 5 to add tokens object store
             let db: Database<()> = factory
@@ -110,7 +110,7 @@ impl DbService {
                     Ok::<(), DbError<()>>(())
                 })
                 .await
-                .unwrap();
+                .expect("Failed to open IndexedDB database");
 
             log_debug!("✅ DB opened successfully");
 
@@ -122,7 +122,7 @@ impl DbService {
                             .transaction(&["store"])
                             .rw()
                             .run(|tx| async move {
-                                let js_val = serde_wasm_bindgen::to_value(&item).unwrap();
+                                let js_val = serde_wasm_bindgen::to_value(&item).expect("Item serialization failed");
                                 log_debug!("📝 Serialized item for storage");
                                 tx.object_store("store")?.add(&js_val).await?;
                                 log_debug!("✅ Item added to IndexedDB");
@@ -136,7 +136,7 @@ impl DbService {
                             .transaction(&["store"])
                             .rw()
                             .run(|tx| async move {
-                                let js_val = serde_wasm_bindgen::to_value(&item).unwrap();
+                                let js_val = serde_wasm_bindgen::to_value(&item).expect("Item serialization failed");
                                 tx.object_store("store")?.put(&js_val).await?;
                                 log_debug!("✅ Item updated in IndexedDB");
                                 Ok::<(), DbError<()>>(())
@@ -196,7 +196,7 @@ impl DbService {
                             .transaction(&["pending_mutations"])
                             .rw()
                             .run(|tx| async move {
-                                let js_val = serde_wasm_bindgen::to_value(&mutations).unwrap();
+                                let js_val = serde_wasm_bindgen::to_value(&mutations).expect("Mutation serialization failed");
                                 tx.object_store("pending_mutations")?
                                     .put_kv(&JsValue::from_str("pending"), &js_val)
                                     .await?;
@@ -265,7 +265,7 @@ impl DbService {
                             .transaction(&["lists"])
                             .rw()
                             .run(|tx| async move {
-                                let js_val = serde_wasm_bindgen::to_value(&list).unwrap();
+                                let js_val = serde_wasm_bindgen::to_value(&list).expect("List serialization failed");
                                 tx.object_store("lists")?.put(&js_val).await?;
                                 log_debug!("✅ List added to IndexedDB");
                                 Ok::<(), DbError<()>>(())
@@ -278,7 +278,7 @@ impl DbService {
                             .transaction(&["lists"])
                             .rw()
                             .run(|tx| async move {
-                                let js_val = serde_wasm_bindgen::to_value(&list).unwrap();
+                                let js_val = serde_wasm_bindgen::to_value(&list).expect("List serialization failed");
                                 tx.object_store("lists")?.put(&js_val).await?;
                                 log_debug!("✅ List updated in IndexedDB");
                                 Ok::<(), DbError<()>>(())
@@ -310,7 +310,7 @@ impl DbService {
 
                                 // Add all lists
                                 for list in lists {
-                                    let js_val = serde_wasm_bindgen::to_value(&list).unwrap();
+                                    let js_val = serde_wasm_bindgen::to_value(&list).expect("List serialization failed");
                                     tx.object_store("lists")?.add(&js_val).await?;
                                 }
                                 log_debug!("✅ Lists saved to IndexedDB");
@@ -369,7 +369,7 @@ impl DbService {
                             .transaction(&["tokens"])
                             .rw()
                             .run(|tx| async move {
-                                let js_val = serde_wasm_bindgen::to_value(&stored_token).unwrap();
+                                let js_val = serde_wasm_bindgen::to_value(&stored_token).expect("Token serialization failed");
                                 tx.object_store("tokens")?.put(&js_val).await?;
                                 log_debug!("✅ Token saved");
                                 Ok::<(), DbError<()>>(())
