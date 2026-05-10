@@ -63,6 +63,7 @@ export const test = base.extend<{
               ...process.env,
               BIND_ADDRESS: `0.0.0.0:${state.backendPort}`,
               DATABASE_URL: `sqlite:${state.dbPath}`,
+              CORS_ORIGINS: `http://localhost:${state.frontendPort}`,
               RUST_LOG: "backend=warn",
             },
             stdio: "ignore",

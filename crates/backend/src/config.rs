@@ -86,6 +86,17 @@ impl Config {
             );
         }
 
+        // Warn if the static files directory doesn't exist — ServeDir silently serves nothing
+        if !std::path::Path::new(&self.static_files_path).is_dir() {
+            tracing::warn!(
+                "⚠️  STATIC_FILES_PATH '{}' does not exist or is not a directory. \
+                 The backend ServeDir fallback will serve nothing. \
+                 Set STATIC_FILES_PATH to the frontend dist directory, \
+                 or ensure a reverse proxy handles static files.",
+                self.static_files_path
+            );
+        }
+
         Ok(())
     }
 
