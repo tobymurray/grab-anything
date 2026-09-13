@@ -7,7 +7,7 @@
     "test:headed": "playwright test --headed"
   },
   "devDependencies": {
-    "@playwright/test": "^1.59.0"
+    "@playwright/test": "^1.63.0"
   },
   "dependencies": {
     "uuid": "^14.0.0"
