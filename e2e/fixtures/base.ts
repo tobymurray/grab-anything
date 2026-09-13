@@ -64,8 +64,6 @@ export const test = base.extend<{
               BIND_ADDRESS: `0.0.0.0:${state.backendPort}`,
               DATABASE_URL: `sqlite:${state.dbPath}`,
               CORS_ORIGINS: `http://localhost:${state.frontendPort}`,
-              // The suite creates dozens of lists per minute from one IP; the per-client
-              // limiter is covered by the backend integration tests, not here.
               RATE_LIMIT_PER_MINUTE: "0",
               RATE_LIMIT_UNAUTH_PER_MINUTE: "0",
               RUST_LOG: "backend=warn",

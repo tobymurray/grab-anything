@@ -136,9 +136,6 @@ jobs:
     - name: Run clippy (workspace)
       run: cargo clippy --workspace --all-targets --all-features -- -D warnings
 
-    # The frontend's own tests only compile for wasm32; `cargo test --workspace`
-    # on the native target never sees them, so type errors in frontend test code
-    # were invisible to CI (AUDIT.md R10).
     - name: Check frontend (wasm32, all targets)
       run: cargo check -p frontend --all-targets --target wasm32-unknown-unknown
 
@@ -175,8 +172,7 @@ jobs:
         path: target
         key: ${{ runner.os }}-cargo-build-target-${{ hashFiles('**/Cargo.lock') }}
 
-    # global-setup.ts spawns target/debug/backend and `trunk serve`.
-    - name: Build backend (debug)
+    - name: Build backend (debug, spawned by e2e/global-setup.ts)
       run: cargo build -p backend
 
     - name: Install Node

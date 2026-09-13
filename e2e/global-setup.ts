@@ -4,9 +4,6 @@ import * as path from "path";
 import * as http from "http";
 
 const REPO_ROOT = path.resolve(__dirname, "..");
-// Overridable so a second runner (or a dev with something else on these
-// ports) can use different ones. playwright.config.ts reads the same env var
-// for baseURL, so the two always agree.
 const BACKEND_PORT = Number(process.env.E2E_BACKEND_PORT ?? 17301);
 const FRONTEND_PORT = Number(process.env.E2E_FRONTEND_PORT ?? 17380);
 const DB_PATH = `/tmp/grab-anything-e2e-${Date.now()}.db`;
@@ -41,46 +38,46 @@ function waitForPort(port: number, timeoutMs = 30_000): Promise<void> {
 let backendProc: ChildProcess;
 let frontendProc: ChildProcess;
 
-/**
- * Kill whatever is listening on `port` so a crashed previous run cannot leave
- * a stale backend/trunk behind. Portable across macOS/BSD (lsof) and Linux
- * (fuser). Every step is wrapped: a missing tool, or nothing listening, must
- * never fail setup.
- */
+const PORT_RELEASE_GRACE_MS = 300;
+
+function sleepSync(ms: number) {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
+function pidsListeningOn(port: number): number[] {
+  try {
+    const out = execSync(`lsof -ti tcp:${port} -sTCP:LISTEN`, {
+      stdio: ["ignore", "pipe", "ignore"],
+    })
+      .toString()
+      .trim();
+    return out
+      .split(/\s+/)
+      .filter(Boolean)
+      .map(Number)
+      .filter((pid) => Number.isInteger(pid) && pid > 0 && pid !== process.pid);
+  } catch {
+    return [];
+  }
+}
+
 function clearPort(port: number) {
   let killed = false;
   if (process.platform === "linux") {
     try {
       execSync(`fuser -k ${port}/tcp`, { stdio: "ignore" });
       killed = true;
-    } catch {
-      // non-zero when nothing is listening, or fuser is not installed
-    }
+    } catch {}
   } else {
-    // macOS/BSD: `fuser` exists but has no `-k`, so resolve PIDs via lsof.
-    try {
-      const out = execSync(`lsof -ti tcp:${port} -sTCP:LISTEN`, {
-        stdio: ["ignore", "pipe", "ignore"],
-      })
-        .toString()
-        .trim();
-      for (const pidStr of out.split(/\s+/).filter(Boolean)) {
-        const pid = Number(pidStr);
-        if (!Number.isInteger(pid) || pid <= 0 || pid === process.pid) continue;
-        try {
-          process.kill(pid, "SIGKILL");
-          killed = true;
-        } catch {
-          // already gone, or not ours to kill
-        }
-      }
-    } catch {
-      // lsof exits 1 when nothing matches, or is not installed — fine
+    for (const pid of pidsListeningOn(port)) {
+      try {
+        process.kill(pid, "SIGKILL");
+        killed = true;
+      } catch {}
     }
   }
   if (killed) {
-    // Give the OS a moment to release the port
-    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 300);
+    sleepSync(PORT_RELEASE_GRACE_MS);
   }
 }
 
@@ -106,8 +103,6 @@ export default async function globalSetup() {
         BIND_ADDRESS: `0.0.0.0:${BACKEND_PORT}`,
         DATABASE_URL: `sqlite:${DB_PATH}`,
         CORS_ORIGINS: `http://localhost:${FRONTEND_PORT}`,
-        // The suite creates dozens of lists per minute from one IP; the per-client
-        // limiter is covered by the backend integration tests, not here.
         RATE_LIMIT_PER_MINUTE: "0",
         RATE_LIMIT_UNAUTH_PER_MINUTE: "0",
         RUST_LOG: "backend=info",
@@ -144,7 +139,6 @@ export default async function globalSetup() {
         ...process.env,
         API_URL: `http://localhost:${BACKEND_PORT}`,
         WS_URL: `ws://localhost:${BACKEND_PORT}`,
-        // Trunk.toml has `open = true`; don't pop a browser tab at :8080 for a headless run.
         TRUNK_SERVE_OPEN: "false",
       },
       stdio: ["ignore", "pipe", "pipe"],

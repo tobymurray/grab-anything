@@ -1,16 +1,7 @@
-// Service Worker for Grab Anything PWA
-// Provides offline-first functionality with intelligent caching
-
 const VERSION = 'v2';
 const CACHE_PREFIX = 'grab-anything-';
 let CACHE_NAME = `${CACHE_PREFIX}${VERSION}`;
 
-/**
- * Assets that are always precached regardless of what index.html references.
- * Everything under /public/ is copied verbatim by Trunk (`copy-dir`), so these
- * paths are stable across builds. The vendored SortableJS lives here so
- * drag-and-drop reordering works offline without a CDN round-trip.
- */
 const STATIC_ASSETS = [
   '/',
   '/index.html',
@@ -22,20 +13,12 @@ const STATIC_ASSETS = [
   '/public/grocery-icon-maskable-512.png'
 ];
 
-/**
- * Discover the current asset list by parsing index.html.
- *
- * Trunk emits hashed filenames (e.g. /frontend-5b960478.js and
- * /frontend-5b960478_bg.wasm) and references them as <link rel="modulepreload">,
- * <link rel="preload"> and inside the bootstrap module script
- * (`init({ module_or_path: '/frontend-..._bg.wasm' })`). Rather than pinning a
- * single regex to one of those shapes, collect EVERY same-origin `<script src>`
- * and `<link href>` value that starts with '/', plus any quoted '/..._bg.wasm'
- * string, and union it with STATIC_ASSETS. If Trunk changes its output format
- * we still precache the static list instead of failing the install outright.
- *
- * Returns a de-duplicated, sorted array of asset paths.
- */
+const HTML_COMMENT_RE = /<!--[\s\S]*?-->/g;
+const SCRIPT_SRC_OR_LINK_HREF_RE = /<(?:script|link)\b[^>]*?\b(?:src|href)\s*=\s*["']([^"']+)["']/gi;
+const QUOTED_WASM_PATH_RE = /["'](\/[^"']+_bg\.wasm)["']/g;
+const HASHED_ASSET_RE = /\/frontend-[a-f0-9]+/;
+
+/** @returns {Promise<string[]>} sorted, de-duplicated paths: STATIC_ASSETS plus every same-origin asset index.html references */
 async function discoverAssets() {
   const found = new Set(STATIC_ASSETS);
 
@@ -44,50 +27,33 @@ async function discoverAssets() {
     if (!response.ok) {
       throw new Error(`index.html fetch returned ${response.status}`);
     }
-    // Drop HTML comments first: a commented-out <link href="/public/favicon.ico">
-    // would otherwise be precached, and one 404 makes cache.addAll() reject and
-    // abort the whole install.
-    const html = (await response.text()).replace(/<!--[\s\S]*?-->/g, '');
+    const html = (await response.text()).replace(HTML_COMMENT_RE, '');
 
-    // <script ... src="/x"> and <link ... href="/x">
-    const attrRe = /<(?:script|link)\b[^>]*?\b(?:src|href)\s*=\s*["']([^"']+)["']/gi;
-    for (const match of html.matchAll(attrRe)) {
+    for (const match of html.matchAll(SCRIPT_SRC_OR_LINK_HREF_RE)) {
+      addIfLocal(found, match[1]);
+    }
+    for (const match of html.matchAll(QUOTED_WASM_PATH_RE)) {
       addIfLocal(found, match[1]);
     }
 
-    // Quoted wasm path inside Trunk's bootstrap script.
-    const wasmRe = /["'](\/[^"']+_bg\.wasm)["']/g;
-    for (const match of html.matchAll(wasmRe)) {
-      addIfLocal(found, match[1]);
-    }
-
-    const hashed = [...found].filter(p => /\/frontend-[a-f0-9]+/.test(p));
+    const hashed = [...found].filter(p => HASHED_ASSET_RE.test(p));
     if (hashed.length === 0) {
       console.warn('[SW] No hashed Trunk assets found in index.html; precaching static list only');
     }
   } catch (error) {
-    // Degrade to the static list rather than aborting install: an install that
-    // never completes leaves the previous worker (and its stale cache) active.
     console.error('[SW] Asset discovery from index.html failed, using static list:', error);
   }
 
   return [...found].sort();
 }
 
-/** Add `value` to `set` if it is a same-origin absolute path (not a URL or protocol-relative). */
 function addIfLocal(set, value) {
   if (typeof value !== 'string') return;
   if (!value.startsWith('/') || value.startsWith('//')) return;
-  // Strip query/fragment so cache keys match the requests the page will make.
-  const clean = value.split('#')[0].split('?')[0];
-  if (clean.length > 1 || clean === '/') set.add(clean);
+  const pathOnly = value.split('#')[0].split('?')[0];
+  if (pathOnly.length > 1 || pathOnly === '/') set.add(pathOnly);
 }
 
-/**
- * Derive a short, stable hash of the whole asset list so that ANY change to it
- * (a new Trunk hash, an added vendored file, a removed icon) yields a new cache
- * name and evicts the old cache on activate.
- */
 async function hashAssetList(assets) {
   const text = assets.join('\n');
   try {
@@ -97,33 +63,26 @@ async function hashAssetList(assets) {
       .map(b => b.toString(16).padStart(2, '0'))
       .join('');
   } catch (_) {
-    // crypto.subtle unavailable (should not happen in a SW, but be safe): FNV-1a.
-    let h = 0x811c9dc5;
-    for (let i = 0; i < text.length; i++) {
-      h ^= text.charCodeAt(i);
-      h = Math.imul(h, 0x01000193) >>> 0;
-    }
-    return h.toString(16).padStart(8, '0');
+    return fnv1aHex(text);
   }
 }
 
-/**
- * Install Event
- * - Discover current asset list (static list + everything index.html references)
- * - Cache all assets atomically
- * - Skip waiting to activate immediately
- */
+function fnv1aHex(text) {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < text.length; i++) {
+    h ^= text.charCodeAt(i);
+    h = Math.imul(h, 0x01000193) >>> 0;
+  }
+  return h.toString(16).padStart(8, '0');
+}
+
 self.addEventListener('install', (event) => {
   console.log('[SW] Installing service worker...');
 
   event.waitUntil(
     (async () => {
       try {
-        // Discover current assets by parsing index.html
         const assets = await discoverAssets();
-
-        // Cache name is derived from the full asset list so any asset change
-        // (not just the main JS hash) invalidates the cache.
         const hash = await hashAssetList(assets);
         CACHE_NAME = `${CACHE_PREFIX}${VERSION}-${hash}`;
 
@@ -158,7 +117,6 @@ self.addEventListener('activate', (event) => {
 
   event.waitUntil(
     (async () => {
-      // Delete all old caches (different cache names)
       const cacheNames = await caches.keys();
       const deletePromises = cacheNames
         .filter(name => name.startsWith(CACHE_PREFIX) && name !== CACHE_NAME)

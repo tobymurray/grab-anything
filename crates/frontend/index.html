@@ -16,11 +16,8 @@
     <link rel="manifest" href="/public/manifest.json" />
     <link rel="stylesheet" href="/public/style.css" />
 
-    <!-- SortableJS for drag-and-drop reordering. Vendored (see public/vendor/README.md)
-         so the app has no runtime CDN dependency and works fully offline. -->
     <script src="/public/vendor/Sortable.min.js"></script>
 
-    <!-- Service Worker Registration -->
     <script>
         if ('serviceWorker' in navigator) {
             window.addEventListener('load', async () => {
