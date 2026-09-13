@@ -21,10 +21,35 @@ info:
     Authentication is **enforced by default**. Every data endpoint (items, lists, sync)
     requires a capability token, passed either as `Authorization: Bearer <token>` or, as a
     fallback, as the `?token=<token>` query parameter. A token grants `read` or `write`
-    access to exactly one list. A missing, invalid, expired, or revoked token yields
-    HTTP 403 with the plain-text body `Invalid, expired, or revoked capability token`.
-    A `read` token used on a write operation yields HTTP 403 with
-    `Insufficient permissions for this operation`.
+    access to exactly one list.
+
+    Tokens outlive their list: deleting a list leaves its tokens in place and records a
+    deletion tombstone. A valid token whose list carries a tombstone is answered with
+    HTTP 410 `LIST_DELETED` on every endpoint, so a client that was offline while the list
+    was deleted can tell "the list is gone" (drop it locally) apart from "my access was
+    withdrawn" (`TOKEN_REVOKED` / `TOKEN_UNKNOWN` / `TOKEN_EXPIRED`; keep the local copy
+    read-only).
+
+    ## Errors
+    Every non-2xx response has Content-Type `application/json` and the body
+    `{"errcode": "<CODE>", "error": "<human-readable message>"}` (schema `ErrorBody`).
+    Clients branch on `errcode`; `error` is informational and may change between releases.
+
+    - `TOKEN_UNKNOWN` (403): no token presented, or it matches no issued token
+    - `TOKEN_REVOKED` (403): the token has been revoked
+    - `TOKEN_EXPIRED` (403): the token's `expires_at` has passed
+    - `LIST_DELETED` (410): the token is valid but its list has been deleted
+    - `INSUFFICIENT_PERMISSION` (403): a `read` token on a write operation, or a token for
+      a different list on `POST /api/lists/{list_id}/tokens/authorized`
+    - `FORBIDDEN` (403): the token is valid but the target belongs to another list (an item
+      in another list, a sync mutation whose `list_id` is not the token's)
+    - `BAD_REQUEST` (400): validation failure, tombstoned list ID, mutation failed to apply
+    - `NOT_FOUND` (404): item or list does not exist
+    - `DATABASE_ERROR` (500): database failure
+    - `INTERNAL_ERROR` (500): other server-side failure (e.g. an invalid `permission`
+      string on `/tokens/authorized`)
+
+    The server never returns 401.
 
     The only unauthenticated write is `POST /api/lists`, which bootstraps a new list.
     The intended flow is: create the list, then mint its first token with
@@ -124,6 +149,8 @@ paths:
                   $ref: '#/components/schemas/DbItem'
         '403':
           $ref: '#/components/responses/Forbidden'
+        '410':
+          $ref: '#/components/responses/Gone'
         '500':
           $ref: '#/components/responses/DatabaseError'
 
@@ -159,18 +186,24 @@ paths:
               schema:
                 $ref: '#/components/schemas/DbItem'
         '400':
-          description: Invalid title, or `BOOTSTRAP_AUTH=off`
+          description: "Invalid title, or `BOOTSTRAP_AUTH=off` (`errcode: BAD_REQUEST`)"
           content:
-            text/plain:
+            application/json:
               schema:
-                type: string
+                $ref: '#/components/schemas/ErrorBody'
               examples:
                 invalidTitle:
-                  value: "item title is too long (1200 chars, max 1000)"
+                  value:
+                    errcode: BAD_REQUEST
+                    error: "item title is too long (1200 chars, max 1000)"
                 authBypassed:
-                  value: "POST /api/items needs a list-scoped token; use /api/sync with an ItemAdd mutation"
+                  value:
+                    errcode: BAD_REQUEST
+                    error: "POST /api/items needs a list-scoped token; use /api/sync with an ItemAdd mutation"
         '403':
           $ref: '#/components/responses/Forbidden'
+        '410':
+          $ref: '#/components/responses/Gone'
         '500':
           $ref: '#/components/responses/DatabaseError'
 
@@ -212,16 +245,20 @@ paths:
               schema:
                 $ref: '#/components/schemas/DbItem'
         '400':
-          description: Invalid title or `position` is not a valid order key
+          description: "Invalid title or `position` is not a valid order key (`errcode: BAD_REQUEST`)"
           content:
-            text/plain:
+            application/json:
               schema:
-                type: string
-                example: 'item position is not a valid order key: "1.5"'
+                $ref: '#/components/schemas/ErrorBody'
+              example:
+                errcode: BAD_REQUEST
+                error: 'item position is not a valid order key: "1.5"'
         '403':
           $ref: '#/components/responses/Forbidden'
         '404':
           $ref: '#/components/responses/NotFound'
+        '410':
+          $ref: '#/components/responses/Gone'
         '500':
           $ref: '#/components/responses/DatabaseError'
 
@@ -249,6 +286,8 @@ paths:
           $ref: '#/components/responses/Forbidden'
         '404':
           $ref: '#/components/responses/NotFound'
+        '410':
+          $ref: '#/components/responses/Gone'
         '500':
           $ref: '#/components/responses/DatabaseError'
 
@@ -273,6 +312,8 @@ paths:
                   $ref: '#/components/schemas/DbList'
         '403':
           $ref: '#/components/responses/Forbidden'
+        '410':
+          $ref: '#/components/responses/Gone'
         '500':
           $ref: '#/components/responses/DatabaseError'
 
@@ -312,16 +353,20 @@ paths:
               schema:
                 $ref: '#/components/schemas/DbList'
         '400':
-          description: Invalid name or position, or the list ID has a deletion tombstone
+          description: "Invalid name or position, or the list ID has a deletion tombstone (`errcode: BAD_REQUEST`)"
           content:
-            text/plain:
+            application/json:
               schema:
-                type: string
+                $ref: '#/components/schemas/ErrorBody'
               examples:
                 invalidPosition:
-                  value: 'list position is not a valid order key: "2.0"'
+                  value:
+                    errcode: BAD_REQUEST
+                    error: 'list position is not a valid order key: "2.0"'
                 tombstoned:
-                  value: "List 660e8400-e29b-41d4-a716-446655440000 was deleted"
+                  value:
+                    errcode: BAD_REQUEST
+                    error: "List 660e8400-e29b-41d4-a716-446655440000 was deleted"
         '500':
           $ref: '#/components/responses/DatabaseError'
 
@@ -334,7 +379,10 @@ paths:
         no usable cursor, a snapshot of the list's current state.
 
         **Requires a `write` token, even for a pull-only sync with an empty `mutations`
-        array.** A `read` token yields 403.
+        array.** A `read` token yields 403 `INSUFFICIENT_PERMISSION`. If the token's list
+        has been deleted, every sync for it (push or pull) yields 410 `LIST_DELETED`; the
+        client should drop the list locally. On `TOKEN_REVOKED` / `TOKEN_UNKNOWN` /
+        `TOKEN_EXPIRED` it should keep the local copy read-only instead.
 
         **Push (the request's `mutations`):**
         1. Client dependency-orders its pending mutations (`Mutation::sort_by_dependency`:
@@ -342,8 +390,9 @@ paths:
            `since` (the `cursor` from the previous response, or null) and `device_id`.
         2. For each mutation, **in the order received** (no server-side reordering), the
            server validates it (text length / control characters, valid order key; failure
-           yields 400), checks that its `list_id()` equals the token's list (mismatch yields
-           403 `Mutation targets list <X> but token grants access to <Y>`), applies it,
+           yields 400 `BAD_REQUEST`), checks that its `list_id()` equals the token's list
+           (mismatch yields 403 `FORBIDDEN`, `Mutation targets list <X> but token grants
+           access to <Y>`), applies it,
            appends it to the mutation log with the list's next sequence number `list_seq`,
            and broadcasts it as a WebSocket `Mutated` frame. If a mutation fails to apply
            (foreign-key violation, resurrecting a tombstoned list, ...) the request stops
@@ -499,37 +548,59 @@ paths:
           description: |
             A mutation failed validation (text too long, control characters, invalid order
             key) or failed to apply (e.g. foreign-key violation or tombstoned list).
+            `errcode: BAD_REQUEST`.
           content:
-            text/plain:
+            application/json:
               schema:
-                type: string
+                $ref: '#/components/schemas/ErrorBody'
               examples:
                 foreignKey:
-                  value: "FOREIGN KEY constraint failed"
+                  value:
+                    errcode: BAD_REQUEST
+                    error: "FOREIGN KEY constraint failed"
                 invalidPosition:
-                  value: 'item position is not a valid order key: "1.0"'
+                  value:
+                    errcode: BAD_REQUEST
+                    error: 'item position is not a valid order key: "1.0"'
         '403':
           description: |
-            Missing/invalid token, a `read` token, or a mutation targeting a list other
-            than the token's list.
+            Missing/invalid token (`TOKEN_UNKNOWN`, `TOKEN_REVOKED`, `TOKEN_EXPIRED`), a
+            `read` token (`INSUFFICIENT_PERMISSION`), or a mutation targeting a list other
+            than the token's list (`FORBIDDEN`).
           content:
-            text/plain:
+            application/json:
               schema:
-                type: string
+                $ref: '#/components/schemas/ErrorBody'
               examples:
-                invalidToken:
-                  value: "Invalid, expired, or revoked capability token"
+                tokenUnknown:
+                  value:
+                    errcode: TOKEN_UNKNOWN
+                    error: "Unknown capability token"
+                tokenRevoked:
+                  value:
+                    errcode: TOKEN_REVOKED
+                    error: "This capability token has been revoked"
                 readOnly:
-                  value: "Insufficient permissions for this operation"
+                  value:
+                    errcode: INSUFFICIENT_PERMISSION
+                    error: "Insufficient permissions for this operation"
                 listMismatch:
-                  value: "Mutation targets list 770e8400-e29b-41d4-a716-446655440000 but token grants access to 660e8400-e29b-41d4-a716-446655440000"
+                  value:
+                    errcode: FORBIDDEN
+                    error: "Mutation targets list 770e8400-e29b-41d4-a716-446655440000 but token grants access to 660e8400-e29b-41d4-a716-446655440000"
         '404':
-          description: The token's list no longer exists (only when a snapshot would be returned)
+          description: |
+            The token's list row no longer exists but carries no deletion tombstone (only
+            when a snapshot would be returned). A deleted list yields 410 instead.
           content:
-            text/plain:
+            application/json:
               schema:
-                type: string
-                example: Not found
+                $ref: '#/components/schemas/ErrorBody'
+              example:
+                errcode: NOT_FOUND
+                error: Not found
+        '410':
+          $ref: '#/components/responses/Gone'
         '500':
           $ref: '#/components/responses/DatabaseError'
 
@@ -569,12 +640,20 @@ paths:
               schema:
                 $ref: '#/components/schemas/CreateTokenResponse'
         '400':
-          description: Tokens already exist for this list, or the permission string is invalid
+          description: "Tokens already exist for this list, or the permission string is invalid (`errcode: BAD_REQUEST`)"
           content:
-            text/plain:
+            application/json:
               schema:
-                type: string
-                example: "Tokens already exist. Use authenticated endpoint with write permission."
+                $ref: '#/components/schemas/ErrorBody'
+              examples:
+                tokensExist:
+                  value:
+                    errcode: BAD_REQUEST
+                    error: "Tokens already exist. Use authenticated endpoint with write permission."
+                invalidPermission:
+                  value:
+                    errcode: BAD_REQUEST
+                    error: "Invalid permission"
         '404':
           $ref: '#/components/responses/NotFound'
         '500':
@@ -586,8 +665,10 @@ paths:
       description: |
         Creates an additional capability token for a list. Requires an existing **write**
         token for that same list, passed as the `token` query parameter (this endpoint does
-        not read the `Authorization` header). Returns 403 if the token is invalid, grants
-        access to a different list, or is read-only.
+        not read the `Authorization` header). Returns 403 `TOKEN_UNKNOWN` / `TOKEN_REVOKED` /
+        `TOKEN_EXPIRED` if the token is not valid, 403 `INSUFFICIENT_PERMISSION` if it is
+        read-only or grants access to a different list, and 410 `LIST_DELETED` if its list
+        has been deleted.
       tags:
         - tokens
       security: []
@@ -620,13 +701,17 @@ paths:
                 $ref: '#/components/schemas/CreateTokenResponse'
         '403':
           $ref: '#/components/responses/Forbidden'
+        '410':
+          $ref: '#/components/responses/Gone'
         '500':
-          description: Internal error (including an invalid `permission` value in the body)
+          description: "Internal error, including an invalid `permission` value in the body (`errcode: INTERNAL_ERROR`)"
           content:
-            text/plain:
+            application/json:
               schema:
-                type: string
-                example: Internal server error
+                $ref: '#/components/schemas/ErrorBody'
+              example:
+                errcode: INTERNAL_ERROR
+                error: Internal server error
 
   /api/tokens/revoke:
     delete:
@@ -635,7 +720,8 @@ paths:
         Revokes the capability token passed in the `token` query parameter (self-revocation,
         useful for "sign out" or key rotation). The token being revoked must itself be a
         valid **write** token; a read-only token cannot be revoked through this endpoint
-        and yields 403. Revocation is immediate and permanent.
+        and yields 403 `INSUFFICIENT_PERMISSION`. A token whose list has been deleted yields
+        410 `LIST_DELETED`. Revocation is immediate and permanent.
       tags:
         - tokens
       security: []
@@ -651,6 +737,8 @@ paths:
           description: Token revoked successfully
         '403':
           $ref: '#/components/responses/Forbidden'
+        '410':
+          $ref: '#/components/responses/Gone'
         '500':
           $ref: '#/components/responses/DatabaseError'
 
@@ -660,8 +748,9 @@ paths:
       description: |
         Returns metadata about the capability token passed in the `token` query parameter
         (which list it grants access to, permission level, timestamps). Useful for share
-        link previews. Works with `read` or `write` tokens. Returns 403 if the token is
-        invalid, expired, revoked, or its list no longer exists.
+        link previews. Works with `read` or `write` tokens. Returns 403 (`TOKEN_UNKNOWN`,
+        `TOKEN_REVOKED`, `TOKEN_EXPIRED`) if the token is not valid, and 410 `LIST_DELETED`
+        if its list has been deleted or the list row is gone.
       tags:
         - tokens
       security: []
@@ -681,6 +770,8 @@ paths:
                 $ref: '#/components/schemas/TokenInfoResponse'
         '403':
           $ref: '#/components/responses/Forbidden'
+        '410':
+          $ref: '#/components/responses/Gone'
         '500':
           $ref: '#/components/responses/DatabaseError'
 
@@ -1641,50 +1732,112 @@ components:
           format: int64
           nullable: true
 
-    Error:
+    ErrorBody:
       type: object
-      description: Error response (reserved; the server currently returns plain-text error bodies)
+      description: |
+        Body of every non-2xx response (`Content-Type: application/json`). Clients branch
+        on `errcode`; `error` is a human-readable message that may change between releases.
       required:
-        - message
+        - errcode
+        - error
       properties:
-        message:
+        errcode:
           type: string
-          description: Error message
-        details:
-          type: object
-          description: Additional error details
-          additionalProperties: true
+          description: |
+            Machine-readable error code.
+            - `TOKEN_UNKNOWN` (403): no token presented, or it matches no issued token
+            - `TOKEN_REVOKED` (403): the token has been revoked
+            - `TOKEN_EXPIRED` (403): the token's `expires_at` has passed
+            - `LIST_DELETED` (410): the token is valid but its list has been deleted
+            - `INSUFFICIENT_PERMISSION` (403): `read` token on a write operation, or a token
+              for a different list on `/tokens/authorized`
+            - `FORBIDDEN` (403): the target (item, sync mutation) belongs to another list
+            - `BAD_REQUEST` (400): validation failure, tombstoned list ID, mutation failed to apply
+            - `NOT_FOUND` (404): item or list does not exist
+            - `DATABASE_ERROR` (500): database failure
+            - `INTERNAL_ERROR` (500): other server-side failure
+          enum:
+            - TOKEN_UNKNOWN
+            - TOKEN_REVOKED
+            - TOKEN_EXPIRED
+            - LIST_DELETED
+            - INSUFFICIENT_PERMISSION
+            - FORBIDDEN
+            - BAD_REQUEST
+            - NOT_FOUND
+            - DATABASE_ERROR
+            - INTERNAL_ERROR
+        error:
+          type: string
+          description: Human-readable message
+      example:
+        errcode: TOKEN_REVOKED
+        error: This capability token has been revoked
 
   responses:
     NotFound:
-      description: Resource not found
+      description: "Resource not found (`errcode: NOT_FOUND`)"
       content:
-        text/plain:
+        application/json:
           schema:
-            type: string
-            example: Not found
+            $ref: '#/components/schemas/ErrorBody'
+          example:
+            errcode: NOT_FOUND
+            error: Not found
 
     Forbidden:
       description: |
-        Capability token missing, invalid, expired, or revoked; or the token lacks the
-        required permission (e.g. a `read` token on a write operation); or the token grants
-        access to a different list than the one targeted.
+        The capability token is missing or unknown (`TOKEN_UNKNOWN`), revoked
+        (`TOKEN_REVOKED`) or expired (`TOKEN_EXPIRED`); or it lacks the required permission
+        (`INSUFFICIENT_PERMISSION`: a `read` token on a write operation, or a token for a
+        different list on `/tokens/authorized`); or it is valid but the target belongs to
+        another list (`FORBIDDEN`).
       content:
-        text/plain:
+        application/json:
           schema:
-            type: string
+            $ref: '#/components/schemas/ErrorBody'
           examples:
-            invalidToken:
-              value: "Invalid, expired, or revoked capability token"
+            tokenUnknown:
+              value:
+                errcode: TOKEN_UNKNOWN
+                error: "Unknown capability token"
+            tokenRevoked:
+              value:
+                errcode: TOKEN_REVOKED
+                error: "This capability token has been revoked"
+            tokenExpired:
+              value:
+                errcode: TOKEN_EXPIRED
+                error: "This capability token has expired"
             insufficientPermission:
-              value: "Insufficient permissions for this operation"
+              value:
+                errcode: INSUFFICIENT_PERMISSION
+                error: "Insufficient permissions for this operation"
             wrongList:
-              value: "This token does not grant access to this item"
+              value:
+                errcode: FORBIDDEN
+                error: "This token does not grant access to this item"
+
+    Gone:
+      description: |
+        The token is valid but the list it grants access to has been deleted
+        (`errcode: LIST_DELETED`). Tokens are not removed when their list is deleted, so a
+        client that was offline during the deletion receives this instead of
+        `TOKEN_UNKNOWN`; it should drop the list locally rather than keep it read-only.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorBody'
+          example:
+            errcode: LIST_DELETED
+            error: The list this token grants access to has been deleted
 
     DatabaseError:
-      description: Database error
+      description: "Database error (`errcode: DATABASE_ERROR`)"
       content:
-        text/plain:
+        application/json:
           schema:
-            type: string
-            example: Database error
+            $ref: '#/components/schemas/ErrorBody'
+          example:
+            errcode: DATABASE_ERROR
+            error: Database error

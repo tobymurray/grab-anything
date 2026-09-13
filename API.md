@@ -19,16 +19,25 @@ Authentication is **enforced by default** using capability tokens (`crates/backe
 
 **Scope.** A token grants access to **exactly one list** (`token.list_id`) with permission `read` or `write`. There is no token that spans multiple lists and no way to enumerate lists you do not hold a token for. A `write` token includes all `read` capabilities.
 
-**403 semantics.** All auth failures are HTTP `403 Forbidden` with a plain-text body:
+**Error bodies.** Every non-2xx response is `Content-Type: application/json` with the body `{"errcode": "<CODE>", "error": "<human-readable message>"}` (`ErrorBody` in `openapi.yaml`; produced by `capability::error_response`). Branch on `errcode`; `error` is informational and may change. The auth-related codes are:
 
-| Situation | Body |
-|-----------|------|
-| Token missing, malformed, unknown, expired, or revoked | `Invalid, expired, or revoked capability token` |
-| `read` token used on a write operation | `Insufficient permissions for this operation` |
-| Token is valid but the targeted item belongs to another list | `This token does not grant access to this item` |
-| `/api/sync` payload contains a mutation for another list | `Mutation targets list <X> but token grants access to <Y>` |
+| `errcode` | Status | Situation |
+|-----------|--------|-----------|
+| `TOKEN_UNKNOWN` | `403` | No token presented, malformed `Authorization` header, or the token matches no issued token |
+| `TOKEN_REVOKED` | `403` | The token has been revoked |
+| `TOKEN_EXPIRED` | `403` | The token's `expires_at` has passed |
+| `LIST_DELETED` | `410` | The token is valid but its list has a deletion tombstone (see below) |
+| `INSUFFICIENT_PERMISSION` | `403` | `read` token used on a write operation; or, on `POST /api/lists/{list_id}/tokens/authorized`, the token is for a different list |
+| `FORBIDDEN` | `403` | Token is valid but the target belongs to another list: an item in another list (`This token does not grant access to this item`) or a `/api/sync` mutation for another list (`Mutation targets list <X> but token grants access to <Y>`) |
 
-The server never returns `401`.
+The server never returns `401`. The full code list is in [Error Handling](#error-handling).
+
+**Tokens outlive their list.** Deleting a list does **not** delete its tokens (`share_tokens` has no foreign key to `lists`; databases created with the old cascading schema are rebuilt on startup by `Database::detach_share_tokens_from_lists`). Instead, `ListDelete` writes a tombstone to `deleted_lists`, and `verify_token` checks that table after the token itself passes: a valid token whose list is tombstoned is answered with `410 LIST_DELETED` on every protected endpoint. This lets a client that was offline while the list was deleted tell the two outcomes apart:
+
+- `LIST_DELETED` (`410`): the list is gone for everyone. Drop the local copy of the list (and its pending mutations, cursor and token).
+- `TOKEN_REVOKED` / `TOKEN_UNKNOWN` / `TOKEN_EXPIRED` (`403`): only *this* device's access was withdrawn. Keep the local copy read-only; do not delete the user's data.
+
+As in Matrix, loss of membership is delivered as data (the tombstone) rather than as an opaque auth failure, and every error carries an `errcode`.
 
 **Unauthenticated endpoints.** `GET /health`, `POST /api/lists` (the only unauthenticated write; see [Create List](#create-list)), `POST /api/lists/{list_id}/tokens` (bootstrap, only while the list has zero tokens), and the token-management endpoints that take `?token=` explicitly. The WebSocket upgrade itself is unauthenticated; auth happens in-band immediately afterwards (see [WebSocket API](#websocket-api)).
 
@@ -90,9 +99,9 @@ Content-Type: application/json
 }
 ```
 
-Creates a new item in the token's list (not a "default" list; the target list is determined entirely by the token). Requires `write`; a `read` token gets `403`. The server generates the item ID and assigns as `position` the order key after the list's current last item (`fractional::key_between(last, None)`; `"a0"` for an empty list — see [Order Keys](#order-keys-positions)). The resulting `ItemAdd` mutation is logged with the list's next `list_seq` and broadcast as a `Mutated` frame (`device_id: "api"`) to WebSocket clients subscribed to that list.
+Creates a new item in the token's list (not a "default" list; the target list is determined entirely by the token). Requires `write`; a `read` token gets `403 INSUFFICIENT_PERMISSION`. The server generates the item ID and assigns as `position` the order key after the list's current last item (`fractional::key_between(last, None)`; `"a0"` for an empty list — see [Order Keys](#order-keys-positions)). The resulting `ItemAdd` mutation is logged with the list's next `list_seq` and broadcast as a `Mutated` frame (`device_id: "api"`) to WebSocket clients subscribed to that list.
 
-Returns `400` if `title` fails validation (over 1000 chars or control characters), or when the server runs with `BOOTSTRAP_AUTH=off` (no list-scoped token to pick the target list; use `/api/sync` with an `ItemAdd` instead).
+Returns `400 BAD_REQUEST` if `title` fails validation (over 1000 chars or control characters), or when the server runs with `BOOTSTRAP_AUTH=off` (no list-scoped token to pick the target list; use `/api/sync` with an `ItemAdd` instead). `410 LIST_DELETED` if the token's list has been deleted.
 
 #### Update Item
 ```http
@@ -107,7 +116,7 @@ Content-Type: application/json
 }
 ```
 
-All fields are optional. A provided `title` always produces an `ItemUpdateTitle`; `completed` and `position` produce `ItemSetComplete` / `ItemUpdatePosition` only when the value actually changes. Each mutation is logged with the list's next `list_seq` and broadcast as a `Mutated` frame (`device_id: "api"`). Requires `write`. Returns `400` if `title` fails validation or `position` is not a valid [order key](#order-keys-positions) (`item position is not a valid order key: "1.5"`), `404` if the item does not exist, `403` if it exists but belongs to a list other than the token's.
+All fields are optional. A provided `title` always produces an `ItemUpdateTitle`; `completed` and `position` produce `ItemSetComplete` / `ItemUpdatePosition` only when the value actually changes. Each mutation is logged with the list's next `list_seq` and broadcast as a `Mutated` frame (`device_id: "api"`). Requires `write`. Returns `400 BAD_REQUEST` if `title` fails validation or `position` is not a valid [order key](#order-keys-positions) (`item position is not a valid order key: "1.5"`), `404 NOT_FOUND` if the item does not exist, `403 FORBIDDEN` if it exists but belongs to a list other than the token's, `410 LIST_DELETED` if the token's list has been deleted.
 
 #### Delete Item
 ```http
@@ -115,7 +124,7 @@ DELETE /api/items/{id}
 Authorization: Bearer <write-token>
 ```
 
-Returns `204 No Content` on success. Requires `write`. Returns `404` if the item does not exist, `403` if it belongs to a list other than the token's.
+Returns `204 No Content` on success. Requires `write`. Returns `404 NOT_FOUND` if the item does not exist, `403 FORBIDDEN` if it belongs to a list other than the token's, `410 LIST_DELETED` if the token's list has been deleted.
 
 ---
 
@@ -146,7 +155,7 @@ Content-Type: application/json
 
 Idempotent on `id`: if a list with the given ID already exists the existing list is returned unchanged. The server sets `created_at` / `updated_at`.
 
-`name` must be at most 1000 chars with no control characters and `position` must be a valid [order key](#order-keys-positions); either failing yields `400`. If the ID carries a deletion tombstone (the list was deleted earlier) the request is rejected with `400 List <id> was deleted` — deleted lists cannot be resurrected.
+`name` must be at most 1000 chars with no control characters and `position` must be a valid [order key](#order-keys-positions); either failing yields `400 BAD_REQUEST`. If the ID carries a deletion tombstone (the list was deleted earlier) the request is rejected with `400 BAD_REQUEST` (`List <id> was deleted`) — deleted lists cannot be resurrected.
 
 Creating the list applies and logs a `ListAdd` mutation, which becomes **sequence number 1** of the new list, and broadcasts it as a `Mutated` frame (`device_id: "api"`) to any WebSocket client already subscribed to that list ID.
 
@@ -254,11 +263,13 @@ Snapshot case (`since` was `null`, or below the list's compaction floor — then
 }
 ```
 
-**Requires a `write` token, even for a pull-only sync with `"mutations": []`.** A `read` token gets `403`.
+**Requires a `write` token, even for a pull-only sync with `"mutations": []`.** A `read` token gets `403 INSUFFICIENT_PERMISSION`.
+
+**Deleted lists.** If the token's list has a deletion tombstone, every sync for it — push or pull, with or without mutations — is `410 LIST_DELETED` (the token itself is still on file; see [Authentication](#authentication)). The client should drop the local list: the frontend maps `410` / `LIST_DELETED` to `SyncError::ListDeleted` and calls `forget_list`, discarding the list, its items, its pending mutations and its cursor. A `403` (`TOKEN_REVOKED`, `TOKEN_UNKNOWN`, `TOKEN_EXPIRED`) instead marks the list revoked and keeps it locally, read-only.
 
 **Push (the request's `mutations`):**
 1. **Client** dependency-orders its pending mutations with `Mutation::sort_by_dependency` (ListAdd, ListUpdate\*, ItemAdd, ItemUpdate\*, then deletes) and sends them with `since` and `device_id`.
-2. For each mutation, **in the order received** (the server never reorders): the server validates it with `Mutation::validate` (text at most 1000 chars with no control characters other than tab; `position` a valid [order key](#order-keys-positions)) — failure is `400` with the message; checks that `list_id()` equals the token's list — mismatch is `403 Mutation targets list <X> but token grants access to <Y>`; applies it; appends it to the `mutations` table with the list's next per-list sequence number **`list_seq`** (plus the request's `device_id` and the array index as `sequence_number`); and broadcasts it as a WebSocket `Mutated` frame carrying that `seq`. If a mutation fails to apply (foreign-key violation, resurrecting a tombstoned list, etc.) the request stops and returns `400` with the error text; mutations earlier in the array stay applied and logged.
+2. For each mutation, **in the order received** (the server never reorders): the server validates it with `Mutation::validate` (text at most 1000 chars with no control characters other than tab; `position` a valid [order key](#order-keys-positions)) — failure is `400 BAD_REQUEST` with the message; checks that `list_id()` equals the token's list — mismatch is `403 FORBIDDEN` (`Mutation targets list <X> but token grants access to <Y>`); applies it; appends it to the `mutations` table with the list's next per-list sequence number **`list_seq`** (plus the request's `device_id` and the array index as `sequence_number`); and broadcasts it as a WebSocket `Mutated` frame carrying that `seq`. If a mutation fails to apply (foreign-key violation, resurrecting a tombstoned list, etc.) the request stops and returns `400 BAD_REQUEST` with the error text; mutations earlier in the array stay applied and logged.
 3. Pushed mutations are applied **before** the pull, so they are included in the returned range and in `cursor`. **The caller's own mutations are not filtered out** by `device_id`; `device_id` is recorded for audit only (defaulting to `unknown` when absent). Mutations are idempotent, so re-applying them is harmless.
 
 **Pull (the response):** every applied mutation carries a per-list sequence number `list_seq` (1, 2, 3, … per list, never reused). `cursor` is the highest `list_seq` the response covers and is what the client stores and sends back as `since` next time. With `floor` = the list's `compaction_floor`:
@@ -269,7 +280,7 @@ Snapshot case (`since` was `null`, or below the list's compaction floor — then
 | `>= floor` | log entries with `list_seq > since`, oldest first | last returned `list_seq`, or `since` if nothing new | `null` | `false` |
 | `< floor` | `[]` | the list's current highest `list_seq` | `{ list, items }` | `true` |
 
-On `reset: true` the client must **replace** its local state for the list with the snapshot rather than merge; on an initial snapshot (`since: null`) merging with LWW is fine. On an incremental response the client applies the mutations with last-write-wins on `updated_at`. If the list no longer exists when a snapshot is needed, the response is `404`.
+On `reset: true` the client must **replace** its local state for the list with the snapshot rather than merge; on an initial snapshot (`since: null`) merging with LWW is fine. On an incremental response the client applies the mutations with last-write-wins on `updated_at`. If the list row no longer exists when a snapshot is needed and it has no tombstone, the response is `404 NOT_FOUND` (a tombstoned list is `410 LIST_DELETED` before the sync body is examined).
 
 **`BOOTSTRAP_AUTH=off`:** there is no list scope. `since` / `cursor` are global mutation-log **row ids** (`null` is treated as `0`), `mutations` contains every list's log entries with row id `> since`, and no snapshot is ever produced (`snapshot: null`, `reset: false`).
 
@@ -301,7 +312,7 @@ Content-Type: application/json
 }
 ```
 
-Creates the **first** token for a list. Works only while **zero tokens exist** for the list. Once any token exists this returns `400 Tokens already exist. Use authenticated endpoint with write permission.` Returns `404` if the list does not exist and `400 Invalid permission` if `permission` is not `read`/`write`.
+Creates the **first** token for a list. Works only while **zero tokens exist** for the list. Once any token exists this returns `400 BAD_REQUEST` (`Tokens already exist. Use authenticated endpoint with write permission.`). Returns `404 NOT_FOUND` if the list does not exist and `400 BAD_REQUEST` (`Invalid permission`) if `permission` is not `read`/`write`.
 
 The raw token is returned once; the server stores only its SHA-256 hash.
 
@@ -317,21 +328,21 @@ Content-Type: application/json
 }
 ```
 
-Mints an additional token for the list. Requires an existing **write** token **for that same list**, passed as the `token` query parameter (this endpoint does not read the `Authorization` header). `403` if the token is invalid, read-only, or belongs to a different list.
+Mints an additional token for the list. Requires an existing **write** token **for that same list**, passed as the `token` query parameter (this endpoint does not read the `Authorization` header). `403 TOKEN_UNKNOWN` / `TOKEN_REVOKED` / `TOKEN_EXPIRED` if the token is not valid; `403 INSUFFICIENT_PERMISSION` if it is read-only **or belongs to a different list** than `{list_id}`; `410 LIST_DELETED` if its list has been deleted. An invalid `permission` in the body is `500 INTERNAL_ERROR`.
 
 #### Get Token Info
 ```http
 GET /api/tokens/info?token={token}
 ```
 
-Returns `list_id`, `list_name`, `permission`, `created_at`, `expires_at` for the given token. Works with `read` or `write` tokens. `403` if the token is invalid, expired, revoked, or its list no longer exists.
+Returns `list_id`, `list_name`, `permission`, `created_at`, `expires_at` for the given token. Works with `read` or `write` tokens. `403` (`TOKEN_UNKNOWN`, `TOKEN_REVOKED`, `TOKEN_EXPIRED`) if the token is not valid; `410 LIST_DELETED` if the list has been deleted or its row is otherwise gone.
 
 #### Revoke Token
 ```http
 DELETE /api/tokens/revoke?token={token_to_revoke}
 ```
 
-Revokes the token passed in the query parameter (self-revocation). The token must itself be a valid **write** token; a `read` token cannot be revoked through this endpoint and gets `403`. Returns `204` on success. Revocation is immediate and permanent.
+Revokes the token passed in the query parameter (self-revocation). The token must itself be a valid **write** token; a `read` token cannot be revoked through this endpoint and gets `403 INSUFFICIENT_PERMISSION`; a token whose list has been deleted gets `410 LIST_DELETED`. Returns `204` on success. Revocation is immediate and permanent.
 
 ---
 
@@ -531,16 +542,22 @@ Items and lists are individually persisted on every mutation (add, update, delet
 
 ## Error Handling
 
-| Status | Meaning |
-|--------|---------|
-| `200` | Success |
-| `204` | Success (no content, e.g. DELETE, token revoke) |
-| `400` | Bad request (invalid text or order key, FK violation or tombstone during `/api/sync`, `POST /api/lists` for a tombstoned list ID, `POST /api/items` with `BOOTSTRAP_AUTH=off`, bootstrap token when tokens already exist) |
-| `403` | Token missing/invalid/expired/revoked, insufficient permission (`read` on a write op), or token scoped to a different list |
-| `404` | Not found (item or list; `/api/sync` when a snapshot is needed but the list is gone) |
-| `500` | Internal server error (database error; also an invalid `permission` string on `/tokens/authorized`) |
+Success is `200` (JSON body) or `204` (no body: item delete, token revoke). Every other response is `Content-Type: application/json` with the body `{"errcode": "<CODE>", "error": "<message>"}`. `errcode` is stable and is what clients should branch on; `error` is a human-readable message that may change.
 
-The server never returns `401`. Errors are returned as plain text.
+| `errcode` | Status | Meaning |
+|-----------|--------|---------|
+| `TOKEN_UNKNOWN` | `403` | No token presented, malformed `Authorization` header, or the token matches no issued token |
+| `TOKEN_REVOKED` | `403` | The token has been revoked |
+| `TOKEN_EXPIRED` | `403` | The token's `expires_at` has passed |
+| `LIST_DELETED` | `410` | The token is valid but its list has been deleted (tombstoned); also `GET /api/tokens/info` when the list row is gone. Clients should drop the list locally |
+| `INSUFFICIENT_PERMISSION` | `403` | `read` token on a write operation; or a token for a different list on `POST /api/lists/{list_id}/tokens/authorized` |
+| `FORBIDDEN` | `403` | Token is valid but the target belongs to another list: an item in another list, or a `/api/sync` mutation whose `list_id` is not the token's |
+| `BAD_REQUEST` | `400` | Invalid text or order key; FK violation or tombstone during `/api/sync`; `POST /api/lists` for a tombstoned list ID; `POST /api/items` with `BOOTSTRAP_AUTH=off`; bootstrap token when tokens already exist; invalid `permission` on the bootstrap token endpoint |
+| `NOT_FOUND` | `404` | Item or list does not exist (`/api/sync` when a snapshot is needed but the un-tombstoned list row is gone) |
+| `DATABASE_ERROR` | `500` | Database error |
+| `INTERNAL_ERROR` | `500` | Other server-side failure, including an invalid `permission` string on `/tokens/authorized` |
+
+The server never returns `401`. `AuthError` (`capability.rs`) produces the first six codes; `ApiError` (`handlers.rs`) produces the rest and wraps `AuthError` unchanged.
 
 ---
 
@@ -555,7 +572,8 @@ The frontend classifies sync errors for retry logic:
 | `ClientError` (408, 429) | Yes | Timeout, rate limited |
 | `ClientError` (other) | No | 400 Bad Request |
 | `ForeignKeyViolation` | No | Item references nonexistent list |
-| `TokenAuthenticationFailed` | No | 403: invalid, revoked, or wrong-list token |
+| `TokenAuthenticationFailed` | No | 403: `TOKEN_UNKNOWN`, `TOKEN_REVOKED`, `TOKEN_EXPIRED`, `INSUFFICIENT_PERMISSION`, `FORBIDDEN`; the list is kept locally, read-only |
+| `ListDeleted` | No | 410 or `errcode: LIST_DELETED`; the list is dropped locally (`forget_list`) |
 | `SerializationError` | No | Malformed JSON |
 
 Non-retriable mutations are moved to a `failed_mutations` signal and removed from the pending queue.
