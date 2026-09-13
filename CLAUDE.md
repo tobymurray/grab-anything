@@ -2,6 +2,13 @@
 
 This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
 
+> **Ground truth policy.** This file was re-verified against the code on 2026-09-12.
+> Earlier revisions claimed that capability tokens were "built but not enforced" and
+> that CORS config was ignored; both were false by then. If anything here disagrees
+> with the code, the code wins — fix the document, do not "fix" the code to match it.
+> Security posture and open risks live in [AUDIT.md](./AUDIT.md) and
+> [SECURITY.md](./SECURITY.md).
+
 ## Build Commands
 
 ### Frontend (Leptos WebAssembly)
@@ -38,6 +45,7 @@ cargo build --release -p backend
 BIND_ADDRESS=0.0.0.0:3000 \
 DATABASE_URL=sqlite:grocery.db \
 CORS_ORIGINS=http://localhost:8080 \
+BOOTSTRAP_AUTH=on \
 cargo run -p backend
 ```
 
@@ -56,6 +64,12 @@ cargo clippy --workspace --all-targets --all-features -- -D warnings
 # Format check (matches CI)
 cargo fmt --all -- --check
 
+# Frontend test target for wasm32 (the native `cargo test` never compiles these)
+cargo check -p frontend --all-targets --target wasm32-unknown-unknown
+
+# Browser end-to-end tests (needs `cargo build -p backend` first, Node 22, `npx playwright install`)
+cd e2e && npx playwright test
+
 # Clean build artifacts
 cargo clean
 ```
@@ -70,9 +84,9 @@ This is a **local-first, real-time sync application** using Rust/Leptos with a m
 Frontend (WASM)          Shared Types           Backend (Axum)
 - Leptos UI             - Item, List           - SQLite database
 - IndexedDB             - Mutation (unified)   - WebSocket broadcast
-- WebSocket client      - Helper functions     - REST API
+- WebSocket client      - Helper functions     - REST API (token-scoped)
 - SortableJS reorder    - Serde types          - Mutation logging
-- Service worker        - Permission           - Capability tokens
+- Service worker        - Permission           - Capability tokens (enforced)
 ```
 
 ### Data Flow: Unified Mutation System
@@ -106,15 +120,25 @@ pub enum Mutation {
 ### Sync Strategy: Dual-Channel
 
 **Primary: WebSocket** (real-time, bidirectional)
-- Client connects to `ws://backend/api/ws`
+- Client connects to `ws://backend/api/ws`, then immediately sends
+  `WsMessage::Auth { tokens }` with every capability token it holds
+- Server verifies the tokens within a 5 s window, replies `AuthAck { subscribed_lists }`,
+  and closes the socket if no `Auth` arrives in time
+- Server forwards only mutations for lists in the client's authorized set, and
+  ignores inbound mutations for lists outside it
 - Sends mutations immediately when user makes changes
 - Receives mutations from other clients via broadcast
-- Auto-reconnects with exponential backoff (1s→30s cap), resets on success
+- Auto-reconnects with exponential backoff (1s→30s cap), resets on success;
+  reconnects deliberately whenever a new token is minted or imported so the
+  next handshake covers it
 
 **Fallback: HTTP** (periodic polling)
-- POST `/api/sync` with pending mutations + `last_sync_timestamp`
-- Server returns mutations since timestamp
-- Runs every 5 seconds via periodic task
+- POST `/api/sync?token=…` (or `Authorization: Bearer …`) with pending mutations + `last_sync_timestamp`
+- One request is scoped to exactly one list: the token's list. The server rejects
+  the whole batch with 403 if any mutation targets a different list
+- Server returns that list's mutations since the timestamp
+- Runs every 5 seconds via periodic task; also fired immediately on WS reconnect,
+  on `online` events, and on `ResyncRequired`
 - Also used for initial full sync on startup
 
 **Decision logic** (in `ItemStore::apply_unified_mutation`):
@@ -143,8 +167,8 @@ pub fn apply_unified_mutation(&self, mutation: Mutation) {
     self.items.update(|items| mutation.apply_to_items(items));
 
     // 2. Persist to IndexedDB (async, non-blocking)
-    // NOTE: Item mutations persist individually.
-    // List mutations do NOT persist individually (known gap).
+    // Items go to the `store` object store, lists to `lists`; both are
+    // persisted per-mutation (add/update/delete).
 
     // 3. Queue for sync (ALWAYS - ensures offline mutations persist)
     self.pending_mutations.update(|pending| {
@@ -159,7 +183,10 @@ pub fn apply_unified_mutation(&self, mutation: Mutation) {
 }
 ```
 
-**Important**: `create_list()` and `delete_list()` now route through `apply_unified_mutation()` (fixed in Phase 2.2).
+**Important**: `create_list()` and `delete_list()` route through `apply_unified_mutation()`.
+`create_list()` additionally has to register the list with the server (`POST /api/lists`,
+the one unauthenticated write) and mint its bootstrap token before any sync for that
+list can succeed — see AUDIT.md for the current state of that flow.
 
 ### Database Layers
 
@@ -185,15 +212,28 @@ pub fn apply_unified_mutation(&self, mutation: Mutation) {
 
 ### Capability Token System
 
-`backend/src/capability.rs` — Token-based access control (built but **not enforced** on data endpoints).
+`backend/src/capability.rs` — Token-based access control, **enforced on every data endpoint**.
 
-- SHA-256 hashed token storage
-- Bootstrap flow: first token for a list requires no auth
-- CRUD endpoints: POST/DELETE `/api/lists/{id}/tokens`
-- Frontend creates bootstrap tokens on list creation, stores in IndexedDB
-- Frontend includes tokens in HTTP sync requests
+- A token is 128 random bits, base64url-encoded; only its SHA-256 hash is stored
+  (`share_tokens` table, with `permission`, optional `expires_at`, `revoked_at`)
+- A token grants `read` or `write` on **exactly one list**
+- `ExtractToken` (an Axum extractor) reads `Authorization: Bearer <token>` or the
+  `?token=` query parameter and yields a verified `TokenInfo`; failure is HTTP 403
+- Enforced on: `GET/POST /api/items`, `POST/DELETE /api/items/{id}`, `GET /api/lists`,
+  `POST /api/sync` (writes additionally call `require_write`). `POST /api/sync` compares
+  every mutation's `list_id()` against the token's list
+- WebSocket: `ws_auth_phase` in `handlers.rs` runs the timed `Auth`/`AuthAck` handshake
+  and filters broadcasts per list in both directions (`tests/ws_auth_test.rs`)
+- Bootstrap: `POST /api/lists` needs no token; `POST /api/lists/{id}/tokens` mints the
+  first token for a list with no auth **only while the list has zero tokens**. After that,
+  `POST /api/lists/{id}/tokens/authorized?token=<write token>` is required
+- `auth_required` defaults to **true** (`config.rs`). `BOOTSTRAP_AUTH=off` bypasses all
+  checks and logs a warning. Note that `deploy.sh` writes `BOOTSTRAP_AUTH=off` on a fresh
+  deploy and preserves whatever is on the server on redeploy
+- Frontend stores tokens in the IndexedDB `tokens` store (keyed by `list_id`), presents
+  all of them in the WS handshake, and attaches the per-list token to HTTP sync
 
-**Current status**: All data endpoints (CRUD, sync, WebSocket) are unauthenticated. Token management endpoints exist but auth middleware is not applied to data routes.
+Threat model and known gaps: [SECURITY.md](./SECURITY.md).
 
 ### Idempotency Guarantees
 
@@ -256,9 +296,10 @@ Set via `.env` file or environment variables:
 ```bash
 BIND_ADDRESS=0.0.0.0:3000          # Server bind address
 DATABASE_URL=sqlite:grocery.db      # SQLite database path
-CORS_ORIGINS=http://localhost:8080  # NOTE: Currently ignored, always allows Any
+CORS_ORIGINS=http://localhost:8080  # Comma-separated allowlist (enforced). "*" allows any origin, with a warning
 STATIC_FILES_PATH=../frontend/dist  # Path to frontend build
 RUST_LOG=backend=info               # Logging level
+BOOTSTRAP_AUTH=on                   # Default on. "off" bypasses all token checks (warned)
 ```
 
 ## Key Component Interactions
@@ -282,11 +323,16 @@ All connected WebSocket clients receive mutation
 Each client: apply_server_mutations() updates local state + IndexedDB
 ```
 
-**AppState** manages broadcast channel:
+**AppState** manages the broadcast channel; every message is tagged with its list so
+WebSocket tasks can filter per authorized list:
 ```rust
 pub struct AppState {
     pub db: Database,
-    pub mutation_tx: broadcast::Sender<Mutation>,
+    pub mutation_tx: broadcast::Sender<(Uuid, Mutation)>,
+    pub ws_client_count: Arc<AtomicUsize>,
+    pub mutation_count: Arc<AtomicU64>,
+    pub ws_auth_timeout: Duration,   // 5 s in production
+    pub auth_required: bool,         // false only under BOOTSTRAP_AUTH=off
 }
 ```
 
@@ -298,7 +344,7 @@ pub struct AppState {
 3. App() creates ItemStore
 4. ItemStore::new():
    a. Load items + lists from IndexedDB → instant UI render
-   b. Connect WebSocket → spawns reconnection task (exponential backoff)
+   b. Connect WebSocket → Auth handshake with all stored tokens → reconnection task (exponential backoff)
    c. Fetch from backend, merge with local state
    d. Start periodic sync task (5s interval)
 5. UI interactive, all systems running
@@ -389,7 +435,17 @@ panic = 'abort'
 ```bash
 cargo test -p backend
 ```
-Integration tests in `tests/sync_integration_test.rs` cover FK ordering, idempotency, cascade deletes, tombstone prevention, and offline sync scenarios.
+Integration tests: `tests/sync_integration_test.rs` (FK ordering, idempotency, cascade
+deletes, tombstones, offline sync), `tests/auth_integration_test.rs` (403 without token,
+wrong-list token, read-only token on writes), `tests/ws_auth_test.rs` (auth timeout,
+per-list broadcast filtering).
+
+### End-to-End Tests (Playwright)
+```bash
+cargo build -p backend && cd e2e && npm ci && npx playwright install && npx playwright test
+```
+`global-setup.ts` starts `target/debug/backend` on :17301 with a throw-away SQLite file
+and `trunk serve` on :17380. See `playwright.config.ts` for the browser projects.
 
 ### Manual Testing
 
@@ -401,16 +457,25 @@ Integration tests in `tests/sync_integration_test.rs` cover FK ordering, idempot
 ### Frontend Tests
 
 ```bash
-cargo test -p frontend
+cargo test -p frontend                                                  # native-target unit tests
+cargo check -p frontend --all-targets --target wasm32-unknown-unknown   # compiles the wasm-bindgen tests
 ```
 Tests cover deduplication, offline mutation pipeline, IndexedDB request variants, and sync payload serialization.
+The `#[wasm_bindgen_test]` tests only compile for the wasm32 target; CI must check that target explicitly.
 
 ## Known Issues
 
-See [AUDIT.md](./AUDIT.md) for the complete risk assessment. Key open issues:
+See [AUDIT.md](./AUDIT.md) for the complete, dated risk assessment and
+[SECURITY.md](./SECURITY.md) for the threat model. Headline open items as of 2026-09-12:
 
-- CORS config ignored (always allows Any) — Phase 5.1
-- ~~WebSocket reconnect uses fixed 2s delay, no backoff~~ — Fixed (Phase 5.2): exponential backoff 1s→30s cap
-- ~~No HTTP sync triggered on WebSocket reconnect~~ — Fixed (Phase 5.3): immediate HTTP sync on reconnect
-- ~~Broadcast channel buffer is 100; lagged clients silently lose mutations~~ — Fixed (Phase 5.4): buffer 1000, ResyncRequired on overflow
-- Capability token system built but not enforced on data endpoints — Phase 6
+- The `mutations` table is never compacted; `/api/sync` replays O(lifetime) history to a
+  fresh or long-offline client (AUDIT R2)
+- `position: f64` midpoint insertion exhausts precision after ~50 inserts between the
+  same neighbours (AUDIT R3)
+- Conflict resolution is whole-entity last-write-wins on device wall clocks; the server
+  applies updates without its own LWW guard (AUDIT R4, R5)
+
+Resolved and no longer issues (kept here so nobody re-fixes them): CORS allowlist is
+enforced; WebSocket reconnect has exponential backoff; HTTP sync fires on WS reconnect;
+broadcast buffer is 1000 with `ResyncRequired` on overflow; capability tokens are
+enforced on all data endpoints and the WebSocket.

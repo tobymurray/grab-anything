@@ -56,10 +56,17 @@ All state changes flow through a unified `Mutation` enum (9 variants covering li
 
 See [CLAUDE.md](./CLAUDE.md) for full architectural details.
 
+## Security model
+
+Every data endpoint and the WebSocket require a capability token scoped to exactly one
+list (`Authorization: Bearer <token>` or `?token=`). Auth is on by default; `CORS_ORIGINS`
+is an enforced allowlist. Possession of a token *is* the authorization — see
+[SECURITY.md](./SECURITY.md) for the threat model and its limits.
+
 ## Known Limitations
 
-- Capability token auth system is built but not enforced on data endpoints
-- CORS is hardcoded to allow all origins
+- The mutation log is never compacted, so a fresh client replays the list's full history
+- Item positions are `f64` midpoints and exhaust precision after ~50 inserts between the same two neighbours
 - LWW conflict resolution is whole-item (concurrent edits to different fields of the same item can lose one)
 - No logical clocks — wall-clock skew between devices can cause incorrect conflict resolution
 
@@ -68,7 +75,9 @@ See [AUDIT.md](./AUDIT.md) for the complete risk assessment and [PLAN.md](./PLAN
 ## Testing
 
 ```bash
-cargo test --workspace                # All tests (59 across 3 crates)
+cargo test --workspace                # 138 tests across 3 crates
+cargo check -p frontend --all-targets --target wasm32-unknown-unknown
+cd e2e && npx playwright test         # browser end-to-end tests
 cargo clippy --workspace --all-targets --all-features -- -D warnings
 cargo fmt --all -- --check
 ```

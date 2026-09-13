@@ -111,24 +111,24 @@ Ordered work items for grab-anything. Phases 1–4 and most of Phase 5/7 are com
 
 ### 6.4 — Frontend: send tokens
 
-- [ ] Load token from IndexedDB per list_id before all HTTP requests
-- [ ] Include `Authorization: Bearer {token}` header in all fetch calls (sync, REST)
-- [ ] Include `?token={token}` in WebSocket URL
-- [ ] After WS connect, send `WsMessage::Auth { tokens: all_stored_tokens }`
-- [ ] Handle 403 responses: clear bad token, redirect to home with error message
+- [x] Load token from IndexedDB per list_id before all HTTP requests
+- [~] Include `Authorization: Bearer {token}` header in all fetch calls (sync, REST) — shipped as `?token=` query parameter instead; see AUDIT R1e
+- [x] ~~Include `?token={token}` in WebSocket URL~~ — superseded by the in-band `Auth` message
+- [x] After WS connect, send `WsMessage::Auth { tokens: all_stored_tokens }`
+- [~] Handle 403 responses: surfaced in the error banner as non-retriable; no token clearing/redirect
 
 ### 6.5 — Frontend: share flow
 
-- [ ] "Share" button on list: `POST /api/lists/{id}/tokens/authorized?token=MY_TOKEN` → get new write token
-- [ ] Show copyable URL: `https://app.example.com/join/{new_token}`
-- [ ] Add `/join/:token` Leptos route:
+- [x] "Share" button on list: `POST /api/lists/{id}/tokens/authorized?token=MY_TOKEN` → get new write token
+- [x] Show copyable URL: `https://app.example.com/join/{new_token}`
+- [x] Add `/join/:token` Leptos route:
   - `GET /api/tokens/info?token=TOKEN` → list name + list_id
   - Show "Accept access to '{list name}'?" confirmation
   - On accept: save token to IndexedDB, sync list, redirect to `/list/{list_id}`
 
 ### 6.6 — Fix CORS
 
-- [ ] Move CORS fix here (was 5.1): parse `CORS_ORIGINS` into `Vec<HeaderValue>`, apply strict `CorsLayer`
+- [x] Move CORS fix here (was 5.1): parse `CORS_ORIGINS` into `Vec<HeaderValue>`, apply strict `CorsLayer`
 - [ ] Write integration test: request from non-whitelisted origin is rejected
 
 ---
@@ -137,7 +137,7 @@ Ordered work items for grab-anything. Phases 1–4 and most of Phase 5/7 are com
 
 ### 7.1 Expand test coverage
 
-Current: 59 tests (shared: LWW/dedup/reorder/merge/wire-format, backend: FK/idempotency/cascade/sync, frontend: sync errors/serialization/offline pipeline).
+Current: 138 Rust tests (shared 59: LWW/dedup/reorder/merge/wire-format; backend 40: FK/idempotency/cascade/sync/HTTP auth/WS auth; frontend 39: sync errors/serialization/offline pipeline) plus 38 Playwright e2e tests (Firefox).
 
 Priority gaps:
 - [ ] Backend handler integration tests (actual HTTP requests via `axum::test`)
@@ -202,7 +202,7 @@ Features needed to match core Microsoft To-Do functionality.
 ### 9.2 List features
 
 - [ ] List renaming (inline edit on dashboard)
-- [ ] List sharing (requires enforcing capability auth first — Phase 6)
+- [x] List sharing (share links, Phase 6.5)
 - [ ] Smart lists ("My Day", "Important", "Planned")
 - [ ] List grouping / folders
 - [ ] List themes / colors

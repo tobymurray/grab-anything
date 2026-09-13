@@ -1,5 +1,10 @@
 # Deployability Investigation — STATUS
 
+> **Historical document.** Written 2026-05-06; everything below describes the tree as it was
+> then and is kept for context only. It was **not** updated afterwards and contains claims
+> that are now false (in particular about auth enforcement and CORS). For the current
+> state see [AUDIT.md](./AUDIT.md) (re-verified 2026-09-12) and [CLAUDE.md](./CLAUDE.md).
+
 > Living document. Continue from the **Investigation log** at the bottom; update findings inline.
 > Last updated: 2026-05-06
 

@@ -1,5 +1,10 @@
 # End-to-End Test Plan (Playwright)
 
+> **Historical document.** Written before the e2e suite existed; everything below describes the tree as it was
+> then and is kept for context only. It was **not** updated afterwards and contains claims
+> that are now false (in particular about auth enforcement and CORS). For the current
+> state see [AUDIT.md](./AUDIT.md) (re-verified 2026-09-12) and [CLAUDE.md](./CLAUDE.md).
+
 Browser-based tests that validate the full stack: WASM frontend, IndexedDB persistence, WebSocket sync, and HTTP fallback. These cover scenarios that unit/integration tests cannot: real DOM interaction, SortableJS drag-and-drop, multi-tab sync, and true offline behavior.
 
 ## Setup

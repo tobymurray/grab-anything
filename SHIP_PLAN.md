@@ -1,5 +1,10 @@
 # Ship Plan — Path to Public Deployable
 
+> **Historical document.** Written in May 2026 to plan Phase 6.2–6.6, all of which have since shipped; everything below describes the tree as it was
+> then and is kept for context only. It was **not** updated afterwards and contains claims
+> that are now false (in particular about auth enforcement and CORS). For the current
+> state see [AUDIT.md](./AUDIT.md) (re-verified 2026-09-12) and [CLAUDE.md](./CLAUDE.md).
+
 > Concrete plan to take grab-anything from its current state to a public-internet-safe deployment.
 > Status of the in-flight pieces: see [STATUS.md](./STATUS.md).
 > Background: phases referenced here are defined in [PLAN.md](./PLAN.md).

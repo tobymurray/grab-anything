@@ -1,141 +1,141 @@
-# Technical Audit — February 2026
+# Technical Audit — September 2026
 
-Codebase review after completion of Phases 1–4 (correctness, offline reliability, conflict resolution, dead code removal), Phases 5.2–5.4 (sync hardening), and Phases 7.3–7.4 (structured logging, OpenAPI). Based on 67+ commits, all source files (~8,800 LOC), and 59 passing tests.
+Verified against the working tree at commit `6c99240` on **2026-09-12**. This supersedes the
+February 2026 audit, which was roughly seven months stale and wrong about the security
+posture (see "Corrections to the previous audit" below).
 
-## Executive Summary
+Method: every claim in this file was checked by reading the code or by running a probe
+against a locally started `target/debug/backend`. Where a claim rests on a probe, the probe
+is described so it can be repeated. Nothing here is inherited from earlier documents.
 
-The core architecture is solid: unified idempotent mutations, dual-channel sync, LWW conflict resolution, and actor-based IndexedDB access. The codebase has no `unsafe` code and passes clippy with `-D warnings`. All critical correctness bugs from prior audits are fixed with regression tests.
+## Health snapshot
 
-**The remaining risks are security (unenforced auth, open CORS) and operational (no graceful degradation for clock skew, whole-item LWW). The app is reliable for single-user multi-device use. It is not production-ready for multi-user scenarios.**
+| Gate | Result on 2026-09-12 |
+|------|----------------------|
+| `cargo fmt --all -- --check` | clean |
+| `cargo clippy --workspace --all-targets --all-features -- -D warnings` | clean |
+| `cargo test --workspace` | **138 passed** (backend 16 unit + 11 auth + 7 sync + 6 ws-auth; frontend 39; shared 59) |
+| `cargo check -p frontend --all-targets --target wasm32-unknown-unknown` | **fails** — two `E0063` errors, `store.rs:1979` and `store.rs:1984` (`ItemUpdateTitle` missing `list_id`, `updated_at`). Invisible to CI, which only tests the native target |
+| `cd e2e && npx playwright test` | 38 tests, Firefox only |
+| Dependencies | all latest stable (sqlx 0.9, axum 0.8, leptos 0.8, tower-http 0.7, Playwright 1.63) |
 
-## Strengths
+## Executive summary
 
-| Area | Assessment |
-|------|------------|
-| **Unified mutation system** | 9 idempotent variants, dependency-sorted, shared across all 3 crates. Single source of truth for all state changes. Best architectural decision in the codebase. |
-| **Dual-channel sync** | WebSocket primary with exponential backoff (1s→30s cap). HTTP fallback every 5s. Immediate HTTP catch-up on WS reconnect. Broadcast overflow triggers ResyncRequired. |
-| **LWW conflict resolution** | `merge_*_lww` for initial sync, `*_mutation_wins_lww` guards for live sync. Timestamps carried through all update mutations. |
-| **Offline-first** | Full IndexedDB persistence for items, lists, and pending mutations. Mutations survive browser close and sync on reopen. Network online/offline events trigger instant sync. |
-| **FK safety** | SQLite FK enforcement explicit. Tombstones prevent list resurrection. Cascade deletes work. Integration tests verify both. |
-| **Test coverage** | 59 tests across 3 crates covering LWW, dedup, reorder, merge, FK ordering, idempotency, cascade, sync errors, serialization, and offline pipeline. |
-| **Zero unsafe** | No `unsafe` blocks anywhere. No `#[allow(dead_code)]` suppressions. |
-| **Observability** | Request ID propagation, structured tracing spans, WS client count and mutation count metrics, broadcast queue pressure warnings at 500+ depth. |
-| **Release logging** | `log_debug!` macro compiles to no-op in release builds — zero runtime cost. |
+The architecture is sound and the security model is real: capability tokens are enforced
+on every data endpoint and on the WebSocket, CORS is an allowlist, and auth is on by
+default. The genuine risks are now (1) the edges of the auth model — an unauthenticated,
+unthrottled list-creation endpoint, tokens carried in URLs that get logged, and a frontend
+bootstrap flow that does not actually work when auth is on; (2) sync scalability and
+ordering — an uncompacted mutation log and `f64` positions that exhaust; and (3) product
+quality — drag-only reordering with zero accessibility affordances, a CDN dependency that
+breaks the offline story, and a test suite that runs on the one browser engine users are
+not having trouble with.
 
-## Open Risks
+## Corrections to the previous audit
 
-### High Severity
+| Old ID | Old claim | Reality |
+|--------|-----------|---------|
+| H1 | "Auth not enforced on data endpoints" | **False.** `ExtractToken` is on `get_items`, `get_lists`, `create_item`, `update_item`, `delete_item`, `sync_mutations`; writes call `require_write`; `sync_mutations` rejects any mutation whose `list_id()` differs from the token's list. Probe: `GET /api/lists` without a token → 403; `POST /api/sync` without a token → 403. |
+| H2 | "CORS always allows Any" | **False.** `main.rs` builds `AllowOrigin::list(configured)`; `Any` only when an origin is literally `*`, with a warning. |
+| — | (not listed) WebSocket unauthenticated | **False.** `ws_auth_phase` runs a timed `Auth`/`AuthAck` handshake and filters broadcasts per list both ways. Covered by `tests/ws_auth_test.rs`. |
+| M6 | No user-visible error surface | **Fixed** (`error_banner.rs`, commit `6b5dc85`). |
+| L4 | SortableJS CDN without SRI | SRI hash added (`b0574bd`); the CDN dependency itself remains — see R7. |
+| L5 | `unwrap()` in IndexedDB serialisation | Replaced with `expect` (`b0574bd`). |
+| M3, M4 | `Closure::forget()` leaks | Unchanged; still negligible (one per list-view mount, two for network listeners). |
+| M5 | `sequence_number` resets per session | Unchanged; still unused for ordering. Carried as R6. |
 
-| # | Risk | Impact | Location |
-|---|------|--------|----------|
-| H1 | **Auth not enforced on data endpoints** | Anyone with network access has full read/write to all lists and items. The capability token system (350 LOC in `capability.rs`, token CRUD endpoints, IndexedDB token storage) exists but is never checked on data routes. | `main.rs` routes, `handlers.rs` |
-| H2 | **CORS always allows Any** | `CorsLayer::new().allow_origin(Any)` is hardcoded. `Config.cors_origins` is parsed, logged, and silently ignored. Any origin can hit the API. Combined with H1, this means any website can read/write all data. | `main.rs:~60` |
+## Open risks
 
-### Medium Severity
+Severity is about consequence to a real deployment, not about how hard the fix is.
 
-| # | Risk | Impact | Location |
-|---|------|--------|----------|
-| M1 | **Whole-item LWW** | Concurrent edits to different fields of the same item (e.g., one device changes title while another marks complete) will lose one edit. There is no per-field merge. | `shared/src/lib.rs` apply methods |
-| M2 | **Wall-clock LWW without logical clocks** | Devices with skewed clocks will produce incorrect conflict resolution. A device 5 minutes behind will always lose to a device 5 minutes ahead, regardless of actual edit order. No Lamport or vector clocks. | `shared/src/lib.rs` LWW helpers |
-| M3 | **`Closure::forget()` in SortableJS setup** | `item_list_view.rs` calls `Closure::forget()` for the SortableJS `onEnd` callback. This leaks one closure per component mount. Negligible in practice (one per navigation to a list view) but technically unbounded over very long sessions. | `item_list_view.rs:~170` |
-| M4 | **`Closure::forget()` for network listeners** | `store.rs` leaks two closures for `online`/`offline` event listeners. These are created once at app startup and intentionally kept alive for the app lifetime, so this is correct usage, but it means the closures are never freed. | `store.rs` |
-| M5 | **`sequence_number` resets on reload** | Starts at 0 each browser session. Currently unused for ordering (only carried in WsMessage), but would silently break if used for causal ordering in the future. | `store.rs` |
-| M6 | **No user-visible error surface** | `failed_mutations` signal tracks non-retriable errors but nothing in the UI reads it. The user has no way to know a mutation was permanently rejected (e.g., FK violation from a deleted list). | `store.rs`, no component reads `failed_mutations` |
+### Security and abuse
 
-### Low Severity
+| # | Risk | Evidence | Sev |
+|---|------|----------|-----|
+| R1a | **Unauthenticated, unthrottled list creation.** `POST /api/lists` takes no token by design (bootstrap) and there is no rate limit anywhere in the middleware stack, no cap on `name` length, and no cap on total lists. | Probe: 100 sequential `POST /api/lists` from one client → 100 × `200`. Body size *is* bounded: Axum's default `DefaultBodyLimit` (2 MiB) applies — a 20 MB body → `413`. So the earlier "no body limit anywhere" claim is wrong in letter, but 2 MiB per unauthenticated write is still far too generous. | High |
+| R1b | **`BOOTSTRAP_AUTH=off` mode is broken for HTTP.** The bypass makes `ExtractToken` return a `TokenInfo` with `list_id = nil`. `sync_mutations` then rejects *every* mutation ("targets list X but token grants access to 0000…"), and `GET /api/lists` / `GET /api/items` return `[]`. Only the WebSocket path honours the bypass. `deploy.sh` writes `BOOTSTRAP_AUTH=off` on a fresh deploy. | Probe with `BOOTSTRAP_AUTH=off`: `POST /api/lists` → 200; `GET /api/lists` → `[]`; `POST /api/sync` with an `ItemAdd` → `403`. | High |
+| R1c | **A list created in the UI never reaches the server when auth is on.** `ItemStore::new` fetches `GET /api/lists` *without* a token (403), so the "push local-only lists" branch (`sync_list_to_backend`) never runs. `create_list` queues a `ListAdd` and calls `POST /api/lists/{id}/tokens`; the token mint 404s because the list does not exist server-side, and the `ListAdd` sync 403s because there is no token. The 403 is classified non-retriable, so the batch is moved to `failed_mutations`. Net effect: UI-created lists (and their items) are local-only unless the instance runs with auth off — where R1b bites instead. | Code path: `store.rs` `fetch_lists` (no token), `create_list`, `sync_with_token`, `run_sync`. Endpoint behaviour confirmed by probe (`POST /api/lists/{unknown}/tokens` → 404). The e2e suite does not catch this: every test that asserts server state seeds its list through the API. | High |
+| R1d | **One pending queue, one token, many lists.** `run_sync` sends the whole pending queue in one `POST /api/sync` scoped to the *first* mutation's list. Any mutation for another list makes the server 403 the entire batch, and a non-retriable error moves the *entire* batch to `failed_mutations`. Offline edits across two lists strand both. | `store.rs::sync_with_token`, `handlers.rs::sync_mutations`. | High |
+| R1e | **Tokens travel in URLs and are logged.** The frontend sends the sync token as `?token=` (`sync_service.rs:322`) and the share-token mint as `?token=` (`store.rs:1273`). The request span in `main.rs:86` records `uri = %req.uri()`, so every raw write token lands in the backend log at `info`. Share links are `/join/<token>`, which browsers put in history and referrers. | Code reading. | High |
+| R1f | **Revocation is self-only.** `DELETE /api/tokens/revoke?token=` revokes the token you present. There is no way to list a list's tokens or revoke a token you do not hold, so a leaked-but-unknown share token cannot be revoked short of deleting the list. `expires_at` exists but the frontend always mints with `null`. | `handlers.rs::revoke_list_token`, `store.rs::create_share_token`. | Medium |
+| R1g | **Bootstrap claim window.** Between `POST /api/lists` and the first `POST /api/lists/{id}/tokens`, anyone who knows the list id can mint a write token. Ids are UUIDv7 (74 random bits) so guessing is infeasible, but `/list/<id>` URLs are visible and any list that exists with zero tokens is claimable forever. | Code reading. | Medium |
+| R1h | **WebSocket resource limits are defaults.** No per-IP connection cap, no idle timeout, message/frame sizes are tungstenite defaults (64 MiB / 16 MiB). | `handlers.rs::websocket_handler`. | Medium |
+| R1i | **No input validation.** `title` and `name` are unbounded strings; `position` accepts NaN/±inf (which then breaks every `partial_cmp().unwrap()` sort in `shared`). | `models.rs`, `shared/src/lib.rs`. | Medium |
 
-| # | Risk | Impact | Location |
-|---|------|--------|----------|
-| L1 | **Deployment file drift** | `deployment/grab-anything.service` and `Caddyfile` are reference copies. `deploy.sh` generates the actual files inline via SSH. The checked-in copies may fall behind. | `deployment/`, `deploy.sh` |
-| L2 | **`STATIC_FILES_PATH` mismatch** | Backend defaults to `../frontend/dist`. Deploy puts frontend at a different path. Works because Caddy serves static files directly, but the backend's `ServeDir` fallback points to a nonexistent directory on the server. | `deploy.sh`, `config.rs` |
-| L3 | **6.5 MB WASM binary** | Release build with `opt-level = 'z'` + LTO + `wasm-opt -Oz` produces a 6.5 MB `.wasm` file. No tree-shaking audit. `indexed-db` (0.4) and `gloo-net` contribute unknown amounts. Caddy serves with zstd/gzip/br compression, so transfer size is smaller, but initial parse time on low-end mobile devices may be noticeable. | `crates/frontend/dist/` |
-| L4 | **SortableJS loaded from CDN** | `Sortable.min.js` (v1.15.6) loaded from `cdn.jsdelivr.net`. If CDN is down or blocked, drag-and-drop breaks. No local fallback. Pinned version is good, but SRI hash is not set. | `index.html` |
-| L5 | **`unwrap()` in IndexedDB serialization** | `serde_wasm_bindgen::to_value(&item).unwrap()` in `db_service.rs`. Infallible in practice (Item/List are always serializable) but a panic in WASM aborts the entire app with no recovery. Should use `.expect()` with context at minimum. | `db_service.rs` |
+### Sync correctness and scale
 
-## WASM Performance Assessment
+| # | Risk | Evidence | Sev |
+|---|------|----------|-----|
+| R2 | **Mutation log grows without bound; sync is O(lifetime).** Nothing in `db.rs` compacts, prunes, or snapshots `mutations`. `/api/sync` returns every row with `timestamp > last_sync_timestamp`, and a fresh client (or one whose `last_sync_timestamp` is `None`) starts at 0. | `db.rs::get_mutations_since_unified_for_list`. | High |
+| R3 | **`f64` positions exhaust.** `calculate_reorder_position` uses `(before + after) / 2.0`. Repeated insertion between the same two neighbours halves the gap each time; after ~52 halvings the midpoint equals a neighbour and ordering is undefined. | `shared/src/lib.rs`. | Medium (certain to happen, slow to happen) |
+| R4 | **Whole-entity LWW on device wall clocks.** Two devices renaming the same item offline: one rename is lost. Clock skew decides conflicts. (Was M1 + M2.) | `shared` LWW helpers. | Medium |
+| R5 | **The server has no LWW guard.** `apply_mutation` applies `ItemUpdateTitle` / `ItemSetComplete` / `ItemUpdatePosition` / `ListUpdate*` unconditionally. A device that reconnects after a long offline period can overwrite a newer server value with an older one; clients with the newer value ignore the broadcast (their guard wins), but every *fresh* client then reads the stale server state. | `db.rs::apply_mutation` — plain `UPDATE … WHERE id = ?`. | Medium |
+| R6 | `sequence_number` restarts at 0 every page load; harmless today because nothing orders by it. | `store.rs`. | Low |
 
-### Binary Size
+### Offline
 
-| Metric | Value |
-|--------|-------|
-| `.wasm` (uncompressed) | 6.5 MB |
-| `.js` glue | 69 KB |
-| Profile | `opt-level = 'z'`, LTO, `codegen-units = 1`, `panic = 'abort'` |
-| Post-processing | `wasm-opt -Oz --strip-debug` |
+| # | Risk | Evidence | Sev |
+|---|------|----------|-----|
+| R7 | **Drag-to-reorder is offline-capable only by accident.** SortableJS loads from jsDelivr (`index.html:20`) and is the only dependency in no manifest or lockfile. The service worker's precache list omits it; the runtime cache-first handler catches it on the *second* online visit at best, and `activate` deletes every cache whose name differs from the current hash-derived one, so each deploy evicts it. `Sortable::new` has no `#[wasm_bindgen(catch)]`, so a missing `window.Sortable` throws across the WASM boundary. | `index.html`, `public/service-worker.js`, `item_list_view.rs:173`. | Medium |
+| R8 | Service worker derives cache identity by regex-parsing `index.html` for Trunk's hashed filenames and pins `VERSION = 'v1'`. Brittle against any Trunk output change. | `service-worker.js::discoverAssets`. | Low |
 
-**Verdict**: Configuration is correct for size optimization. The 6.5 MB uncompressed size is typical for a Leptos app with IndexedDB + WebSocket dependencies. Transfer size with Brotli compression is likely ~1.5-2 MB. A `twiggy top` analysis would identify whether any single dependency contributes disproportionately.
+### Accessibility and touch
 
-### Runtime Performance
+| # | Risk | Evidence | Sev |
+|---|------|----------|-----|
+| R9 | **No accessibility affordances at all.** Zero `aria-*`, zero `role=`, no visually-hidden utility, no live region. Reordering exists only as a pointer drag. Item editing is `dblclick` only, which collides with iOS double-tap-to-zoom. `.drag-handle` lacks `-webkit-touch-callout: none` so iOS long-press raises the callout mid-drag. `min-height: 100vh` ×4 in `style.css` overflows on iOS (large viewport). | `grep -c aria- crates/frontend/src -r` → 0. | High (excludes users) |
 
-| Area | Assessment |
-|------|------------|
-| **Reactive updates** | Leptos signals are fine-grained. `items.get()` and `lists.get()` return full `Vec` clones on every access — O(n) per render cycle. Acceptable for to-do list scale (< 1,000 items). |
-| **IndexedDB I/O** | Actor pattern serializes all DB operations through a single channel. No batching — each mutation triggers a separate IndexedDB transaction. Adequate for current scale. Would need batching at > 100 mutations/second. |
-| **SortableJS FFI** | One `wasm_bindgen` call per drag event. Clean boundary. No hot-path FFI. |
-| **WebSocket** | Text-mode JSON. Binary encoding (MessagePack/CBOR) would reduce bandwidth ~40% but adds complexity for marginal benefit at current message rates. |
-| **Sync payload** | Full mutation objects sent every 5s even when empty queue (periodic sync fires regardless). Minor waste but not a bottleneck. |
+### Testing
 
-**Not a bottleneck today.** Architecture would need rethinking at ~10,000 items (signal clone cost, IndexedDB scan time) or ~100 concurrent WebSocket clients (broadcast fan-out, SQLite write contention).
+| # | Risk | Evidence | Sev |
+|---|------|----------|-----|
+| R10 | wasm test target does not compile (see health snapshot). | `E0063` ×2. | Medium |
+| R11 | Playwright runs Firefox only; no WebKit or Chromium project; no accessibility assertions; `global-setup.ts` calls `fuser`, which does not exist on macOS (wrapped in try/catch, so port cleanup silently does nothing there). | `playwright.config.ts`. | Medium |
+| R12 | CI never runs the e2e suite or the wasm test target. | `.github/workflows/ci.yml`. | Medium |
 
-## Rust Safety Assessment
+### Operational
 
-| Area | Verdict |
-|------|---------|
-| **`unsafe`** | None. Zero `unsafe` blocks across all 3 crates. |
-| **`unwrap()`** | Present in IndexedDB serialization (see L5). Backend uses proper `Result`/`anyhow` propagation throughout. |
-| **Error handling** | Backend: correct `Result` propagation with typed `ApiError`. Frontend: `DbService` swallows some errors (`let _ = ...`) — failures are logged in debug builds via `log_debug!` but invisible in release. |
-| **Type safety** | `Mutation` enum enforces exhaustive matching. Adding a variant is a compile error across all 3 crates. |
-| **Clone cost** | `Mutation`, `Item`, `List` all derive `Clone`. Mutations are cloned at broadcast, sync, and pending-queue boundaries. Each clone allocates. Acceptable at current scale. |
-| **Panic safety** | `panic = 'abort'` in release profile. Any panic in WASM kills the app instantly with no recovery. All panickable code paths should be audited (see L5). |
+| # | Risk | Evidence | Sev |
+|---|------|----------|-----|
+| R13 | No rate limiting, metrics endpoint, readiness probe distinct from `/health`, database backup, or migration tooling (schema is `CREATE TABLE IF NOT EXISTS` in `run_migrations`). | `main.rs`, `db.rs`. | Low |
+| L1 | Deployment file drift between `deployment/` and what `deploy.sh` writes inline. | unchanged | Low |
+| L2 | `STATIC_FILES_PATH` default does not match the deploy layout; now warned at startup (`023dcfb`). | unchanged | Low |
+| L3 | WASM bundle size — see below. | | Low |
 
-## Conflict Resolution Assessment
+## WASM bundle
 
-**Strategy**: Last-Write-Wins (LWW) using `updated_at` millisecond timestamps from device wall clocks.
+Measured on 2026-09-12 with `trunk build --release` (profile: `opt-level = 'z'`, LTO,
+`codegen-units = 1`, `panic = 'abort'`, then `wasm-opt -Oz --strip-debug`):
 
-**Implemented**:
-- Update mutations carry `updated_at` from the originating client
-- `apply_to_items`/`apply_to_lists` copy mutation timestamp onto the entity
-- Initial sync: `merge_items_lww`/`merge_lists_lww` (server wins if strictly newer, ties keep local)
-- Live sync: `item_mutation_wins_lww`/`list_mutation_wins_lww` (server mutation applied only if its timestamp is strictly greater)
+| Artifact | Size |
+|----------|------|
+| `frontend-*_bg.wasm` (release, uncompressed) | 722 KB |
+| same, `gzip -9` | 285 KB |
+| `frontend-*.js` glue | 70 KB |
+| dev build `.wasm` (`trunk serve`, unoptimised) | 16.6 MB |
 
-**Limitations**:
-- **M1**: Whole-item granularity. No per-field merge.
-- **M2**: Wall-clock dependent. No logical clocks.
-- No conflict notification to the user.
+The February audit's "6.5 MB" and the modernisation brief's "already multi-megabyte" both
+describe the *dev* build. The shipped release bundle is under 1 MB and under 300 KB on the
+wire. Any proposal to add a CRDT library must be costed against **722 KB**, not 6.5 MB.
 
-**Verdict**: Adequate for single-user-multi-device. Insufficient for multi-user collaboration without per-field CRDTs or operational transform.
+## What to protect
 
-## Offline-First Assessment
+1. The unified `Mutation` enum and its idempotency. It is also a *storage* format (IndexedDB
+   `pending_mutations`, schema v5) — changing its shape is a migration.
+2. `Mutation::sort_by_dependency()`.
+3. Dual-channel sync with reconnect catch-up and `ResyncRequired`.
+4. The capability-token enforcement in `capability.rs` / `handlers.rs` and its tests.
+5. The actor pattern in `DbService` / `SyncService`.
+6. `log_debug!` (compiled out in release).
 
-| Capability | Status |
-|-----------|--------|
-| App loads offline | Works — service worker caches shell + assets |
-| Item CRUD offline | Works — mutations update signals + IndexedDB |
-| List CRUD offline | Works — individual list persistence via AddList/UpdateList/DeleteList |
-| Pending mutations survive reload | Works — IndexedDB `pending_mutations` store |
-| Sync on reconnect | Works — immediate HTTP sync triggered on WS reconnect |
-| Network change detection | Works — `online`/`offline` events trigger instant sync |
-| Broadcast overflow recovery | Works — ResyncRequired message triggers HTTP catch-up |
-
-## Maturity Rating
+## Maturity rating
 
 | Dimension | Rating |
 |-----------|--------|
-| Architectural maturity | Early beta |
+| Architecture | Solid; op-based, idempotent, dependency-ordered |
 | Single-device reliability | Reliable |
-| Multi-device reliability | Functional (LWW caveats apply) |
-| Sync robustness | 8/10 |
-| Code quality | Good (zero clippy warnings, no dead code) |
-| Test coverage | 59 tests across 3 crates |
-| Security posture | Not production-ready (H1 + H2) |
-| Observability | Good (request IDs, structured logging, metrics) |
-
-## What to Protect
-
-1. **Unified `Mutation` enum** — shared across all 3 crates, well-tested
-2. **`Mutation::sort_by_dependency()`** — correct dependency ordering
-3. **Dual-channel sync** (WS primary with backoff, HTTP fallback, reconnect catch-up, overflow recovery)
-4. **LWW helpers** in shared crate
-5. **Integration tests** in `sync_integration_test.rs`
-6. **Actor pattern** in `DbService` and `SyncService`
-7. **`log_debug!` macro** — zero-cost release logging
+| Multi-device reliability | Functional with LWW caveats (R4, R5) |
+| Security posture | Enforced token model; edges open (R1a–R1i) |
+| Offline | Items/lists yes; reordering no (R7) |
+| Accessibility | None (R9) |
+| Test credibility | Good unit/integration coverage; e2e narrow (R10–R12) |

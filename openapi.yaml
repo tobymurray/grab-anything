@@ -3,19 +3,43 @@ info:
   title: Grab Anything API
   version: 1.0.0
   description: |
-    Local-first, real-time sync API for managing lists and items using a mutation-based CRDT architecture.
+    Local-first, real-time sync API for managing lists and items. State changes are
+    expressed as an operation-based, idempotent mutation log; concurrent edits to the
+    same field are resolved last-write-wins on the mutation's `updated_at` timestamp.
+    This is not a CRDT.
 
     ## Features
-    - **Real-time sync**: WebSocket-based mutation broadcasting
+    - **Real-time sync**: WebSocket-based mutation broadcasting, scoped per list
     - **Offline-first**: HTTP fallback for periodic sync
     - **Idempotent mutations**: Safe to apply multiple times
-    - **Foreign key safety**: Automatic dependency ordering
-    - **Last-Write-Wins**: Conflict resolution using timestamps
+    - **Foreign key safety**: The client orders mutations (`Mutation::sort_by_dependency`)
+      before sending; the server applies them in the order received
+    - **Last-Write-Wins**: Conflict resolution using `updated_at` timestamps
+    - **Capability tokens**: Every data endpoint requires a token scoped to exactly one list
 
-    ## Architecture
-    All state changes are expressed as idempotent mutations that can be applied locally,
-    synced via WebSocket (real-time) or HTTP (fallback), and automatically ordered to
-    prevent foreign key violations.
+    ## Authentication
+    Authentication is **enforced by default**. Every data endpoint (items, lists, sync)
+    requires a capability token, passed either as `Authorization: Bearer <token>` or, as a
+    fallback, as the `?token=<token>` query parameter. A token grants `read` or `write`
+    access to exactly one list. A missing, invalid, expired, or revoked token yields
+    HTTP 403 with the plain-text body `Invalid, expired, or revoked capability token`.
+    A `read` token used on a write operation yields HTTP 403 with
+    `Insufficient permissions for this operation`.
+
+    The only unauthenticated write is `POST /api/lists`, which bootstraps a new list.
+    The intended flow is: create the list, then mint its first token with
+    `POST /api/lists/{list_id}/tokens` (works only while the list has zero tokens).
+
+    Setting the server environment variable `BOOTSTRAP_AUTH=off` disables all token
+    checks (the server logs a warning). It is intended only for bootstrapping an existing
+    deployment that has no tokens yet.
+
+    ## Wire format
+    `Mutation` is serialized with serde's default **external tagging**: each mutation is a
+    JSON object with a single key named after the variant, e.g.
+    `{"ItemAdd": {...}}`, `{"ListDelete": "<uuid>"}`.
+    `WsMessage` is serialized with **internal tagging** via a `type` property, e.g.
+    `{"type": "Ping"}`.
 
   contact:
     name: API Support
@@ -41,13 +65,20 @@ tags:
   - name: health
     description: Health check endpoints
 
+# Default: every operation requires a capability token via bearer header OR ?token= query.
+# Operations that need no token override this with `security: []`.
+security:
+  - bearerToken: []
+  - queryToken: []
+
 paths:
   /health:
     get:
       summary: Health check
-      description: Returns "OK" if the server is running
+      description: Returns "OK" if the server is running. No authentication required.
       tags:
         - health
+      security: []
       responses:
         '200':
           description: Server is healthy
@@ -59,29 +90,36 @@ paths:
 
   /api/items:
     get:
-      summary: Get all items
-      description: Returns all items across all lists
+      summary: Get items in the token's list
+      description: |
+        Returns all items belonging to the list the capability token grants access to.
+        Items in other lists are never returned. Works with `read` or `write` tokens.
       tags:
         - items
       responses:
         '200':
-          description: List of all items
+          description: Items in the token's list
           content:
             application/json:
               schema:
                 type: array
                 items:
                   $ref: '#/components/schemas/DbItem'
+        '403':
+          $ref: '#/components/responses/Forbidden'
         '500':
           $ref: '#/components/responses/DatabaseError'
 
     post:
-      summary: Create a new item
+      summary: Create a new item in the token's list
       description: |
-        Creates a new item in the default list. Idempotent - generates new ID on server.
+        Creates a new item in the list the capability token grants access to. Requires a
+        `write` token; a `read` token yields 403. The server generates the item ID and
+        assigns `position = max(existing positions) + 1.0`. The resulting `ItemAdd`
+        mutation is logged and broadcast to WebSocket clients subscribed to that list.
 
-        **Note**: This endpoint creates the item with a server-generated position.
-        For full control over item properties, use the `/api/sync` endpoint with an `ItemAdd` mutation.
+        For full control over item properties (client-generated ID, explicit position),
+        use `/api/sync` with an `ItemAdd` mutation instead.
       tags:
         - items
       requestBody:
@@ -97,6 +135,8 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/DbItem'
+        '403':
+          $ref: '#/components/responses/Forbidden'
         '500':
           $ref: '#/components/responses/DatabaseError'
 
@@ -104,8 +144,14 @@ paths:
     post:
       summary: Update an item
       description: |
-        Updates one or more fields of an existing item. All fields are optional.
-        Updates are applied via the unified mutation system and broadcasted to all clients.
+        Updates one or more fields of an existing item. All fields are optional; only
+        provided fields (that actually change the value) produce mutations.
+
+        Requires a `write` token. Returns 404 if the item does not exist, and 403 if the
+        item belongs to a list other than the one the token grants access to.
+        Each changed field becomes a mutation (`ItemUpdateTitle`, `ItemSetComplete`,
+        `ItemUpdatePosition`) that is logged and broadcast to WebSocket clients
+        subscribed to the item's list.
       tags:
         - items
       parameters:
@@ -129,6 +175,8 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/DbItem'
+        '403':
+          $ref: '#/components/responses/Forbidden'
         '404':
           $ref: '#/components/responses/NotFound'
         '500':
@@ -137,7 +185,10 @@ paths:
     delete:
       summary: Delete an item
       description: |
-        Deletes an item by ID. The deletion is broadcasted to all connected clients via WebSocket.
+        Deletes an item by ID. Requires a `write` token. Returns 404 if the item does not
+        exist, and 403 if the item belongs to a list other than the one the token grants
+        access to. The resulting `ItemDelete` mutation is logged and broadcast to WebSocket
+        clients subscribed to the item's list.
       tags:
         - items
       parameters:
@@ -151,6 +202,8 @@ paths:
       responses:
         '204':
           description: Item deleted successfully (no content)
+        '403':
+          $ref: '#/components/responses/Forbidden'
         '404':
           $ref: '#/components/responses/NotFound'
         '500':
@@ -158,29 +211,41 @@ paths:
 
   /api/lists:
     get:
-      summary: Get all lists
-      description: Returns all lists ordered by position
+      summary: Get the token's list
+      description: |
+        Returns a one-element array containing the list the capability token grants
+        access to. Returns an empty array if that list row no longer exists. Works with
+        `read` or `write` tokens. There is no way to enumerate all lists.
       tags:
         - lists
       responses:
         '200':
-          description: List of all lists
+          description: Zero or one list
           content:
             application/json:
               schema:
                 type: array
+                maxItems: 1
                 items:
                   $ref: '#/components/schemas/DbList'
+        '403':
+          $ref: '#/components/responses/Forbidden'
         '500':
           $ref: '#/components/responses/DatabaseError'
 
     post:
-      summary: Create a new list
+      summary: Create a new list (bootstrap, unauthenticated)
       description: |
-        Creates a new list with the specified properties. Idempotent - if a list with
-        the given ID already exists, returns the existing list.
+        Creates a new list with a client-generated ID. **No capability token is required**;
+        this is the only unauthenticated write in the API and is the bootstrap step for a
+        brand-new list. After creating a list, mint its first token with
+        `POST /api/lists/{list_id}/tokens`.
+
+        Idempotent on `id`: if a list with the given ID already exists, the existing list
+        is returned unchanged. The server sets `created_at` and `updated_at`.
       tags:
         - lists
+      security: []
       requestBody:
         required: true
         content:
@@ -202,19 +267,32 @@ paths:
       summary: Sync mutations
       description: |
         Bidirectional mutation sync endpoint. Clients send their pending mutations and
-        receive mutations from the server since the last sync timestamp.
+        receive the server's mutation log for their list since the last sync timestamp.
+
+        **Requires a `write` token, even for a pull-only sync with an empty `mutations`
+        array.** A `read` token yields 403.
 
         **Flow:**
-        1. Client sends pending mutations + last_sync_timestamp
-        2. Server applies client mutations (with dependency ordering)
-        3. Server returns all mutations since last_sync_timestamp
-        4. Client applies server mutations to local state
-
-        **Features:**
-        - Automatic dependency ordering (lists before items)
-        - Idempotent mutation application
-        - Foreign key validation
-        - Conflict resolution via Last-Write-Wins (timestamps)
+        1. Client dependency-orders its pending mutations (`Mutation::sort_by_dependency`:
+           ListAdd, ListUpdate*, ItemAdd, ItemUpdate*, deletes) and sends them together with
+           `last_sync_timestamp` and `device_id`.
+        2. Server checks that **every** mutation's `list_id()` equals the token's list. If
+           a mutation targets another list the request is rejected with 403
+           `Mutation targets list <X> but token grants access to <Y>`.
+        3. Server applies the mutations **in the order received** (no server-side
+           reordering). The list check and the apply happen per mutation in one pass, so
+           mutations earlier in the array than a rejected one have already been applied and
+           logged. Each applied mutation is logged to the mutation table with the request's
+           `device_id` and broadcast to WebSocket clients subscribed to the list. If a
+           mutation fails to apply (e.g. foreign-key violation, resurrecting a tombstoned
+           list) the request stops and returns 400 with the error text; mutations applied
+           before the failure remain applied.
+        4. Server returns every logged mutation for the token's list with
+           `timestamp > last_sync_timestamp` (or all of them when `last_sync_timestamp` is
+           null), ordered by timestamp. **The caller's own mutations are not excluded**;
+           `device_id` is recorded for audit only. Because mutations are idempotent,
+           re-applying them is harmless.
+        5. Client applies the returned mutations with last-write-wins on `updated_at`.
       tags:
         - sync
       requestBody:
@@ -231,21 +309,21 @@ paths:
                   last_sync_timestamp: null
                   device_id: "frontend-abc123"
               offlineSync:
-                summary: Offline sync (with pending mutations)
+                summary: Offline sync (with pending mutations, externally tagged)
                 value:
                   mutations:
-                    - type: ItemAdd
-                      item:
+                    - ItemAdd:
                         id: "550e8400-e29b-41d4-a716-446655440000"
                         list_id: "660e8400-e29b-41d4-a716-446655440000"
                         title: "Buy milk"
                         completed: false
                         position: 1.0
                         updated_at: 1703001600000
-                    - type: ItemUpdateTitle
-                      id: "550e8400-e29b-41d4-a716-446655440000"
-                      title: "Buy organic milk"
-                      updated_at: 1703001601000
+                    - ItemUpdateTitle:
+                        id: "550e8400-e29b-41d4-a716-446655440000"
+                        list_id: "660e8400-e29b-41d4-a716-446655440000"
+                        title: "Buy organic milk"
+                        updated_at: 1703001601000
                   last_sync_timestamp: 1703001500000
                   device_id: "frontend-abc123"
       responses:
@@ -260,11 +338,38 @@ paths:
                   summary: Sync response with server mutations
                   value:
                     mutations:
-                      - type: ItemSetComplete
-                        id: "550e8400-e29b-41d4-a716-446655440000"
-                        completed: true
-                        updated_at: 1703001700000
+                      - ItemSetComplete:
+                          id: "550e8400-e29b-41d4-a716-446655440000"
+                          list_id: "660e8400-e29b-41d4-a716-446655440000"
+                          completed: true
+                          updated_at: 1703001700000
+                      - ListUpdateName:
+                          id: "660e8400-e29b-41d4-a716-446655440000"
+                          name: "Groceries (shared)"
+                          updated_at: 1703001650000
                     timestamp: 1703001700000
+        '400':
+          description: A mutation failed to apply (e.g. foreign-key violation or tombstoned list)
+          content:
+            text/plain:
+              schema:
+                type: string
+                example: "FOREIGN KEY constraint failed"
+        '403':
+          description: |
+            Missing/invalid token, a `read` token, or a mutation targeting a list other
+            than the token's list.
+          content:
+            text/plain:
+              schema:
+                type: string
+              examples:
+                invalidToken:
+                  value: "Invalid, expired, or revoked capability token"
+                readOnly:
+                  value: "Insufficient permissions for this operation"
+                listMismatch:
+                  value: "Mutation targets list 770e8400-e29b-41d4-a716-446655440000 but token grants access to 660e8400-e29b-41d4-a716-446655440000"
         '500':
           $ref: '#/components/responses/DatabaseError'
 
@@ -272,11 +377,16 @@ paths:
     post:
       summary: Create a capability token (bootstrap)
       description: |
-        Creates the first capability token for a list (bootstrap flow).
-        No authentication required when no tokens exist yet.
-        Once a token exists, use `/api/lists/{list_id}/tokens/authorized` instead.
+        Creates the **first** capability token for a list. No authentication is required,
+        but this works only while the list has zero tokens. Once any token exists the
+        endpoint returns 400 `Tokens already exist. Use authenticated endpoint with write
+        permission.` and you must use `/api/lists/{list_id}/tokens/authorized` instead.
+
+        Returns 404 if the list does not exist, and 400 `Invalid permission` if
+        `permission` is not `read` or `write`.
       tags:
         - tokens
+      security: []
       parameters:
         - name: list_id
           in: path
@@ -299,11 +409,12 @@ paths:
               schema:
                 $ref: '#/components/schemas/CreateTokenResponse'
         '400':
-          description: Tokens already exist — use the authenticated endpoint
+          description: Tokens already exist for this list, or the permission string is invalid
           content:
             text/plain:
               schema:
                 type: string
+                example: "Tokens already exist. Use authenticated endpoint with write permission."
         '404':
           $ref: '#/components/responses/NotFound'
         '500':
@@ -313,10 +424,13 @@ paths:
     post:
       summary: Create a capability token (authenticated)
       description: |
-        Creates an additional capability token for a list.
-        Requires an existing write token passed as a `token` query parameter.
+        Creates an additional capability token for a list. Requires an existing **write**
+        token for that same list, passed as the `token` query parameter (this endpoint does
+        not read the `Authorization` header). Returns 403 if the token is invalid, grants
+        access to a different list, or is read-only.
       tags:
         - tokens
+      security: []
       parameters:
         - name: list_id
           in: path
@@ -330,7 +444,7 @@ paths:
           required: true
           schema:
             type: string
-          description: Existing write capability token
+          description: Existing write capability token for this list
       requestBody:
         required: true
         content:
@@ -344,37 +458,39 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/CreateTokenResponse'
-        '401':
-          description: Invalid or missing token
         '403':
-          description: Token lacks write permission
-        '404':
-          $ref: '#/components/responses/NotFound'
+          $ref: '#/components/responses/Forbidden'
         '500':
-          $ref: '#/components/responses/DatabaseError'
+          description: Internal error (including an invalid `permission` value in the body)
+          content:
+            text/plain:
+              schema:
+                type: string
+                example: Internal server error
 
   /api/tokens/revoke:
     delete:
       summary: Revoke a capability token
       description: |
-        Revokes (deletes) a capability token. Requires a valid write token.
-        Useful for "sign out" or security key rotation.
+        Revokes the capability token passed in the `token` query parameter (self-revocation,
+        useful for "sign out" or key rotation). The token being revoked must itself be a
+        valid **write** token; a read-only token cannot be revoked through this endpoint
+        and yields 403. Revocation is immediate and permanent.
       tags:
         - tokens
+      security: []
       parameters:
         - name: token
           in: query
           required: true
           schema:
             type: string
-          description: Token to revoke (must have write permission)
+          description: Token to revoke (must be a valid write token)
       responses:
         '204':
           description: Token revoked successfully
-        '401':
-          description: Invalid or missing token
         '403':
-          description: Token lacks write permission
+          $ref: '#/components/responses/Forbidden'
         '500':
           $ref: '#/components/responses/DatabaseError'
 
@@ -382,10 +498,13 @@ paths:
     get:
       summary: Get token information
       description: |
-        Returns metadata about a capability token without consuming it.
-        Useful for share link previews (showing which list a token grants access to).
+        Returns metadata about the capability token passed in the `token` query parameter
+        (which list it grants access to, permission level, timestamps). Useful for share
+        link previews. Works with `read` or `write` tokens. Returns 403 if the token is
+        invalid, expired, revoked, or its list no longer exists.
       tags:
         - tokens
+      security: []
       parameters:
         - name: token
           in: query
@@ -400,8 +519,8 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/TokenInfoResponse'
-        '401':
-          description: Invalid or missing token
+        '403':
+          $ref: '#/components/responses/Forbidden'
         '500':
           $ref: '#/components/responses/DatabaseError'
 
@@ -409,42 +528,75 @@ paths:
     get:
       summary: WebSocket connection
       description: |
-        WebSocket endpoint for real-time mutation synchronization.
+        WebSocket endpoint for real-time mutation synchronization. Authentication happens
+        **in-band after the upgrade** (not via header or query parameter), so the HTTP
+        upgrade itself carries no security requirement.
 
-        **Protocol:**
-        - Client connects via WebSocket upgrade
-        - Server broadcasts all mutations to all connected clients
-        - Client can send mutations for real-time sync
-        - Ping/Pong for connection health
+        **Auth handshake (required unless `BOOTSTRAP_AUTH=off`):**
+        1. Client performs the WebSocket upgrade.
+        2. Within **5 seconds** the client must send a text frame
+           `{"type":"Auth","tokens":["<raw token>", ...]}` containing one or more raw
+           (un-hashed) capability tokens. Other frames received during this window are
+           ignored. If no `Auth` frame arrives in time, or the client closes, the server
+           closes the socket.
+        3. The server verifies each token. Invalid, expired, or revoked tokens are silently
+           skipped (logged server-side). The set of `list_id`s from the valid tokens becomes
+           the connection's subscription set.
+        4. The server replies `{"type":"AuthAck","subscribed_lists":["<uuid>", ...]}`. The
+           array may be empty if no token was valid; the connection stays open but will
+           receive and accept nothing.
+        5. From then on the server forwards only broadcasts whose `list_id` is in the
+           subscription set, and accepts only inbound `UnifiedMutation` frames whose
+           mutation `list_id()` is in the set. Mutations for other lists are ignored with a
+           server-side warning (no error is sent to the client). Both `read` and `write`
+           tokens subscribe to broadcasts; the WebSocket path does not currently
+           distinguish read from write for inbound mutations.
 
-        **Message Types:**
-        - `UnifiedMutation`: Mutation with metadata (timestamp, device_id, sequence)
-        - `ResyncRequired`: Server broadcast buffer overflowed; client must HTTP sync
-        - `Ping`: Connection health check
-        - `Pong`: Response to ping
+        **Message Types** (internally tagged via `type`):
+        - `Auth` (client -> server): raw capability tokens
+        - `AuthAck` (server -> client): list IDs this connection is subscribed to
+        - `UnifiedMutation` (bidirectional): mutation with metadata (timestamp, device_id, sequence)
+        - `ResyncRequired` (server -> client): broadcast buffer overflowed; client must HTTP sync
+        - `Ping` (client -> server) / `Pong` (server -> client): connection health
 
-        **Connection Flow:**
-        1. Client: WebSocket upgrade request
-        2. Server: Upgrade accepted
-        3. Client ↔ Server: Bidirectional mutation messages
-        4. Server → All Clients: Broadcast mutations
+        **Inbound mutation handling:**
+        An accepted `UnifiedMutation` is applied to the database (idempotently, with
+        tombstone checks and cascade deletes), logged, and broadcast to all other
+        subscribers of that list. Failures are logged server-side and not reported to the
+        sending client.
 
         **Overflow handling:**
-        If the server's broadcast buffer overflows, affected clients receive
-        `ResyncRequired { missed }` and must call `POST /api/sync` to recover.
-        The WS connection stays alive after this event.
+        If the server's broadcast buffer (1000 messages) overflows for a slow client, that
+        client receives `ResyncRequired { missed }` and must call `POST /api/sync` to
+        recover. The WebSocket connection stays alive after this event.
 
         **Note:** This is a WebSocket endpoint, not a standard HTTP endpoint.
         Use WebSocket client libraries to connect.
       tags:
         - sync
+      security: []
       responses:
         '101':
-          description: WebSocket connection established
+          description: WebSocket connection established (the Auth handshake follows)
         '400':
           description: Invalid WebSocket upgrade request
 
 components:
+  securitySchemes:
+    bearerToken:
+      type: http
+      scheme: bearer
+      description: |
+        Capability token passed as `Authorization: Bearer <token>`. Preferred over the
+        query parameter. The token grants `read` or `write` access to exactly one list.
+    queryToken:
+      type: apiKey
+      in: query
+      name: token
+      description: |
+        Capability token passed as the `token` query parameter. Used as a fallback when no
+        `Authorization` header is present.
+
   schemas:
     DbItem:
       type: object
@@ -461,7 +613,7 @@ components:
         id:
           type: string
           format: uuid
-          description: Item unique identifier (UUIDv4)
+          description: Item unique identifier
         list_id:
           type: string
           format: uuid
@@ -504,7 +656,7 @@ components:
         id:
           type: string
           format: uuid
-          description: List unique identifier (UUIDv4)
+          description: List unique identifier
         name:
           type: string
           description: List name
@@ -531,7 +683,7 @@ components:
 
     CreateItemRequest:
       type: object
-      description: Request to create a new item
+      description: Request to create a new item in the token's list
       required:
         - title
       properties:
@@ -560,7 +712,7 @@ components:
 
     CreateListRequest:
       type: object
-      description: Request to create a new list
+      description: Request to create a new list (unauthenticated bootstrap)
       required:
         - id
         - name
@@ -594,19 +746,26 @@ components:
       properties:
         mutations:
           type: array
-          description: Pending mutations from client
+          description: |
+            Pending mutations from the client, already dependency-ordered by the client.
+            Every mutation must target the token's list.
           items:
             $ref: '#/components/schemas/Mutation'
         last_sync_timestamp:
           type: integer
           format: int64
           nullable: true
-          description: Timestamp of last successful sync (null for initial sync)
+          description: |
+            Timestamp of last successful sync (milliseconds since Unix epoch). The server
+            returns mutations with `timestamp > last_sync_timestamp`. Null or absent means
+            "return everything" (initial sync).
           example: 1703001600000
         device_id:
           type: string
           nullable: true
-          description: Client device identifier (for avoiding echo)
+          description: |
+            Client device identifier, recorded in the mutation audit log. It does **not**
+            suppress echo: the caller's own mutations are included in the response.
           example: frontend-abc123
 
     SyncResponse:
@@ -618,35 +777,50 @@ components:
       properties:
         mutations:
           type: array
-          description: Mutations from server since last_sync_timestamp
+          description: |
+            All logged mutations for the token's list with `timestamp > last_sync_timestamp`,
+            in timestamp order (including any the caller just sent).
           items:
             $ref: '#/components/schemas/Mutation'
         timestamp:
           type: integer
           format: int64
-          description: Server timestamp for next sync
+          description: Server timestamp to use as `last_sync_timestamp` on the next sync
           example: 1703001700000
 
     Mutation:
       description: |
         Unified mutation enum for both lists and items. All mutations are idempotent.
 
-        **Mutation Types:**
-        - **List mutations**: ListAdd, ListUpdateName, ListUpdatePosition, ListDelete
-        - **Item mutations**: ItemAdd, ItemUpdateTitle, ItemSetComplete, ItemUpdatePosition, ItemDelete
+        **Wire format (serde external tagging):** each mutation is a JSON object with exactly
+        one key, named after the variant, whose value is the variant's payload. There is no
+        `type` property. Examples:
+
+        - `{"ListAdd": {"id": "...", "name": "Groceries", "created_at": 1703001600000, "updated_at": 1703001600000, "position": 1.0, "is_default": false}}`
+        - `{"ListUpdateName": {"id": "...", "name": "New", "updated_at": 1703001700000}}`
+        - `{"ListUpdatePosition": {"id": "...", "position": 1.5, "updated_at": 1703001700000}}`
+        - `{"ListDelete": "..."}` (payload is a bare UUID string)
+        - `{"ItemAdd": {"id": "...", "list_id": "...", "title": "Milk", "completed": false, "position": 1.0, "updated_at": 1703001600000}}`
+        - `{"ItemUpdateTitle": {"id": "...", "list_id": "...", "title": "Oat milk", "updated_at": 1703001700000}}`
+        - `{"ItemSetComplete": {"id": "...", "list_id": "...", "completed": true, "updated_at": 1703001700000}}`
+        - `{"ItemUpdatePosition": {"id": "...", "list_id": "...", "position": 2.5, "updated_at": 1703001700000}}`
+        - `{"ItemDelete": {"id": "...", "list_id": "..."}}`
+
+        Every item mutation carries `list_id` so the server can authorize and route it
+        without a database lookup. For list mutations, `list_id()` is the list's own `id`.
 
         **Idempotency:**
-        - `Add` mutations check if entity exists before adding
+        - `Add` mutations check if the entity exists before adding
         - `Update` mutations set absolute state (not relative)
-        - `Delete` mutations are no-ops if entity doesn't exist
+        - `Delete` mutations are no-ops if the entity doesn't exist
 
-        **Dependency Ordering:**
-        Mutations are automatically sorted to ensure correct application order:
-        1. List additions (creates lists)
-        2. List updates (after lists exist)
-        3. Item additions (after parent list exists)
-        4. Item updates (after items exist)
-        5. Deletions (cleanup operations)
+        **Dependency Ordering** (performed by the client via `Mutation::sort_by_dependency`
+        before sending; the server applies mutations in the order received):
+        1. ListAdd
+        2. ListUpdateName, ListUpdatePosition
+        3. ItemAdd
+        4. ItemUpdateTitle, ItemSetComplete, ItemUpdatePosition
+        5. ItemDelete, then ListDelete
       oneOf:
         - $ref: '#/components/schemas/ListAdd'
         - $ref: '#/components/schemas/ListUpdateName'
@@ -657,197 +831,262 @@ components:
         - $ref: '#/components/schemas/ItemSetComplete'
         - $ref: '#/components/schemas/ItemUpdatePosition'
         - $ref: '#/components/schemas/ItemDelete'
-      discriminator:
-        propertyName: type
-        mapping:
-          ListAdd: '#/components/schemas/ListAdd'
-          ListUpdateName: '#/components/schemas/ListUpdateName'
-          ListUpdatePosition: '#/components/schemas/ListUpdatePosition'
-          ListDelete: '#/components/schemas/ListDelete'
-          ItemAdd: '#/components/schemas/ItemAdd'
-          ItemUpdateTitle: '#/components/schemas/ItemUpdateTitle'
-          ItemSetComplete: '#/components/schemas/ItemSetComplete'
-          ItemUpdatePosition: '#/components/schemas/ItemUpdatePosition'
-          ItemDelete: '#/components/schemas/ItemDelete'
 
     ListAdd:
       type: object
-      description: Add a new list
+      description: Add a new list. Externally tagged; the payload is a full `List`.
       required:
-        - type
-        - list
+        - ListAdd
+      additionalProperties: false
       properties:
-        type:
-          type: string
-          enum: [ListAdd]
-        list:
+        ListAdd:
           $ref: '#/components/schemas/List'
+      example:
+        ListAdd:
+          id: "660e8400-e29b-41d4-a716-446655440000"
+          name: "Groceries"
+          created_at: 1703001600000
+          updated_at: 1703001600000
+          position: 1.0
+          is_default: false
 
     ListUpdateName:
       type: object
       description: Update list name
       required:
-        - type
-        - id
-        - name
-        - updated_at
+        - ListUpdateName
+      additionalProperties: false
       properties:
-        type:
-          type: string
-          enum: [ListUpdateName]
-        id:
-          type: string
-          format: uuid
-        name:
-          type: string
-          example: Updated List Name
-        updated_at:
-          type: integer
-          format: int64
-          description: Timestamp for LWW conflict resolution (milliseconds since Unix epoch)
-          example: 1703001700000
+        ListUpdateName:
+          type: object
+          required:
+            - id
+            - name
+            - updated_at
+          properties:
+            id:
+              type: string
+              format: uuid
+            name:
+              type: string
+              example: Updated List Name
+            updated_at:
+              type: integer
+              format: int64
+              description: Timestamp for LWW conflict resolution (milliseconds since Unix epoch)
+              example: 1703001700000
+      example:
+        ListUpdateName:
+          id: "660e8400-e29b-41d4-a716-446655440000"
+          name: "New"
+          updated_at: 1703001700000
 
     ListUpdatePosition:
       type: object
       description: Update list position (for reordering)
       required:
-        - type
-        - id
-        - position
-        - updated_at
+        - ListUpdatePosition
+      additionalProperties: false
       properties:
-        type:
-          type: string
-          enum: [ListUpdatePosition]
-        id:
-          type: string
-          format: uuid
-        position:
-          type: number
-          format: double
-          example: 1.5
-        updated_at:
-          type: integer
-          format: int64
-          description: Timestamp for LWW conflict resolution (milliseconds since Unix epoch)
-          example: 1703001700000
+        ListUpdatePosition:
+          type: object
+          required:
+            - id
+            - position
+            - updated_at
+          properties:
+            id:
+              type: string
+              format: uuid
+            position:
+              type: number
+              format: double
+              example: 1.5
+            updated_at:
+              type: integer
+              format: int64
+              description: Timestamp for LWW conflict resolution (milliseconds since Unix epoch)
+              example: 1703001700000
+      example:
+        ListUpdatePosition:
+          id: "660e8400-e29b-41d4-a716-446655440000"
+          position: 1.5
+          updated_at: 1703001700000
 
     ListDelete:
       type: object
-      description: Delete a list (cascade deletes all items)
+      description: |
+        Delete a list (cascade deletes all its items and writes a tombstone so the list
+        cannot be resurrected by a later `ListAdd`). Newtype variant: the payload is a bare
+        UUID string, not an object.
       required:
-        - type
-        - id
+        - ListDelete
+      additionalProperties: false
       properties:
-        type:
-          type: string
-          enum: [ListDelete]
-        id:
+        ListDelete:
           type: string
           format: uuid
+          description: ID of the list to delete
+      example:
+        ListDelete: "660e8400-e29b-41d4-a716-446655440000"
 
     ItemAdd:
       type: object
-      description: Add a new item
+      description: Add a new item. Externally tagged; the payload is a full `Item`.
       required:
-        - type
-        - item
+        - ItemAdd
+      additionalProperties: false
       properties:
-        type:
-          type: string
-          enum: [ItemAdd]
-        item:
+        ItemAdd:
           $ref: '#/components/schemas/Item'
+      example:
+        ItemAdd:
+          id: "550e8400-e29b-41d4-a716-446655440000"
+          list_id: "660e8400-e29b-41d4-a716-446655440000"
+          title: "Milk"
+          completed: false
+          position: 1.0
+          updated_at: 1703001600000
 
     ItemUpdateTitle:
       type: object
       description: Update item title
       required:
-        - type
-        - id
-        - title
-        - updated_at
+        - ItemUpdateTitle
+      additionalProperties: false
       properties:
-        type:
-          type: string
-          enum: [ItemUpdateTitle]
-        id:
-          type: string
-          format: uuid
-        title:
-          type: string
-          example: Updated item title
-        updated_at:
-          type: integer
-          format: int64
-          description: Timestamp for LWW conflict resolution (milliseconds since Unix epoch)
-          example: 1703001700000
+        ItemUpdateTitle:
+          type: object
+          required:
+            - id
+            - list_id
+            - title
+            - updated_at
+          properties:
+            id:
+              type: string
+              format: uuid
+            list_id:
+              type: string
+              format: uuid
+              description: Parent list ID (used for authorization and broadcast routing)
+            title:
+              type: string
+              example: Updated item title
+            updated_at:
+              type: integer
+              format: int64
+              description: Timestamp for LWW conflict resolution (milliseconds since Unix epoch)
+              example: 1703001700000
+      example:
+        ItemUpdateTitle:
+          id: "550e8400-e29b-41d4-a716-446655440000"
+          list_id: "660e8400-e29b-41d4-a716-446655440000"
+          title: "Oat milk"
+          updated_at: 1703001700000
 
     ItemSetComplete:
       type: object
-      description: Set item completion status
+      description: Set item completion status (absolute, not a toggle)
       required:
-        - type
-        - id
-        - completed
-        - updated_at
+        - ItemSetComplete
+      additionalProperties: false
       properties:
-        type:
-          type: string
-          enum: [ItemSetComplete]
-        id:
-          type: string
-          format: uuid
-        completed:
-          type: boolean
-        updated_at:
-          type: integer
-          format: int64
-          description: Timestamp for LWW conflict resolution (milliseconds since Unix epoch)
-          example: 1703001700000
+        ItemSetComplete:
+          type: object
+          required:
+            - id
+            - list_id
+            - completed
+            - updated_at
+          properties:
+            id:
+              type: string
+              format: uuid
+            list_id:
+              type: string
+              format: uuid
+              description: Parent list ID (used for authorization and broadcast routing)
+            completed:
+              type: boolean
+            updated_at:
+              type: integer
+              format: int64
+              description: Timestamp for LWW conflict resolution (milliseconds since Unix epoch)
+              example: 1703001700000
+      example:
+        ItemSetComplete:
+          id: "550e8400-e29b-41d4-a716-446655440000"
+          list_id: "660e8400-e29b-41d4-a716-446655440000"
+          completed: true
+          updated_at: 1703001700000
 
     ItemUpdatePosition:
       type: object
       description: Update item position (for reordering)
       required:
-        - type
-        - id
-        - position
-        - updated_at
+        - ItemUpdatePosition
+      additionalProperties: false
       properties:
-        type:
-          type: string
-          enum: [ItemUpdatePosition]
-        id:
-          type: string
-          format: uuid
-        position:
-          type: number
-          format: double
-          example: 2.5
-        updated_at:
-          type: integer
-          format: int64
-          description: Timestamp for LWW conflict resolution (milliseconds since Unix epoch)
-          example: 1703001700000
+        ItemUpdatePosition:
+          type: object
+          required:
+            - id
+            - list_id
+            - position
+            - updated_at
+          properties:
+            id:
+              type: string
+              format: uuid
+            list_id:
+              type: string
+              format: uuid
+              description: Parent list ID (used for authorization and broadcast routing)
+            position:
+              type: number
+              format: double
+              example: 2.5
+            updated_at:
+              type: integer
+              format: int64
+              description: Timestamp for LWW conflict resolution (milliseconds since Unix epoch)
+              example: 1703001700000
+      example:
+        ItemUpdatePosition:
+          id: "550e8400-e29b-41d4-a716-446655440000"
+          list_id: "660e8400-e29b-41d4-a716-446655440000"
+          position: 2.5
+          updated_at: 1703001700000
 
     ItemDelete:
       type: object
       description: Delete an item
       required:
-        - type
-        - id
+        - ItemDelete
+      additionalProperties: false
       properties:
-        type:
-          type: string
-          enum: [ItemDelete]
-        id:
-          type: string
-          format: uuid
+        ItemDelete:
+          type: object
+          required:
+            - id
+            - list_id
+          properties:
+            id:
+              type: string
+              format: uuid
+            list_id:
+              type: string
+              format: uuid
+              description: Parent list ID (used for authorization and broadcast routing)
+      example:
+        ItemDelete:
+          id: "550e8400-e29b-41d4-a716-446655440000"
+          list_id: "660e8400-e29b-41d4-a716-446655440000"
 
     List:
       type: object
-      description: List entity (without database timestamps)
+      description: List entity as carried in mutations
       required:
         - id
         - name
@@ -880,7 +1119,7 @@ components:
 
     Item:
       type: object
-      description: Item entity (without database created_at)
+      description: Item entity as carried in mutations (no `created_at`)
       required:
         - id
         - list_id
@@ -913,8 +1152,12 @@ components:
           example: 1703001600000
 
     WsMessage:
-      description: WebSocket message types
+      description: |
+        WebSocket message types. Internally tagged via the `type` property
+        (`#[serde(tag = "type")]`).
       oneOf:
+        - $ref: '#/components/schemas/WsAuth'
+        - $ref: '#/components/schemas/WsAuthAck'
         - $ref: '#/components/schemas/WsUnifiedMutation'
         - $ref: '#/components/schemas/WsResyncRequired'
         - $ref: '#/components/schemas/WsPing'
@@ -922,14 +1165,63 @@ components:
       discriminator:
         propertyName: type
         mapping:
+          Auth: '#/components/schemas/WsAuth'
+          AuthAck: '#/components/schemas/WsAuthAck'
           UnifiedMutation: '#/components/schemas/WsUnifiedMutation'
           ResyncRequired: '#/components/schemas/WsResyncRequired'
           Ping: '#/components/schemas/WsPing'
           Pong: '#/components/schemas/WsPong'
 
+    WsAuth:
+      type: object
+      description: |
+        Client -> server. Must be the first message after the WebSocket upgrade, within the
+        5-second auth window. Carries one or more raw (un-hashed) capability tokens; the
+        server subscribes the connection to the list of each valid token.
+      required:
+        - type
+        - tokens
+      properties:
+        type:
+          type: string
+          enum: [Auth]
+        tokens:
+          type: array
+          description: Raw capability tokens (one per list the client wants to sync)
+          items:
+            type: string
+      example:
+        type: Auth
+        tokens: ["Zm9vYmFyYmF6cXV4MTIzNDU2"]
+
+    WsAuthAck:
+      type: object
+      description: |
+        Server -> client, in response to `Auth`. Lists the list IDs this connection is now
+        subscribed to (the lists of the tokens that verified successfully). May be empty
+        if no token was valid.
+      required:
+        - type
+        - subscribed_lists
+      properties:
+        type:
+          type: string
+          enum: [AuthAck]
+        subscribed_lists:
+          type: array
+          items:
+            type: string
+            format: uuid
+      example:
+        type: AuthAck
+        subscribed_lists: ["660e8400-e29b-41d4-a716-446655440000"]
+
     WsUnifiedMutation:
       type: object
-      description: Mutation with metadata for WebSocket broadcast
+      description: |
+        Mutation with metadata. Bidirectional: clients send it to apply a mutation; the
+        server sends it to broadcast mutations for subscribed lists. Inbound mutations whose
+        `list_id()` is not in the connection's subscribed set are ignored.
       required:
         - type
         - mutation
@@ -945,17 +1237,30 @@ components:
         timestamp:
           type: integer
           format: int64
-          description: Server timestamp when mutation was applied
+          description: Timestamp (milliseconds since Unix epoch) when the mutation was created/applied
           example: 1703001600000
         device_id:
           type: string
-          description: Device that originated the mutation
+          description: Device that originated the mutation (`server` on server-originated broadcasts)
           example: frontend-abc123
         sequence_number:
           type: integer
           format: int64
-          description: Monotonically increasing sequence number
+          description: Per-device sequence number for ordering within a batch
           example: 42
+      example:
+        type: UnifiedMutation
+        mutation:
+          ItemAdd:
+            id: "550e8400-e29b-41d4-a716-446655440000"
+            list_id: "660e8400-e29b-41d4-a716-446655440000"
+            title: "Milk"
+            completed: false
+            position: 1.0
+            updated_at: 1703001600000
+        timestamp: 1703001600000
+        device_id: frontend-abc123
+        sequence_number: 42
 
     WsResyncRequired:
       type: object
@@ -978,7 +1283,7 @@ components:
 
     WsPing:
       type: object
-      description: Connection health check
+      description: Connection health check (client -> server)
       required:
         - type
       properties:
@@ -988,7 +1293,7 @@ components:
 
     WsPong:
       type: object
-      description: Response to ping
+      description: Response to ping (server -> client)
       required:
         - type
       properties:
@@ -1005,7 +1310,7 @@ components:
         permission:
           type: string
           enum: [read, write]
-          description: Access level granted by the token
+          description: Access level granted by the token (case-insensitive)
         expires_at:
           type: integer
           format: int64
@@ -1020,7 +1325,7 @@ components:
 
     CreateTokenResponse:
       type: object
-      description: Newly created capability token
+      description: Newly created capability token. The raw token is returned only once; the server stores a SHA-256 hash.
       required:
         - token
         - list_id
@@ -1029,7 +1334,7 @@ components:
       properties:
         token:
           type: string
-          description: Opaque capability token string
+          description: Opaque capability token string (base64url, 128 bits)
         list_id:
           type: string
           format: uuid
@@ -1078,7 +1383,7 @@ components:
 
     Error:
       type: object
-      description: Error response
+      description: Error response (reserved; the server currently returns plain-text error bodies)
       required:
         - message
       properties:
@@ -1099,6 +1404,23 @@ components:
             type: string
             example: Not found
 
+    Forbidden:
+      description: |
+        Capability token missing, invalid, expired, or revoked; or the token lacks the
+        required permission (e.g. a `read` token on a write operation); or the token grants
+        access to a different list than the one targeted.
+      content:
+        text/plain:
+          schema:
+            type: string
+          examples:
+            invalidToken:
+              value: "Invalid, expired, or revoked capability token"
+            insufficientPermission:
+              value: "Insufficient permissions for this operation"
+            wrongList:
+              value: "This token does not grant access to this item"
+
     DatabaseError:
       description: Database error
       content:
@@ -1106,7 +1428,3 @@ components:
           schema:
             type: string
             example: Database error
-
-  securitySchemes: {}
-
-security: []
