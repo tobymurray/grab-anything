@@ -69,28 +69,26 @@ impl From<AuthError> for ApiError {
     }
 }
 
-/// GET /api/items - Get all items accessible to the token's list
-///
-/// With `BOOTSTRAP_AUTH=off` there is no token scope, so every item is returned.
+fn auth_bypassed(state: &AppState) -> bool {
+    !state.auth_required
+}
+
 pub async fn get_items(
     ExtractToken(token): ExtractToken,
     State(state): State<AppState>,
 ) -> Result<Json<Vec<DbItem>>, ApiError> {
-    if !state.auth_required {
+    if auth_bypassed(&state) {
         return Ok(Json(state.db.get_all_items().await?));
     }
     let items = state.db.get_items_for_list(token.list_id).await?;
     Ok(Json(items))
 }
 
-/// GET /api/lists - Get the single list the token grants access to
-///
-/// With `BOOTSTRAP_AUTH=off` there is no token scope, so every list is returned.
 pub async fn get_lists(
     ExtractToken(token): ExtractToken,
     State(state): State<AppState>,
 ) -> Result<Json<Vec<DbList>>, ApiError> {
-    if !state.auth_required {
+    if auth_bypassed(&state) {
         return Ok(Json(state.db.get_all_lists().await?));
     }
     match state.db.get_list(token.list_id).await? {
@@ -107,7 +105,6 @@ pub async fn create_list(
     shared::validate_text("list name", &req.name).map_err(ApiError::BadRequest)?;
     shared::validate_position("list position", req.position).map_err(ApiError::BadRequest)?;
 
-    // Check if list already exists (idempotency)
     if let Some(existing) = state.db.get_list(req.id).await? {
         tracing::debug!(list_id = %req.id, "List already exists, returning existing");
         return Ok(Json(existing));
@@ -136,15 +133,12 @@ pub async fn create_item(
 ) -> Result<Json<DbItem>, ApiError> {
     require_write(&token).map_err(ApiError::from)?;
     shared::validate_text("item title", &req.title).map_err(ApiError::BadRequest)?;
-    if !state.auth_required {
-        // Bypass mode has no list scope; the mutation-based /api/sync path is the
-        // only way to create items without a token.
+    if auth_bypassed(&state) {
         return Err(ApiError::BadRequest(
             "POST /api/items needs a list-scoped token; use /api/sync with an ItemAdd mutation".to_string(),
         ));
     }
 
-    // Get the highest position for items in token's list
     let items = state.db.get_items_for_list(token.list_id).await?;
     let max_position = items.iter().map(|i| i.position).fold(0.0, f64::max);
 
@@ -352,16 +346,14 @@ pub async fn sync_mutations(
         }
     }
 
-    // Return only the mutations for this list since the client's last sync
-    // (every list when auth is bypassed — there is no scope to filter by).
     let last_sync = req.last_sync_timestamp.unwrap_or(0);
-    let mutation_tuples = if state.auth_required {
+    let mutation_tuples = if auth_bypassed(&state) {
+        state.db.get_mutations_since_unified(last_sync).await?
+    } else {
         state
             .db
             .get_mutations_since_unified_for_list(last_sync, token.list_id)
             .await?
-    } else {
-        state.db.get_mutations_since_unified(last_sync).await?
     };
 
     let mutations: Vec<Mutation> = mutation_tuples
@@ -381,15 +373,12 @@ pub async fn sync_mutations(
     Ok(Json(SyncResponse { mutations, timestamp }))
 }
 
-/// GET /api/ws - WebSocket endpoint for real-time sync
 pub async fn websocket_handler(ws: WebSocketUpgrade, State(state): State<AppState>) -> Response {
     ws.max_message_size(crate::router::WS_MAX_MESSAGE_BYTES)
         .max_frame_size(crate::router::WS_MAX_MESSAGE_BYTES)
         .on_upgrade(|socket| handle_websocket(socket, state))
 }
 
-/// Wait for the client's first `Auth` message, verify every token, and send `AuthAck`.
-///
 /// Returns `Some(authorized_lists)` on success, or `None` if the auth window
 /// expired, the connection was closed, or the sender could not be flushed.
 async fn ws_auth_phase(
@@ -679,9 +668,6 @@ pub async fn create_list_token(
         .parse::<shared::Permission>()
         .map_err(|_| ApiError::BadRequest("Invalid permission".to_string()))?;
 
-    // Bootstrap case: create the first token without authentication. The
-    // check-and-insert is one SQL statement, so two racing requests cannot
-    // both mint a token.
     let Some(token) = create_bootstrap_token_if_none(
         state.db.pool(),
         list_id,
@@ -691,8 +677,6 @@ pub async fn create_list_token(
     )
     .await?
     else {
-        // Tokens exist - require authentication with write permission
-        // This prevents unauthorized token creation after bootstrap
         return Err(ApiError::BadRequest(
             "Tokens already exist. Use authenticated endpoint with write permission.".to_string(),
         ));
@@ -723,11 +707,9 @@ pub async fn create_list_token_authenticated(
     Query(token_query): Query<TokenQuery>,
     Json(req): Json<CreateTokenRequest>,
 ) -> Result<Json<CreateTokenResponse>, AuthError> {
-    // Verify token (Authorization header preferred, ?token= accepted)
     let presented = raw_token(&headers, &token_query)?;
     let token_info = verify_token_string(&presented, state.db.pool()).await?;
 
-    // Verify the token grants access to this list
     if token_info.list_id != list_id {
         return Err(AuthError::InvalidToken);
     }
@@ -766,23 +748,16 @@ pub async fn create_list_token_authenticated(
     }))
 }
 
-/// DELETE /api/tokens/revoke - Revoke a capability token
-///
-/// The token to revoke is passed via query parameter.
-/// This allows self-revocation (useful for "sign out" or security purposes).
 pub async fn revoke_list_token(
     State(state): State<AppState>,
     headers: HeaderMap,
     Query(token_query): Query<TokenQuery>,
 ) -> Result<StatusCode, AuthError> {
-    // Verify token (Authorization header preferred, ?token= accepted)
     let presented = raw_token(&headers, &token_query)?;
     let token_info = verify_token_string(&presented, state.db.pool()).await?;
 
-    // Require write permission to revoke tokens
     require_write(&token_info)?;
 
-    // Revoke the token
     revoke_token(state.db.pool(), &presented)
         .await
         .map_err(|_| AuthError::InternalError)?;
@@ -801,11 +776,9 @@ pub async fn get_token_info(
     headers: HeaderMap,
     Query(token_query): Query<TokenQuery>,
 ) -> Result<Json<TokenInfoResponse>, AuthError> {
-    // Verify token (Authorization header preferred, ?token= accepted)
     let presented = raw_token(&headers, &token_query)?;
     let token_info = verify_token_string(&presented, state.db.pool()).await?;
 
-    // Get list details
     let list = state
         .db
         .get_list(token_info.list_id)

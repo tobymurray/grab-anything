@@ -334,8 +334,6 @@ impl Database {
         Ok(result.is_some())
     }
 
-    /// Every item in every list. Only used when auth is bypassed
-    /// (`BOOTSTRAP_AUTH=off`); authenticated requests are list-scoped.
     pub async fn get_all_items(&self) -> Result<Vec<DbItem>> {
         let items = sqlx::query_as::<_, DbItem>(
             r#"

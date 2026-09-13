@@ -23,17 +23,13 @@ use uuid::Uuid;
 
 use crate::state::AppState;
 
-/// Query parameter struct for token extraction (used by both the extractor
-/// and the token management endpoints that accept `?token=...`).
 #[derive(Deserialize, Default)]
 pub struct TokenQuery {
     #[serde(default)]
     pub token: Option<String>,
 }
 
-/// Pull the raw token out of a request: `Authorization: Bearer …` first, then
-/// the `?token=` query parameter. Callers should prefer the header — query
-/// strings end up in logs and browser history.
+/// The bearer token from `Authorization`, else the `?token=` query value.
 pub fn raw_token(headers: &axum::http::HeaderMap, query: &TokenQuery) -> Result<String, AuthError> {
     if let Some(auth_header) = headers.get(AUTHORIZATION) {
         let header_val = auth_header.to_str().map_err(|_| AuthError::InvalidToken)?;
@@ -50,12 +46,7 @@ pub fn raw_token(headers: &axum::http::HeaderMap, query: &TokenQuery) -> Result<
         .ok_or(AuthError::InvalidToken)
 }
 
-/// Axum extractor that reads a capability token from either:
-///   - `Authorization: Bearer TOKEN` header, or
-///   - `?token=TOKEN` query parameter (fallback)
-///
-/// On success, yields the verified [`TokenInfo`]. On failure, returns a
-/// [`AuthError::InvalidToken`] rejection (HTTP 403).
+/// Yields the request's verified [`TokenInfo`].
 pub struct ExtractToken(pub TokenInfo);
 
 impl FromRequestParts<AppState> for ExtractToken {
@@ -71,7 +62,6 @@ impl FromRequestParts<AppState> for ExtractToken {
             }));
         }
 
-        // Prefer Authorization: Bearer {token}; fall back to ?token=TOKEN.
         let query = Query::<TokenQuery>::from_request_parts(parts, state)
             .await
             .map(|Query(q)| q)
@@ -230,10 +220,7 @@ pub async fn create_token(
     Ok(token)
 }
 
-/// Mint the first token for a list, atomically: the insert only happens if
-/// the list has no tokens yet, in a single SQL statement, so two concurrent
-/// bootstrap requests cannot both succeed. Returns `None` if tokens already
-/// existed.
+/// Returns `None` when the list already has a token.
 pub async fn create_bootstrap_token_if_none(
     pool: &SqlitePool,
     list_id: Uuid,
@@ -265,8 +252,7 @@ pub async fn create_bootstrap_token_if_none(
     Ok((result.rows_affected() > 0).then_some(token))
 }
 
-/// Revoke a capability token by its hash
-/// Returns true if token was revoked, false if it didn't exist
+/// Returns true if the token was revoked, false if it did not exist.
 pub async fn revoke_token(pool: &SqlitePool, token: &str) -> Result<bool> {
     let token_hash = hash_token(token);
     let now = chrono::Utc::now().timestamp_millis();

@@ -14,19 +14,9 @@ pub struct Config {
     /// Path to serve static files from
     pub static_files_path: String,
 
-    /// Whether auth checks are enforced.
-    /// Set `BOOTSTRAP_AUTH=off` to bypass all auth (useful for bootstrapping an
-    /// existing deployed instance that has no tokens yet).
     pub auth_required: bool,
-
-    /// Requests per minute per client on authenticated `/api/*` routes. 0 disables.
     pub rate_limit_per_minute: u32,
-
-    /// Requests per minute per client on the unauthenticated surface
-    /// (`POST /api/lists`, bootstrap token minting, WebSocket upgrades). 0 disables.
     pub rate_limit_unauth_per_minute: u32,
-
-    /// Trust `X-Forwarded-For` to identify the client (only behind a reverse proxy).
     pub trust_proxy_headers: bool,
 }
 
@@ -112,7 +102,6 @@ impl Config {
             );
         }
 
-        // Warn about binding to all interfaces
         if self.bind_address.ip().is_unspecified() {
             tracing::warn!(
                 "⚠️  Binding to 0.0.0.0 (all interfaces) on port {}. \

@@ -1,17 +1,3 @@
-//! Per-client rate limiting.
-//!
-//! A deliberately small fixed-window limiter: one counter per client key per
-//! window. It exists to turn "unbounded" into "bounded" for the unauthenticated
-//! surface (`POST /api/lists`, bootstrap token minting, WebSocket upgrades) and
-//! to put a ceiling on authenticated request rates. It is not a substitute for
-//! a reverse proxy's limiter in front of a public deployment, but it means the
-//! process defends itself even when there is none.
-//!
-//! Client identity is the peer IP address, or — only when the operator has
-//! said the process is behind a trusted proxy — the first address in
-//! `X-Forwarded-For`. Trusting that header from arbitrary clients would let
-//! them pick their own bucket, so it is opt-in (`TRUST_PROXY_HEADERS=on`).
-
 use std::{
     collections::HashMap,
     net::{IpAddr, SocketAddr},
@@ -26,11 +12,10 @@ use axum::{
     response::{IntoResponse, Response},
 };
 
-/// Fixed-window counter keyed by client.
+/// Fixed-window request counter keyed by client.
 #[derive(Clone)]
 pub struct RateLimiter {
     inner: Arc<Mutex<Buckets>>,
-    /// Maximum requests per window. `0` disables the limiter.
     limit: u32,
     window: Duration,
 }
@@ -40,8 +25,14 @@ struct Buckets {
     last_sweep: Instant,
 }
 
-/// Keep memory bounded: sweep expired buckets when the map grows past this.
 const SWEEP_THRESHOLD: usize = 10_000;
+
+impl Buckets {
+    fn sweep_expired(&mut self, now: Instant, window: Duration) {
+        self.map.retain(|_, (start, _)| now.duration_since(*start) < window);
+        self.last_sweep = now;
+    }
+}
 
 impl RateLimiter {
     pub fn new(limit: u32, window: Duration) -> Self {
@@ -55,7 +46,6 @@ impl RateLimiter {
         }
     }
 
-    /// Per-minute convenience constructor.
     pub fn per_minute(limit: u32) -> Self {
         Self::new(limit, Duration::from_secs(60))
     }
@@ -64,23 +54,19 @@ impl RateLimiter {
         self.limit == 0
     }
 
-    /// Record one request for `key`. `Ok(())` if it is within the limit,
-    /// otherwise `Err(retry_after)`.
+    /// Returns `Err(retry_after)` once `key` has used up the current window's limit.
     pub fn check(&self, key: &str) -> Result<(), Duration> {
         self.check_at(key, Instant::now())
     }
 
-    /// Same as [`check`](Self::check) with an explicit clock, for tests.
     pub fn check_at(&self, key: &str, now: Instant) -> Result<(), Duration> {
-        if self.limit == 0 {
+        if self.is_disabled() {
             return Ok(());
         }
         let mut buckets = self.inner.lock().unwrap_or_else(|e| e.into_inner());
 
         if buckets.map.len() > SWEEP_THRESHOLD && now.duration_since(buckets.last_sweep) > self.window {
-            let window = self.window;
-            buckets.map.retain(|_, (start, _)| now.duration_since(*start) < window);
-            buckets.last_sweep = now;
+            buckets.sweep_expired(now, self.window);
         }
 
         let entry = buckets.map.entry(key.to_string()).or_insert((now, 0));
@@ -96,21 +82,14 @@ impl RateLimiter {
     }
 }
 
-/// The set of limiters the middleware chooses from, plus the proxy-trust flag.
 #[derive(Clone)]
 pub struct RateLimits {
-    /// Applies to every `/api/*` request that is not in the unauthenticated class.
     pub general: RateLimiter,
-    /// Applies to the unauthenticated surface: list creation, bootstrap token
-    /// minting, WebSocket upgrades.
     pub unauthenticated: RateLimiter,
-    /// Trust `X-Forwarded-For` for the client key.
     pub trust_proxy_headers: bool,
 }
 
 impl RateLimits {
-    /// Everything disabled — for tests and for operators who front the process
-    /// with their own limiter.
     pub fn disabled() -> Self {
         Self {
             general: RateLimiter::per_minute(0),
@@ -120,7 +99,6 @@ impl RateLimits {
     }
 }
 
-/// Is this (method, matched route) part of the unauthenticated surface?
 pub fn is_unauthenticated_route(method: &Method, matched: &str) -> bool {
     matches!(
         (method, matched),
@@ -128,7 +106,6 @@ pub fn is_unauthenticated_route(method: &Method, matched: &str) -> bool {
     )
 }
 
-/// Derive the client key from the request.
 pub fn client_key(headers: &HeaderMap, peer: Option<SocketAddr>, trust_proxy_headers: bool) -> String {
     if trust_proxy_headers
         && let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok())
@@ -143,7 +120,6 @@ pub fn client_key(headers: &HeaderMap, peer: Option<SocketAddr>, trust_proxy_hea
     }
 }
 
-/// Axum middleware: pick the limiter by route class and enforce it.
 pub async fn limit(State(limits): State<RateLimits>, req: Request, next: Next) -> Response {
     let matched = req
         .extensions()
@@ -219,13 +195,12 @@ mod tests {
     }
 
     #[test]
-    fn sweep_bounds_memory() {
+    fn first_check_after_window_sweeps_expired_buckets() {
         let l = RateLimiter::new(5, Duration::from_secs(1));
         let t0 = Instant::now();
         for i in 0..(SWEEP_THRESHOLD + 10) {
             l.check_at(&format!("k{i}"), t0).unwrap();
         }
-        // After the window passes, the next check sweeps the expired entries.
         l.check_at("fresh", t0 + Duration::from_secs(2)).unwrap();
         let len = l.inner.lock().unwrap().map.len();
         assert!(len < SWEEP_THRESHOLD, "expected sweep, map has {len} entries");
@@ -239,8 +214,13 @@ mod tests {
         assert_eq!(client_key(&headers, Some(peer), true), "203.0.113.9");
         assert_eq!(client_key(&headers, Some(peer), false), "127.0.0.1");
         assert_eq!(client_key(&HeaderMap::new(), None, true), "unknown");
-        // Garbage in the header falls back to the peer.
+    }
+
+    #[test]
+    fn client_key_falls_back_to_peer_when_forwarded_is_not_an_ip() {
+        let mut headers = HeaderMap::new();
         headers.insert("x-forwarded-for", "not-an-ip".parse().unwrap());
+        let peer: SocketAddr = "127.0.0.1:5555".parse().unwrap();
         assert_eq!(client_key(&headers, Some(peer), true), "127.0.0.1");
     }
 

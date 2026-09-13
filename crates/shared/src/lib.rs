@@ -493,11 +493,7 @@ pub fn calculate_reorder_position(list_items: &[Item], old_idx: usize, new_idx: 
 
     let moved_item = list_items.get(old_idx)?;
 
-    // `new_idx` is the moved item's index in the *resulting* order, so its
-    // neighbours are found in the list with the moved item taken out.
-    // Indexing the original slice instead is wrong for downward moves: for
-    // `[A, B, C]` moved 0 → 1 the neighbours must be B and C, not A and B.
-    let others: Vec<&Item> = list_items
+    let remaining: Vec<&Item> = list_items
         .iter()
         .enumerate()
         .filter(|(i, _)| *i != old_idx)
@@ -505,15 +501,12 @@ pub fn calculate_reorder_position(list_items: &[Item], old_idx: usize, new_idx: 
         .collect();
 
     let new_position = if new_idx == 0 {
-        // Moving to the start: one step before the new first item.
-        others.first().map_or(1.0, |first| first.position - 1.0)
-    } else if new_idx >= others.len() {
-        // Moving to the end: one step after the new last item.
-        others.last().map_or(1.0, |last| last.position + 1.0)
+        remaining.first().map_or(1.0, |first| first.position - 1.0)
+    } else if new_idx >= remaining.len() {
+        remaining.last().map_or(1.0, |last| last.position + 1.0)
     } else {
-        // Moving between two items: midpoint of their positions.
-        let before = others[new_idx - 1];
-        let after = others[new_idx];
+        let before = remaining[new_idx - 1];
+        let after = remaining[new_idx];
         (before.position + after.position) / 2.0
     };
 
@@ -563,17 +556,9 @@ pub enum WsMessage {
     },
 }
 
-// ============================================================================
-// Input validation
-// ============================================================================
-
-/// Maximum length, in Unicode scalar values, of any user-supplied text field
-/// (item titles, list names). Shared between client and server so both reject
-/// the same inputs.
+/// Maximum length of a user-supplied text field, in chars.
 pub const MAX_TEXT_LEN: usize = 1_000;
 
-/// Validate a user-supplied text field: at most [`MAX_TEXT_LEN`] characters and
-/// no control characters other than tab.
 pub fn validate_text(field: &str, value: &str) -> Result<(), String> {
     let len = value.chars().count();
     if len > MAX_TEXT_LEN {
@@ -585,8 +570,6 @@ pub fn validate_text(field: &str, value: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Validate a position: it must be a finite number. `NaN` or `±inf` would make
-/// every `partial_cmp().unwrap()` sort in this crate panic.
 pub fn validate_position(field: &str, value: f64) -> Result<(), String> {
     if value.is_finite() {
         Ok(())
@@ -596,11 +579,6 @@ pub fn validate_position(field: &str, value: f64) -> Result<(), String> {
 }
 
 impl Mutation {
-    /// Validate every user-controlled field of this mutation.
-    ///
-    /// Servers call this before applying a mutation received over the wire;
-    /// clients call it before queueing one so a bad value never gets stuck in
-    /// the pending queue.
     pub fn validate(&self) -> Result<(), String> {
         match self {
             Mutation::ListAdd(list) => {
@@ -1526,9 +1504,6 @@ mod tests {
         assert_eq!(pos, 2.0, "Position should be midpoint of neighbours");
     }
 
-    /// Regression: moving an item down by one step. The old implementation
-    /// indexed the original slice, so `[A1, B2, C3]` moved 0 → 1 got the
-    /// midpoint of A and B (1.5) and A never moved. It must land between B and C.
     #[test]
     fn test_reorder_move_down_one_step_lands_after_successor() {
         let list_id = Uuid::now_v7();
@@ -1541,14 +1516,24 @@ mod tests {
         let (moved_id, pos) = calculate_reorder_position(&items, 0, 1).expect("Should return a result");
         assert_eq!(moved_id, id_a);
         assert_eq!(pos, 2.5, "A must sit between B (2.0) and C (3.0)");
+    }
 
-        // And the mirror: moving the last item up by one lands between A and B.
+    #[test]
+    fn test_reorder_move_up_one_step_lands_before_predecessor() {
+        let list_id = Uuid::now_v7();
+        let items = vec![
+            make_item(Uuid::now_v7(), list_id, 1.0),
+            make_item(Uuid::now_v7(), list_id, 2.0),
+            make_item(Uuid::now_v7(), list_id, 3.0),
+        ];
         let (moved_id, pos) = calculate_reorder_position(&items, 2, 1).expect("Should return a result");
         assert_eq!(moved_id, items[2].id);
         assert_eq!(pos, 1.5);
+    }
 
-        // Every (old, new) pair on a 4-item list must reproduce the DOM order
-        // SortableJS shows after the drag.
+    #[test]
+    fn test_reorder_every_move_reproduces_the_target_order() {
+        let list_id = Uuid::now_v7();
         let items: Vec<Item> = (1..=4).map(|p| make_item(Uuid::now_v7(), list_id, p as f64)).collect();
         for old in 0..4 {
             for new in 0..4 {
@@ -1570,14 +1555,6 @@ mod tests {
         }
     }
 
-    /// Reproduces the multi-list bug: when all items from all lists are passed
-    /// (as the component currently does), old_idx 0 returns an item from a
-    /// *different* list rather than the one being viewed.
-    ///
-    /// This test documents the bug by asserting what the broken call actually
-    /// returns. If `calculate_reorder_position` is called with a correctly
-    /// filtered slice (only current-list items), old_idx 0 would return b1_id.
-    /// With the full unfiltered slice, it returns a1_id instead.
     #[test]
     fn test_reorder_unfiltered_items_returns_item_from_wrong_list() {
         let list_a_id = Uuid::now_v7();

@@ -66,13 +66,6 @@ async fn main() -> anyhow::Result<()> {
             .allow_headers(Any)
     };
 
-    // Middleware stack (ServiceBuilder applies outermost-first):
-    // 1. SetRequestId  – generates X-Request-Id for each request
-    // 2. PropagateRequestId – copies it to the response
-    // 3. TraceLayer – creates a tracing span that includes the request ID.
-    //    Only the URI *path* is recorded: query strings may carry capability
-    //    tokens and must never reach the logs.
-    // 4. CORS
     let middleware = ServiceBuilder::new()
         .layer(SetRequestIdLayer::x_request_id(MakeRequestUuid))
         .layer(PropagateRequestIdLayer::x_request_id())
@@ -119,8 +112,6 @@ async fn main() -> anyhow::Result<()> {
     info!("");
     info!("🎯 Ready to accept connections!");
 
-    // into_make_service_with_connect_info exposes the peer address to the
-    // rate limiter (ConnectInfo<SocketAddr>).
     axum::serve(
         listener,
         app.into_make_service_with_connect_info::<std::net::SocketAddr>(),

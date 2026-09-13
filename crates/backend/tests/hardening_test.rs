@@ -1,17 +1,13 @@
-//! Integration tests for the W1 hardening: rate limits, body limits, input
-//! validation, the `BOOTSTRAP_AUTH=off` bypass path, and header-based tokens on
-//! the token-management endpoints. These go through `router::build_router`, so
-//! they exercise the same route table and middleware as production.
 use axum::{
     Router,
     body::{Body, to_bytes},
     http::{Request, StatusCode, header},
 };
 use backend::{
-    capability::create_token,
+    capability::{create_bootstrap_token_if_none, create_token},
     db::Database,
     rate_limit::{RateLimiter, RateLimits},
-    router::{RouterOptions, build_router},
+    router::{DEFAULT_BODY_LIMIT, RouterOptions, build_router},
     state::AppState,
 };
 use shared::Permission;
@@ -34,6 +30,14 @@ async fn build_app(auth_required: bool, rate_limits: RateLimits) -> (Router, App
     (app, state)
 }
 
+fn unauth_limit(per_minute: u32, trust_proxy_headers: bool) -> RateLimits {
+    RateLimits {
+        general: RateLimiter::per_minute(0),
+        unauthenticated: RateLimiter::per_minute(per_minute),
+        trust_proxy_headers,
+    }
+}
+
 fn json_req(method: &str, uri: &str, body: serde_json::Value) -> Request<Body> {
     Request::builder()
         .method(method)
@@ -43,8 +47,42 @@ fn json_req(method: &str, uri: &str, body: serde_json::Value) -> Request<Body> {
         .unwrap()
 }
 
+fn bearer(mut req: Request<Body>, token: &str) -> Request<Body> {
+    req.headers_mut()
+        .insert(header::AUTHORIZATION, format!("Bearer {token}").parse().unwrap());
+    req
+}
+
+fn get_req(uri: &str) -> Request<Body> {
+    Request::builder().uri(uri).body(Body::empty()).unwrap()
+}
+
 fn list_body(id: Uuid) -> serde_json::Value {
     serde_json::json!({ "id": id, "name": "Test", "position": 1.0, "is_default": false })
+}
+
+fn list_body_forwarded_from(ip: &str) -> Request<Body> {
+    let mut req = json_req("POST", "/api/lists", list_body(Uuid::new_v4()));
+    req.headers_mut().insert("x-forwarded-for", ip.parse().unwrap());
+    req
+}
+
+fn item_add(list_id: Uuid, title: &str) -> serde_json::Value {
+    serde_json::json!({ "ItemAdd": {
+        "id": Uuid::new_v4(), "list_id": list_id, "title": title, "completed": false, "position": 1.0, "updated_at": 1
+    }})
+}
+
+fn sync_body(mutations: Vec<serde_json::Value>) -> serde_json::Value {
+    serde_json::json!({ "mutations": mutations, "last_sync_timestamp": null })
+}
+
+fn bootstrap_token_req(list_id: Uuid) -> Request<Body> {
+    json_req(
+        "POST",
+        &format!("/api/lists/{list_id}/tokens"),
+        serde_json::json!({ "permission": "write" }),
+    )
 }
 
 async fn create_list(app: &Router, id: Uuid) {
@@ -67,16 +105,15 @@ async fn body_string(resp: axum::response::Response) -> String {
     String::from_utf8(to_bytes(resp.into_body(), usize::MAX).await.unwrap().to_vec()).unwrap()
 }
 
+async fn body_json(resp: axum::response::Response) -> serde_json::Value {
+    serde_json::from_str(&body_string(resp).await).unwrap()
+}
+
 // ─── rate limiting ──────────────────────────────────────────────────────────
 
 #[tokio::test]
 async fn unauthenticated_list_creation_is_rate_limited() {
-    let limits = RateLimits {
-        general: RateLimiter::per_minute(0),
-        unauthenticated: RateLimiter::per_minute(2),
-        trust_proxy_headers: false,
-    };
-    let (app, _) = build_app(true, limits).await;
+    let (app, _) = build_app(true, unauth_limit(2, false)).await;
 
     for _ in 0..2 {
         let resp = app
@@ -97,49 +134,25 @@ async fn unauthenticated_list_creation_is_rate_limited() {
 
 #[tokio::test]
 async fn bootstrap_token_minting_shares_the_unauthenticated_bucket() {
-    let limits = RateLimits {
-        general: RateLimiter::per_minute(0),
-        unauthenticated: RateLimiter::per_minute(1),
-        trust_proxy_headers: false,
-    };
-    let (app, _) = build_app(true, limits).await;
+    let (app, _) = build_app(true, unauth_limit(1, false)).await;
     let list_id = Uuid::new_v4();
-    create_list(&app, list_id).await; // uses the single allowed request
+    create_list(&app, list_id).await;
 
-    let resp = app
-        .clone()
-        .oneshot(json_req(
-            "POST",
-            &format!("/api/lists/{list_id}/tokens"),
-            serde_json::json!({ "permission": "write" }),
-        ))
-        .await
-        .unwrap();
+    let resp = app.clone().oneshot(bootstrap_token_req(list_id)).await.unwrap();
     assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
 }
 
 #[tokio::test]
 async fn authenticated_routes_use_the_general_limiter_not_the_unauth_one() {
-    let limits = RateLimits {
-        general: RateLimiter::per_minute(0),
-        unauthenticated: RateLimiter::per_minute(1),
-        trust_proxy_headers: false,
-    };
-    let (app, state) = build_app(true, limits).await;
+    let (app, state) = build_app(true, unauth_limit(1, false)).await;
     let list_id = Uuid::new_v4();
-    create_list(&app, list_id).await; // exhausts the unauth bucket
+    create_list(&app, list_id).await;
     let token = write_token(&state, list_id).await;
 
     for _ in 0..5 {
         let resp = app
             .clone()
-            .oneshot(
-                Request::builder()
-                    .uri("/api/lists")
-                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
-                    .body(Body::empty())
-                    .unwrap(),
-            )
+            .oneshot(bearer(get_req("/api/lists"), &token))
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::OK, "general limiter is disabled, must pass");
@@ -147,33 +160,26 @@ async fn authenticated_routes_use_the_general_limiter_not_the_unauth_one() {
 }
 
 #[tokio::test]
-async fn forwarded_for_is_used_only_when_trusted() {
-    // Trusted: two distinct X-Forwarded-For clients get separate buckets.
-    let limits = RateLimits {
-        general: RateLimiter::per_minute(0),
-        unauthenticated: RateLimiter::per_minute(1),
-        trust_proxy_headers: true,
-    };
-    let (app, _) = build_app(true, limits).await;
+async fn forwarded_for_gives_each_client_its_own_bucket_when_trusted() {
+    let (app, _) = build_app(true, unauth_limit(1, true)).await;
     for ip in ["203.0.113.1", "203.0.113.2"] {
-        let mut req = json_req("POST", "/api/lists", list_body(Uuid::new_v4()));
-        req.headers_mut().insert("x-forwarded-for", ip.parse().unwrap());
-        let resp = app.clone().oneshot(req).await.unwrap();
+        let resp = app.clone().oneshot(list_body_forwarded_from(ip)).await.unwrap();
         assert_eq!(resp.status(), StatusCode::OK, "client {ip} has its own bucket");
     }
+}
 
-    // Untrusted: the header is ignored, so both share one bucket.
-    let limits = RateLimits {
-        general: RateLimiter::per_minute(0),
-        unauthenticated: RateLimiter::per_minute(1),
-        trust_proxy_headers: false,
-    };
-    let (app, _) = build_app(true, limits).await;
+#[tokio::test]
+async fn forwarded_for_is_ignored_when_untrusted() {
+    let (app, _) = build_app(true, unauth_limit(1, false)).await;
     let mut statuses = Vec::new();
     for ip in ["203.0.113.1", "203.0.113.2"] {
-        let mut req = json_req("POST", "/api/lists", list_body(Uuid::new_v4()));
-        req.headers_mut().insert("x-forwarded-for", ip.parse().unwrap());
-        statuses.push(app.clone().oneshot(req).await.unwrap().status());
+        statuses.push(
+            app.clone()
+                .oneshot(list_body_forwarded_from(ip))
+                .await
+                .unwrap()
+                .status(),
+        );
     }
     assert_eq!(statuses, vec![StatusCode::OK, StatusCode::TOO_MANY_REQUESTS]);
 }
@@ -183,7 +189,7 @@ async fn forwarded_for_is_used_only_when_trusted() {
 #[tokio::test]
 async fn oversized_list_body_is_rejected() {
     let (app, _) = build_app(true, RateLimits::disabled()).await;
-    let huge_name = "x".repeat(20 * 1024);
+    let huge_name = "x".repeat(DEFAULT_BODY_LIMIT + 4 * 1024);
     let resp = app
         .oneshot(json_req(
             "POST",
@@ -196,7 +202,7 @@ async fn oversized_list_body_is_rejected() {
 }
 
 #[tokio::test]
-async fn sync_accepts_a_large_offline_backlog() {
+async fn sync_accepts_a_body_larger_than_the_default_limit() {
     let (app, state) = build_app(true, RateLimits::disabled()).await;
     let list_id = Uuid::new_v4();
     create_list(&app, list_id).await;
@@ -206,19 +212,18 @@ async fn sync_accepts_a_large_offline_backlog() {
     let mut mutations = vec![serde_json::json!({ "ItemAdd": {
         "id": item_id, "list_id": list_id, "title": "Milk", "completed": false, "position": 1.0, "updated_at": 1
     }})];
-    // ~400 more mutations → well over the 16 KiB default limit, under the 2 MiB sync limit.
     for i in 0..400 {
         mutations.push(serde_json::json!({ "ItemSetComplete": {
             "id": item_id, "list_id": list_id, "completed": i % 2 == 0, "updated_at": 2 + i
         }}));
     }
     let body = serde_json::json!({ "mutations": mutations, "last_sync_timestamp": null, "device_id": "d" });
-    assert!(serde_json::to_vec(&body).unwrap().len() > 16 * 1024);
+    assert!(serde_json::to_vec(&body).unwrap().len() > DEFAULT_BODY_LIMIT);
 
-    let mut req = json_req("POST", "/api/sync", body);
-    req.headers_mut()
-        .insert(header::AUTHORIZATION, format!("Bearer {token}").parse().unwrap());
-    let resp = app.oneshot(req).await.unwrap();
+    let resp = app
+        .oneshot(bearer(json_req("POST", "/api/sync", body), &token))
+        .await
+        .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
 }
 
@@ -242,52 +247,45 @@ async fn over_long_list_name_is_a_400_not_a_row() {
 }
 
 #[tokio::test]
-async fn sync_rejects_non_finite_position_and_over_long_title() {
+async fn sync_rejects_out_of_range_position_literal() {
     let (app, state) = build_app(true, RateLimits::disabled()).await;
     let list_id = Uuid::new_v4();
     create_list(&app, list_id).await;
     let token = write_token(&state, list_id).await;
 
-    // JSON has no NaN/inf literal. `1e999` is the closest thing; serde_json
-    // rejects it as out of range before our validator runs, and the validator
-    // is there in case a future deserializer maps it to +inf instead. Either
-    // way the request must be a 400 and no row may be written.
     let raw = format!(
         r#"{{"mutations":[{{"ItemAdd":{{"id":"{}","list_id":"{}","title":"Milk","completed":false,"position":1e999,"updated_at":1}}}}],"last_sync_timestamp":null}}"#,
         Uuid::new_v4(),
         list_id
     );
-    let resp = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/api/sync")
-                .header(header::CONTENT_TYPE, "application/json")
-                .header(header::AUTHORIZATION, format!("Bearer {token}"))
-                .body(Body::from(raw))
-                .unwrap(),
-        )
-        .await
+    let req = Request::builder()
+        .method("POST")
+        .uri("/api/sync")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(raw))
         .unwrap();
-    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
-
-    let mut req = json_req(
-        "POST",
-        "/api/sync",
-        serde_json::json!({ "mutations": [{ "ItemAdd": {
-            "id": Uuid::new_v4(), "list_id": list_id, "title": "x".repeat(shared::MAX_TEXT_LEN + 1),
-            "completed": false, "position": 1.0, "updated_at": 1
-        }}], "last_sync_timestamp": null }),
-    );
-    req.headers_mut()
-        .insert(header::AUTHORIZATION, format!("Bearer {token}").parse().unwrap());
-    let resp = app.oneshot(req).await.unwrap();
+    let resp = app.oneshot(bearer(req, &token)).await.unwrap();
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
     assert_eq!(state.db.get_items_for_list(list_id).await.unwrap().len(), 0);
 }
 
-// ─── BOOTSTRAP_AUTH=off ─────────────────────────────────────────────────────
+#[tokio::test]
+async fn sync_rejects_over_long_title() {
+    let (app, state) = build_app(true, RateLimits::disabled()).await;
+    let list_id = Uuid::new_v4();
+    create_list(&app, list_id).await;
+    let token = write_token(&state, list_id).await;
+
+    let body = sync_body(vec![item_add(list_id, &"x".repeat(shared::MAX_TEXT_LEN + 1))]);
+    let resp = app
+        .oneshot(bearer(json_req("POST", "/api/sync", body), &token))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(state.db.get_items_for_list(list_id).await.unwrap().len(), 0);
+}
+
+// ─── auth bypass ────────────────────────────────────────────────────────────
 
 #[tokio::test]
 async fn bypass_mode_sync_and_reads_work_without_tokens() {
@@ -297,16 +295,12 @@ async fn bypass_mode_sync_and_reads_work_without_tokens() {
     create_list(&app, list_a).await;
     create_list(&app, list_b).await;
 
-    // Sync mutations for two different lists in one batch, no token.
     let resp = app
         .clone()
         .oneshot(json_req(
             "POST",
             "/api/sync",
-            serde_json::json!({ "mutations": [
-                { "ItemAdd": { "id": Uuid::new_v4(), "list_id": list_a, "title": "A", "completed": false, "position": 1.0, "updated_at": 1 } },
-                { "ItemAdd": { "id": Uuid::new_v4(), "list_id": list_b, "title": "B", "completed": false, "position": 1.0, "updated_at": 1 } }
-            ], "last_sync_timestamp": null }),
+            sync_body(vec![item_add(list_a, "A"), item_add(list_b, "B")]),
         ))
         .await
         .unwrap();
@@ -315,7 +309,7 @@ async fn bypass_mode_sync_and_reads_work_without_tokens() {
         StatusCode::OK,
         "bypass mode must accept mutations for any list"
     );
-    let body: serde_json::Value = serde_json::from_str(&body_string(resp).await).unwrap();
+    let body = body_json(resp).await;
     assert_eq!(
         body["mutations"].as_array().unwrap().len(),
         2,
@@ -325,35 +319,23 @@ async fn bypass_mode_sync_and_reads_work_without_tokens() {
     assert_eq!(state.db.get_items_for_list(list_a).await.unwrap().len(), 1);
     assert_eq!(state.db.get_items_for_list(list_b).await.unwrap().len(), 1);
 
-    // Reads return everything.
-    let resp = app
-        .clone()
-        .oneshot(Request::builder().uri("/api/lists").body(Body::empty()).unwrap())
-        .await
-        .unwrap();
+    let resp = app.clone().oneshot(get_req("/api/lists")).await.unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
-    let lists: Vec<serde_json::Value> = serde_json::from_str(&body_string(resp).await).unwrap();
-    assert_eq!(lists.len(), 2);
+    assert_eq!(body_json(resp).await.as_array().unwrap().len(), 2);
 
-    let resp = app
-        .oneshot(Request::builder().uri("/api/items").body(Body::empty()).unwrap())
-        .await
-        .unwrap();
+    let resp = app.oneshot(get_req("/api/items")).await.unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
-    let items: Vec<serde_json::Value> = serde_json::from_str(&body_string(resp).await).unwrap();
-    assert_eq!(items.len(), 2);
+    assert_eq!(body_json(resp).await.as_array().unwrap().len(), 2);
 }
 
-// ─── bootstrap minting is one-shot ──────────────────────────────────────────
+// ─── bootstrap minting ──────────────────────────────────────────────────────
 
 #[tokio::test]
 async fn bootstrap_mint_is_atomic_and_one_shot() {
-    use backend::capability::create_bootstrap_token_if_none;
     let (app, state) = build_app(true, RateLimits::disabled()).await;
     let list_id = Uuid::new_v4();
     create_list(&app, list_id).await;
 
-    // Ten racing mints: exactly one wins.
     let mut handles = Vec::new();
     for _ in 0..10 {
         let pool = state.db.pool().clone();
@@ -371,19 +353,11 @@ async fn bootstrap_mint_is_atomic_and_one_shot() {
     }
     assert_eq!(winners, 1, "exactly one concurrent bootstrap mint may succeed");
 
-    // The HTTP endpoint reports the taken list as 400.
-    let resp = app
-        .oneshot(json_req(
-            "POST",
-            &format!("/api/lists/{list_id}/tokens"),
-            serde_json::json!({ "permission": "write" }),
-        ))
-        .await
-        .unwrap();
+    let resp = app.oneshot(bootstrap_token_req(list_id)).await.unwrap();
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
 }
 
-// ─── header-based tokens on token-management endpoints ──────────────────────
+// ─── token management auth ──────────────────────────────────────────────────
 
 #[tokio::test]
 async fn token_management_accepts_authorization_header() {
@@ -392,52 +366,35 @@ async fn token_management_accepts_authorization_header() {
     create_list(&app, list_id).await;
     let token = write_token(&state, list_id).await;
 
-    // Mint a share token with the header, no query string.
-    let mut req = json_req(
+    let req = json_req(
         "POST",
         &format!("/api/lists/{list_id}/tokens/authorized"),
         serde_json::json!({ "permission": "read", "expires_at": null, "device_id": null }),
     );
-    req.headers_mut()
-        .insert(header::AUTHORIZATION, format!("Bearer {token}").parse().unwrap());
-    let resp = app.clone().oneshot(req).await.unwrap();
+    let resp = app.clone().oneshot(bearer(req, &token)).await.unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
-    let minted: serde_json::Value = serde_json::from_str(&body_string(resp).await).unwrap();
+    let minted = body_json(resp).await;
     let share = minted["token"].as_str().unwrap().to_string();
 
-    // Info via header.
     let resp = app
         .clone()
-        .oneshot(
-            Request::builder()
-                .uri("/api/tokens/info")
-                .header(header::AUTHORIZATION, format!("Bearer {share}"))
-                .body(Body::empty())
-                .unwrap(),
-        )
+        .oneshot(bearer(get_req("/api/tokens/info"), &share))
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
 
-    // Revoke via header (write token revokes itself).
-    let resp = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("DELETE")
-                .uri("/api/tokens/revoke")
-                .header(header::AUTHORIZATION, format!("Bearer {token}"))
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
+    let revoke = Request::builder()
+        .method("DELETE")
+        .uri("/api/tokens/revoke")
+        .body(Body::empty())
         .unwrap();
+    let resp = app.clone().oneshot(bearer(revoke, &token)).await.unwrap();
     assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+}
 
-    // Missing token entirely → 403, not 400/422 from the query extractor.
-    let resp = app
-        .oneshot(Request::builder().uri("/api/tokens/info").body(Body::empty()).unwrap())
-        .await
-        .unwrap();
+#[tokio::test]
+async fn token_info_without_any_token_is_forbidden() {
+    let (app, _) = build_app(true, RateLimits::disabled()).await;
+    let resp = app.oneshot(get_req("/api/tokens/info")).await.unwrap();
     assert_eq!(resp.status(), StatusCode::FORBIDDEN);
 }
