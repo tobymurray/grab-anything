@@ -78,13 +78,18 @@ rsync -az --delete .deploy/frontend/ $REMOTE_USER@$REMOTE_HOST:$REMOTE_PATH/fron
 echo "✅ Files copied"
 
 # Step 5: Create/update backend .env
-# Preserve BOOTSTRAP_AUTH if already set to 'on' on the server so a redeploy
-# doesn't silently re-open auth after it has been locked down.
+# Auth is ON by default. If the server's existing .env explicitly says 'off'
+# (an instance still being bootstrapped), keep that so a redeploy does not
+# lock out devices that have no token yet — but say so loudly.
 echo ""
 echo "⚙️  Configuring backend..."
 BOOTSTRAP_AUTH=$(ssh $REMOTE_USER@$REMOTE_HOST \
-    "grep '^BOOTSTRAP_AUTH=' $REMOTE_PATH/backend/.env 2>/dev/null | cut -d= -f2 || echo 'off'")
-echo "  BOOTSTRAP_AUTH=${BOOTSTRAP_AUTH} (preserved from server; default: off)"
+    "grep '^BOOTSTRAP_AUTH=' $REMOTE_PATH/backend/.env 2>/dev/null | cut -d= -f2 || echo 'on'")
+BOOTSTRAP_AUTH=${BOOTSTRAP_AUTH:-on}
+echo "  BOOTSTRAP_AUTH=${BOOTSTRAP_AUTH} (preserved from server; default: on)"
+if [ "$BOOTSTRAP_AUTH" = "off" ]; then
+    echo "  ⚠️  Auth bypass is active on the server. Flip it to 'on' once every device holds a token."
+fi
 ssh $REMOTE_USER@$REMOTE_HOST "cat > $REMOTE_PATH/backend/.env << 'EOF'
 BIND_ADDRESS=127.0.0.1:5000
 DATABASE_URL=sqlite:$REMOTE_PATH/data/grocery_list.db
@@ -92,6 +97,8 @@ CORS_ORIGINS=https://$DOMAIN
 STATIC_FILES_PATH=$REMOTE_PATH/frontend
 RUST_LOG=backend=info,tower_http=info
 BOOTSTRAP_AUTH=$BOOTSTRAP_AUTH
+# Caddy sits in front and sets X-Forwarded-For; trust it so rate limits are per client.
+TRUST_PROXY_HEADERS=on
 EOF"
 
 echo "✅ Backend configured"
@@ -117,6 +124,7 @@ Environment="CORS_ORIGINS=https://$DOMAIN"
 Environment="STATIC_FILES_PATH=$REMOTE_PATH/frontend"
 Environment="RUST_LOG=backend=info,tower_http=info"
 Environment="BOOTSTRAP_AUTH=$BOOTSTRAP_AUTH"
+Environment="TRUST_PROXY_HEADERS=on"
 ExecStart=$REMOTE_PATH/backend/grab-anything-backend
 Restart=always
 RestartSec=5
@@ -198,14 +206,16 @@ echo "✅ Deployment complete!"
 echo ""
 echo "🌐 Your app is live at: https://$DOMAIN"
 echo ""
+if [ "$BOOTSTRAP_AUTH" = "off" ]; then
 echo "⚠️  NEXT STEP — Enable auth enforcement:"
-echo "    BOOTSTRAP_AUTH is currently 'off'. Once every device has visited the app"
-echo "    and obtained a token (via the Share / Join flow), flip it to 'on':"
+echo "    BOOTSTRAP_AUTH is 'off' on this server. Once every device has visited the app"
+echo "    and obtained a token (the client bootstraps one per list automatically), flip it to 'on':"
 echo ""
 echo "    ssh $REMOTE_USER@$REMOTE_HOST"
 echo "    sed -i 's/BOOTSTRAP_AUTH=off/BOOTSTRAP_AUTH=on/' $REMOTE_PATH/backend/.env"
 echo "    sudo systemctl restart grab-anything"
 echo ""
+fi
 echo "📊 Check logs:"
 echo "  Backend: ssh $REMOTE_USER@$REMOTE_HOST 'tail -f $REMOTE_PATH/logs/backend.log'"
 echo "  Caddy:   ssh $REMOTE_USER@$REMOTE_HOST 'sudo journalctl -u caddy -f'"

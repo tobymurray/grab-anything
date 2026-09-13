@@ -25,9 +25,29 @@ use crate::state::AppState;
 
 /// Query parameter struct for token extraction (used by both the extractor
 /// and the token management endpoints that accept `?token=...`).
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
 pub struct TokenQuery {
-    pub token: String,
+    #[serde(default)]
+    pub token: Option<String>,
+}
+
+/// Pull the raw token out of a request: `Authorization: Bearer …` first, then
+/// the `?token=` query parameter. Callers should prefer the header — query
+/// strings end up in logs and browser history.
+pub fn raw_token(headers: &axum::http::HeaderMap, query: &TokenQuery) -> Result<String, AuthError> {
+    if let Some(auth_header) = headers.get(AUTHORIZATION) {
+        let header_val = auth_header.to_str().map_err(|_| AuthError::InvalidToken)?;
+        return header_val
+            .strip_prefix("Bearer ")
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty())
+            .ok_or(AuthError::InvalidToken);
+    }
+    query
+        .token
+        .clone()
+        .filter(|t| !t.is_empty())
+        .ok_or(AuthError::InvalidToken)
 }
 
 /// Axum extractor that reads a capability token from either:
@@ -51,20 +71,12 @@ impl FromRequestParts<AppState> for ExtractToken {
             }));
         }
 
-        // Prefer Authorization: Bearer {token} header.
-        let token_str = if let Some(auth_header) = parts.headers.get(AUTHORIZATION) {
-            let header_val = auth_header.to_str().map_err(|_| AuthError::InvalidToken)?;
-            header_val
-                .strip_prefix("Bearer ")
-                .ok_or(AuthError::InvalidToken)?
-                .to_string()
-        } else {
-            // Fall back to ?token=TOKEN query parameter.
-            let Query(TokenQuery { token }) = Query::<TokenQuery>::from_request_parts(parts, state)
-                .await
-                .map_err(|_| AuthError::InvalidToken)?;
-            token
-        };
+        // Prefer Authorization: Bearer {token}; fall back to ?token=TOKEN.
+        let query = Query::<TokenQuery>::from_request_parts(parts, state)
+            .await
+            .map(|Query(q)| q)
+            .unwrap_or_default();
+        let token_str = raw_token(&parts.headers, &query)?;
 
         let token_info = verify_token_string(&token_str, state.db.pool()).await?;
         Ok(ExtractToken(token_info))

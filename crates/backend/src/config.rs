@@ -18,6 +18,16 @@ pub struct Config {
     /// Set `BOOTSTRAP_AUTH=off` to bypass all auth (useful for bootstrapping an
     /// existing deployed instance that has no tokens yet).
     pub auth_required: bool,
+
+    /// Requests per minute per client on authenticated `/api/*` routes. 0 disables.
+    pub rate_limit_per_minute: u32,
+
+    /// Requests per minute per client on the unauthenticated surface
+    /// (`POST /api/lists`, bootstrap token minting, WebSocket upgrades). 0 disables.
+    pub rate_limit_unauth_per_minute: u32,
+
+    /// Trust `X-Forwarded-For` to identify the client (only behind a reverse proxy).
+    pub trust_proxy_headers: bool,
 }
 
 impl Config {
@@ -43,12 +53,21 @@ impl Config {
             .map(|v| v.to_lowercase() != "off")
             .unwrap_or(true);
 
+        let rate_limit_per_minute = parse_u32_env("RATE_LIMIT_PER_MINUTE", 600)?;
+        let rate_limit_unauth_per_minute = parse_u32_env("RATE_LIMIT_UNAUTH_PER_MINUTE", 60)?;
+        let trust_proxy_headers = std::env::var("TRUST_PROXY_HEADERS")
+            .map(|v| matches!(v.to_lowercase().as_str(), "on" | "true" | "1" | "yes"))
+            .unwrap_or(false);
+
         Ok(Config {
             bind_address,
             database_url,
             cors_origins,
             static_files_path,
             auth_required,
+            rate_limit_per_minute,
+            rate_limit_unauth_per_minute,
+            trust_proxy_headers,
         })
     }
 
@@ -74,6 +93,22 @@ impl Config {
         if !self.auth_required {
             tracing::warn!(
                 "⚠️  BOOTSTRAP_AUTH=off — authentication bypassed. Set to 'on' after all devices have tokens."
+            );
+        }
+
+        if self.rate_limit_per_minute == 0 || self.rate_limit_unauth_per_minute == 0 {
+            tracing::warn!(
+                "⚠️  Rate limiting disabled (RATE_LIMIT_PER_MINUTE={}, RATE_LIMIT_UNAUTH_PER_MINUTE={}). \
+                 Make sure a reverse proxy limits requests instead.",
+                self.rate_limit_per_minute,
+                self.rate_limit_unauth_per_minute
+            );
+        }
+
+        if !self.trust_proxy_headers && self.bind_address.ip().is_loopback() {
+            tracing::info!(
+                "ℹ️  Bound to loopback without TRUST_PROXY_HEADERS=on: every client behind the proxy \
+                 shares one rate-limit bucket. Set TRUST_PROXY_HEADERS=on if a reverse proxy sets X-Forwarded-For."
             );
         }
 
@@ -108,5 +143,21 @@ impl Config {
         tracing::info!("   CORS origins: {:?}", self.cors_origins);
         tracing::info!("   Static files: {}", self.static_files_path);
         tracing::info!("   Auth required: {}", self.auth_required);
+        tracing::info!(
+            "   Rate limits: {}/min general, {}/min unauthenticated, trust proxy headers: {}",
+            self.rate_limit_per_minute,
+            self.rate_limit_unauth_per_minute,
+            self.trust_proxy_headers
+        );
+    }
+}
+
+fn parse_u32_env(name: &str, default: u32) -> anyhow::Result<u32> {
+    match std::env::var(name) {
+        Ok(v) => v
+            .trim()
+            .parse::<u32>()
+            .map_err(|e| anyhow::anyhow!("Invalid {name}: {e}")),
+        Err(_) => Ok(default),
     }
 }

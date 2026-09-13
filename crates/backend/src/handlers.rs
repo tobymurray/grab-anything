@@ -4,7 +4,7 @@ use axum::{
         Path, Query, State, WebSocketUpgrade,
         ws::{Message, WebSocket},
     },
-    http::StatusCode,
+    http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
 };
 use futures::{
@@ -18,8 +18,8 @@ use uuid::Uuid;
 
 use crate::{
     capability::{
-        AuthError, ExtractToken, TokenQuery, create_token, list_tokens_for_list, require_write, revoke_token,
-        verify_token, verify_token_string,
+        AuthError, ExtractToken, TokenQuery, create_token, list_tokens_for_list, raw_token, require_write,
+        revoke_token, verify_token, verify_token_string,
     },
     models::{
         CreateItemRequest, CreateListRequest, CreateTokenRequest, CreateTokenResponse, DbItem, DbList, SyncRequest,
@@ -70,19 +70,29 @@ impl From<AuthError> for ApiError {
 }
 
 /// GET /api/items - Get all items accessible to the token's list
+///
+/// With `BOOTSTRAP_AUTH=off` there is no token scope, so every item is returned.
 pub async fn get_items(
     ExtractToken(token): ExtractToken,
     State(state): State<AppState>,
 ) -> Result<Json<Vec<DbItem>>, ApiError> {
+    if !state.auth_required {
+        return Ok(Json(state.db.get_all_items().await?));
+    }
     let items = state.db.get_items_for_list(token.list_id).await?;
     Ok(Json(items))
 }
 
 /// GET /api/lists - Get the single list the token grants access to
+///
+/// With `BOOTSTRAP_AUTH=off` there is no token scope, so every list is returned.
 pub async fn get_lists(
     ExtractToken(token): ExtractToken,
     State(state): State<AppState>,
 ) -> Result<Json<Vec<DbList>>, ApiError> {
+    if !state.auth_required {
+        return Ok(Json(state.db.get_all_lists().await?));
+    }
     match state.db.get_list(token.list_id).await? {
         Some(list) => Ok(Json(vec![list])),
         None => Ok(Json(vec![])),
@@ -94,6 +104,9 @@ pub async fn create_list(
     State(state): State<AppState>,
     Json(req): Json<CreateListRequest>,
 ) -> Result<Json<DbList>, ApiError> {
+    shared::validate_text("list name", &req.name).map_err(ApiError::BadRequest)?;
+    shared::validate_position("list position", req.position).map_err(ApiError::BadRequest)?;
+
     // Check if list already exists (idempotency)
     if let Some(existing) = state.db.get_list(req.id).await? {
         tracing::debug!(list_id = %req.id, "List already exists, returning existing");
@@ -122,6 +135,14 @@ pub async fn create_item(
     Json(req): Json<CreateItemRequest>,
 ) -> Result<Json<DbItem>, ApiError> {
     require_write(&token).map_err(ApiError::from)?;
+    shared::validate_text("item title", &req.title).map_err(ApiError::BadRequest)?;
+    if !state.auth_required {
+        // Bypass mode has no list scope; the mutation-based /api/sync path is the
+        // only way to create items without a token.
+        return Err(ApiError::BadRequest(
+            "POST /api/items needs a list-scoped token; use /api/sync with an ItemAdd mutation".to_string(),
+        ));
+    }
 
     // Get the highest position for items in token's list
     let items = state.db.get_items_for_list(token.list_id).await?;
@@ -156,10 +177,16 @@ pub async fn update_item(
     Json(req): Json<UpdateItemRequest>,
 ) -> Result<Json<DbItem>, ApiError> {
     require_write(&token).map_err(ApiError::from)?;
+    if let Some(title) = &req.title {
+        shared::validate_text("item title", title).map_err(ApiError::BadRequest)?;
+    }
+    if let Some(position) = req.position {
+        shared::validate_position("item position", position).map_err(ApiError::BadRequest)?;
+    }
 
     let mut item = state.db.get_item(id).await?.ok_or(ApiError::NotFound)?;
 
-    if item.list_id != token.list_id {
+    if state.auth_required && item.list_id != token.list_id {
         return Err(ApiError::Forbidden(
             "This token does not grant access to this item".to_string(),
         ));
@@ -231,7 +258,7 @@ pub async fn delete_item(
     let item = state.db.get_item(id).await?.ok_or(ApiError::NotFound)?;
     let list_id = item.list_id;
 
-    if list_id != token.list_id {
+    if state.auth_required && list_id != token.list_id {
         return Err(ApiError::Forbidden(
             "This token does not grant access to this item".to_string(),
         ));
@@ -270,7 +297,17 @@ pub async fn sync_mutations(
     for (idx, mutation) in req.mutations.iter().enumerate() {
         let list_id = mutation.list_id();
 
-        if list_id != token.list_id {
+        if let Err(msg) = mutation.validate() {
+            tracing::warn!(
+                mutation_type = mutation.mutation_type(),
+                target_id = %mutation.target_id(),
+                error = %msg,
+                "Rejected mutation: validation failed"
+            );
+            return Err(ApiError::BadRequest(msg));
+        }
+
+        if state.auth_required && list_id != token.list_id {
             tracing::warn!(
                 mutation_type = mutation.mutation_type(),
                 target_id = %mutation.target_id(),
@@ -315,12 +352,17 @@ pub async fn sync_mutations(
         }
     }
 
-    // Return only the mutations for this list since the client's last sync.
+    // Return only the mutations for this list since the client's last sync
+    // (every list when auth is bypassed — there is no scope to filter by).
     let last_sync = req.last_sync_timestamp.unwrap_or(0);
-    let mutation_tuples = state
-        .db
-        .get_mutations_since_unified_for_list(last_sync, token.list_id)
-        .await?;
+    let mutation_tuples = if state.auth_required {
+        state
+            .db
+            .get_mutations_since_unified_for_list(last_sync, token.list_id)
+            .await?
+    } else {
+        state.db.get_mutations_since_unified(last_sync).await?
+    };
 
     let mutations: Vec<Mutation> = mutation_tuples
         .into_iter()
@@ -341,7 +383,9 @@ pub async fn sync_mutations(
 
 /// GET /api/ws - WebSocket endpoint for real-time sync
 pub async fn websocket_handler(ws: WebSocketUpgrade, State(state): State<AppState>) -> Response {
-    ws.on_upgrade(|socket| handle_websocket(socket, state))
+    ws.max_message_size(crate::router::WS_MAX_MESSAGE_BYTES)
+        .max_frame_size(crate::router::WS_MAX_MESSAGE_BYTES)
+        .on_upgrade(|socket| handle_websocket(socket, state))
 }
 
 /// Wait for the client's first `Auth` message, verify every token, and send `AuthAck`.
@@ -515,6 +559,15 @@ async fn handle_websocket(socket: WebSocket, state: AppState) {
 
                                 let list_id = mutation.list_id();
 
+                                if let Err(msg) = mutation.validate() {
+                                    warn!(
+                                        mutation_type = mutation.mutation_type(),
+                                        error = %msg,
+                                        "WS client sent invalid mutation; ignoring"
+                                    );
+                                    continue;
+                                }
+
                                 if !bypass_auth_recv && !authorized_recv.contains(&list_id) {
                                     warn!(
                                         list_id = %list_id,
@@ -668,11 +721,13 @@ pub async fn create_list_token(
 pub async fn create_list_token_authenticated(
     State(state): State<AppState>,
     Path(list_id): Path<Uuid>,
+    headers: HeaderMap,
     Query(token_query): Query<TokenQuery>,
     Json(req): Json<CreateTokenRequest>,
 ) -> Result<Json<CreateTokenResponse>, AuthError> {
-    // Verify token
-    let token_info = verify_token_string(&token_query.token, state.db.pool()).await?;
+    // Verify token (Authorization header preferred, ?token= accepted)
+    let presented = raw_token(&headers, &token_query)?;
+    let token_info = verify_token_string(&presented, state.db.pool()).await?;
 
     // Verify the token grants access to this list
     if token_info.list_id != list_id {
@@ -719,16 +774,18 @@ pub async fn create_list_token_authenticated(
 /// This allows self-revocation (useful for "sign out" or security purposes).
 pub async fn revoke_list_token(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Query(token_query): Query<TokenQuery>,
 ) -> Result<StatusCode, AuthError> {
-    // Verify token
-    let token_info = verify_token_string(&token_query.token, state.db.pool()).await?;
+    // Verify token (Authorization header preferred, ?token= accepted)
+    let presented = raw_token(&headers, &token_query)?;
+    let token_info = verify_token_string(&presented, state.db.pool()).await?;
 
     // Require write permission to revoke tokens
     require_write(&token_info)?;
 
     // Revoke the token
-    revoke_token(state.db.pool(), &token_query.token)
+    revoke_token(state.db.pool(), &presented)
         .await
         .map_err(|_| AuthError::InternalError)?;
 
@@ -743,10 +800,12 @@ pub async fn revoke_list_token(
 /// The token itself is passed via query parameter.
 pub async fn get_token_info(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Query(token_query): Query<TokenQuery>,
 ) -> Result<Json<TokenInfoResponse>, AuthError> {
-    // Verify token
-    let token_info = verify_token_string(&token_query.token, state.db.pool()).await?;
+    // Verify token (Authorization header preferred, ?token= accepted)
+    let presented = raw_token(&headers, &token_query)?;
+    let token_info = verify_token_string(&presented, state.db.pool()).await?;
 
     // Get list details
     let list = state

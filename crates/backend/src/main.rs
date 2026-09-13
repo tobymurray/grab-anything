@@ -1,20 +1,21 @@
 use anyhow::Context;
-use axum::{
-    Router,
-    http::HeaderValue,
-    routing::{get, post},
-};
+use axum::http::HeaderValue;
 use tower::ServiceBuilder;
 use tower_http::{
     cors::{AllowOrigin, Any, CorsLayer},
     request_id::{MakeRequestUuid, PropagateRequestIdLayer, SetRequestIdLayer},
-    services::ServeDir,
     trace::TraceLayer,
 };
 use tracing::info;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
-use backend::{config::Config, db::Database, handlers, state::AppState};
+use backend::{
+    config::Config,
+    db::Database,
+    rate_limit::{RateLimiter, RateLimits},
+    router::{RouterOptions, build_router, loggable_uri},
+    state::AppState,
+};
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -68,7 +69,9 @@ async fn main() -> anyhow::Result<()> {
     // Middleware stack (ServiceBuilder applies outermost-first):
     // 1. SetRequestId  – generates X-Request-Id for each request
     // 2. PropagateRequestId – copies it to the response
-    // 3. TraceLayer – creates a tracing span that includes the request ID
+    // 3. TraceLayer – creates a tracing span that includes the request ID.
+    //    Only the URI *path* is recorded: query strings may carry capability
+    //    tokens and must never reach the logs.
     // 4. CORS
     let middleware = ServiceBuilder::new()
         .layer(SetRequestIdLayer::x_request_id(MakeRequestUuid))
@@ -83,38 +86,27 @@ async fn main() -> anyhow::Result<()> {
                 tracing::info_span!(
                     "request",
                     method = %req.method(),
-                    uri = %req.uri(),
+                    path = loggable_uri(req.uri()),
                     request_id,
                 )
             }),
         )
         .layer(cors);
 
-    // Build router
-    let app = Router::new()
-        // API routes
-        .route("/api/items", get(handlers::get_items))
-        .route("/api/items", post(handlers::create_item))
-        .route("/api/items/{id}", post(handlers::update_item))
-        .route("/api/items/{id}", axum::routing::delete(handlers::delete_item))
-        .route("/api/lists", get(handlers::get_lists))
-        .route("/api/lists", post(handlers::create_list))
-        .route("/api/sync", post(handlers::sync_mutations))
-        .route("/api/ws", get(handlers::websocket_handler))
-        // Capability token management
-        .route("/api/lists/{list_id}/tokens", post(handlers::create_list_token))
-        .route(
-            "/api/lists/{list_id}/tokens/authorized",
-            post(handlers::create_list_token_authenticated),
-        )
-        .route("/api/tokens/revoke", axum::routing::delete(handlers::revoke_list_token))
-        .route("/api/tokens/info", get(handlers::get_token_info))
-        // Health check
-        .route("/health", get(|| async { "OK" }))
-        .layer(middleware)
-        .with_state(state)
-        // Serve static files - must be last
-        .fallback_service(ServeDir::new(&config.static_files_path).append_index_html_on_directories(true));
+    let rate_limits = RateLimits {
+        general: RateLimiter::per_minute(config.rate_limit_per_minute),
+        unauthenticated: RateLimiter::per_minute(config.rate_limit_unauth_per_minute),
+        trust_proxy_headers: config.trust_proxy_headers,
+    };
+
+    let app = build_router(
+        state,
+        RouterOptions {
+            rate_limits,
+            static_files_path: Some(config.static_files_path.clone()),
+        },
+    )
+    .layer(middleware);
 
     info!("🌐 Starting server on {}", config.bind_address);
 
@@ -127,7 +119,14 @@ async fn main() -> anyhow::Result<()> {
     info!("");
     info!("🎯 Ready to accept connections!");
 
-    axum::serve(listener, app).await.context("Server error")?;
+    // into_make_service_with_connect_info exposes the peer address to the
+    // rate limiter (ConnectInfo<SocketAddr>).
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .await
+    .context("Server error")?;
 
     Ok(())
 }

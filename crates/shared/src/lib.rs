@@ -549,6 +549,65 @@ pub enum WsMessage {
     },
 }
 
+// ============================================================================
+// Input validation
+// ============================================================================
+
+/// Maximum length, in Unicode scalar values, of any user-supplied text field
+/// (item titles, list names). Shared between client and server so both reject
+/// the same inputs.
+pub const MAX_TEXT_LEN: usize = 1_000;
+
+/// Validate a user-supplied text field: at most [`MAX_TEXT_LEN`] characters and
+/// no control characters other than tab.
+pub fn validate_text(field: &str, value: &str) -> Result<(), String> {
+    let len = value.chars().count();
+    if len > MAX_TEXT_LEN {
+        return Err(format!("{field} is too long ({len} chars, max {MAX_TEXT_LEN})"));
+    }
+    if value.chars().any(|c| c.is_control() && c != '\t') {
+        return Err(format!("{field} contains control characters"));
+    }
+    Ok(())
+}
+
+/// Validate a position: it must be a finite number. `NaN` or `±inf` would make
+/// every `partial_cmp().unwrap()` sort in this crate panic.
+pub fn validate_position(field: &str, value: f64) -> Result<(), String> {
+    if value.is_finite() {
+        Ok(())
+    } else {
+        Err(format!("{field} must be a finite number, got {value}"))
+    }
+}
+
+impl Mutation {
+    /// Validate every user-controlled field of this mutation.
+    ///
+    /// Servers call this before applying a mutation received over the wire;
+    /// clients call it before queueing one so a bad value never gets stuck in
+    /// the pending queue.
+    pub fn validate(&self) -> Result<(), String> {
+        match self {
+            Mutation::ListAdd(list) => {
+                validate_text("list name", &list.name)?;
+                validate_position("list position", list.position)
+            }
+            Mutation::ListUpdateName { name, .. } => validate_text("list name", name),
+            Mutation::ListUpdatePosition { position, .. } => validate_position("list position", *position),
+            Mutation::ListDelete(_) => Ok(()),
+            Mutation::ItemAdd(item) => {
+                validate_text("item title", &item.title)?;
+                validate_position("item position", item.position)
+            }
+            Mutation::ItemUpdateTitle { title, .. } => validate_text("item title", title),
+            Mutation::ItemSetComplete { .. } => Ok(()),
+            Mutation::ItemUpdatePosition { position, .. } => validate_position("item position", *position),
+            Mutation::ItemDelete { .. } => Ok(()),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1984,5 +2043,71 @@ mod tests {
 
         let decoded_pong: WsMessage = serde_json::from_str(&pong_json).unwrap();
         assert!(matches!(decoded_pong, WsMessage::Pong));
+    }
+
+    // ── Input validation ─────────────────────────────────────────────────────
+
+    #[test]
+    fn test_validate_text_accepts_normal_and_max_length() {
+        assert!(validate_text("t", "Buy milk").is_ok());
+        assert!(validate_text("t", "").is_ok());
+        assert!(validate_text("t", "tab\tok").is_ok());
+        let max = "x".repeat(MAX_TEXT_LEN);
+        assert!(validate_text("t", &max).is_ok());
+    }
+
+    #[test]
+    fn test_validate_text_rejects_too_long_and_control_chars() {
+        let too_long = "x".repeat(MAX_TEXT_LEN + 1);
+        assert!(validate_text("t", &too_long).is_err());
+        assert!(validate_text("t", "a\u{0000}b").is_err());
+        assert!(validate_text("t", "line\nbreak").is_err());
+    }
+
+    #[test]
+    fn test_validate_position_rejects_non_finite() {
+        assert!(validate_position("p", 1.5).is_ok());
+        assert!(validate_position("p", -1e300).is_ok());
+        assert!(validate_position("p", f64::NAN).is_err());
+        assert!(validate_position("p", f64::INFINITY).is_err());
+        assert!(validate_position("p", f64::NEG_INFINITY).is_err());
+    }
+
+    #[test]
+    fn test_mutation_validate_covers_every_user_field() {
+        let list_id = Uuid::now_v7();
+        let ok_item = Item::new_with_timestamp(list_id, "Milk", 1.0, 1);
+        assert!(Mutation::ItemAdd(ok_item.clone()).validate().is_ok());
+
+        let mut bad_title = ok_item.clone();
+        bad_title.title = "x".repeat(MAX_TEXT_LEN + 1);
+        assert!(Mutation::ItemAdd(bad_title).validate().is_err());
+
+        let mut bad_pos = ok_item.clone();
+        bad_pos.position = f64::NAN;
+        assert!(Mutation::ItemAdd(bad_pos).validate().is_err());
+
+        assert!(Mutation::ItemUpdatePosition {
+            id: ok_item.id,
+            list_id,
+            position: f64::INFINITY,
+            updated_at: 2,
+        }
+        .validate()
+        .is_err());
+        assert!(Mutation::ListUpdateName {
+            id: list_id,
+            name: "a\u{0007}".to_string(),
+            updated_at: 2,
+        }
+        .validate()
+        .is_err());
+        assert!(Mutation::ListDelete(list_id).validate().is_ok());
+        assert!(Mutation::ItemDelete {
+            id: ok_item.id,
+            list_id
+        }
+        .validate()
+        .is_ok());
     }
 }
