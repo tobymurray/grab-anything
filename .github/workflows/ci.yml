@@ -135,3 +135,83 @@ jobs:
     
     - name: Run clippy (workspace)
       run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+
+    # The frontend's own tests only compile for wasm32; `cargo test --workspace`
+    # on the native target never sees them, so type errors in frontend test code
+    # were invisible to CI (AUDIT.md R10).
+    - name: Check frontend (wasm32, all targets)
+      run: cargo check -p frontend --all-targets --target wasm32-unknown-unknown
+
+  e2e:
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v6
+
+    - name: Install Rust
+      uses: dtolnay/rust-toolchain@stable
+      with:
+        targets: wasm32-unknown-unknown
+
+    - name: Install Trunk
+      uses: jetli/trunk-action@v0.5.1
+      with:
+        version: 'latest'
+
+    - name: Cache cargo registry
+      uses: actions/cache@v5
+      with:
+        path: ~/.cargo/registry
+        key: ${{ runner.os }}-cargo-registry-${{ hashFiles('**/Cargo.lock') }}
+
+    - name: Cache cargo index
+      uses: actions/cache@v5
+      with:
+        path: ~/.cargo/git
+        key: ${{ runner.os }}-cargo-git-${{ hashFiles('**/Cargo.lock') }}
+
+    - name: Cache cargo build
+      uses: actions/cache@v5
+      with:
+        path: target
+        key: ${{ runner.os }}-cargo-build-target-${{ hashFiles('**/Cargo.lock') }}
+
+    # global-setup.ts spawns target/debug/backend and `trunk serve`.
+    - name: Build backend (debug)
+      run: cargo build -p backend
+
+    - name: Install Node
+      uses: actions/setup-node@v4
+      with:
+        node-version: 22
+        cache: npm
+        cache-dependency-path: e2e/package-lock.json
+
+    - name: Install e2e dependencies
+      working-directory: ./e2e
+      run: npm ci
+
+    - name: Install Playwright browsers
+      working-directory: ./e2e
+      run: npx playwright install --with-deps
+
+    - name: Run Playwright suite (firefox, webkit, chromium)
+      working-directory: ./e2e
+      run: npx playwright test
+
+    - name: Upload Playwright test results
+      if: failure()
+      uses: actions/upload-artifact@v7
+      with:
+        name: e2e-test-results
+        path: e2e/test-results/
+        if-no-files-found: ignore
+        retention-days: 7
+
+    - name: Upload Playwright HTML report
+      if: failure()
+      uses: actions/upload-artifact@v7
+      with:
+        name: e2e-playwright-report
+        path: e2e/playwright-report/
+        if-no-files-found: ignore
+        retention-days: 7
