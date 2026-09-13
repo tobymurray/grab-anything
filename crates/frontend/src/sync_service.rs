@@ -39,6 +39,9 @@ pub enum SyncError {
     /// Token authentication failure (revoked, expired, or invalid)
     /// Sync will fail but local operations continue
     TokenAuthenticationFailed { message: String },
+
+    /// The list was deleted on the server; the local copy should be discarded.
+    ListDeleted,
 }
 
 impl SyncError {
@@ -54,6 +57,7 @@ impl SyncError {
             SyncError::ForeignKeyViolation { .. } => false,
             // Token auth failures are NOT retriable - user needs new token
             SyncError::TokenAuthenticationFailed { .. } => false,
+            SyncError::ListDeleted => false,
         }
     }
 
@@ -72,23 +76,31 @@ impl SyncError {
                 format!("Sync conflict: {}", message)
             }
             SyncError::TokenAuthenticationFailed { message } => {
-                format!("Sync disabled: {}. Local edits will continue working.", message)
+                format!(
+                    "Access to this list was removed ({}). Your copy stays on this device but no longer syncs; ask for a new share link.",
+                    message
+                )
             }
+            SyncError::ListDeleted => "This list was deleted on another device.".to_string(),
         }
     }
 
     /// Parse HTTP status and body into appropriate error type
     fn from_http_error(status: u16, body: String) -> Self {
-        // Check for token authentication failure
+        let (errcode, message) = parse_error_body(&body);
+        if status == 410 || errcode.as_deref() == Some("LIST_DELETED") {
+            return SyncError::ListDeleted;
+        }
         if status == 403 {
             return SyncError::TokenAuthenticationFailed {
-                message: if body.is_empty() {
+                message: if message.is_empty() {
                     "Token revoked or expired".to_string()
                 } else {
-                    body
+                    message
                 },
             };
         }
+        let body = message;
 
         // Check for foreign key violation (list doesn't exist)
         if status == 400 && body.contains("list") && body.contains("does not exist") {
@@ -132,6 +144,17 @@ impl SyncError {
         );
         console::error_1(&error.clone().into());
         SyncError::Network(error)
+    }
+}
+
+/// Splits a `{"errcode": ..., "error": ...}` body into its parts; a non-JSON body is the message.
+fn parse_error_body(body: &str) -> (Option<String>, String) {
+    match serde_json::from_str::<serde_json::Value>(body) {
+        Ok(value) if value.is_object() => (
+            value["errcode"].as_str().map(str::to_string),
+            value["error"].as_str().unwrap_or(body).to_string(),
+        ),
+        _ => (None, body.to_string()),
     }
 }
 
@@ -490,5 +513,27 @@ mod tests {
         assert!(!item.completed);
         assert_eq!(item.position, "a0");
         assert_eq!(item.updated_at, 1700000001000);
+    }
+
+    #[test]
+    fn test_from_http_error_reads_errcode_bodies() {
+        let deleted = SyncError::from_http_error(410, r#"{"errcode":"LIST_DELETED","error":"gone"}"#.into());
+        assert!(matches!(deleted, SyncError::ListDeleted));
+        assert!(!deleted.is_retriable());
+
+        let revoked = SyncError::from_http_error(403, r#"{"errcode":"TOKEN_REVOKED","error":"revoked"}"#.into());
+        match revoked {
+            SyncError::TokenAuthenticationFailed { message } => assert_eq!(message, "revoked"),
+            other => panic!("unexpected {other:?}"),
+        }
+
+        let bad = SyncError::from_http_error(400, r#"{"errcode":"BAD_REQUEST","error":"nope"}"#.into());
+        match bad {
+            SyncError::ClientError { message, .. } => assert_eq!(message, "nope"),
+            other => panic!("unexpected {other:?}"),
+        }
+
+        let plain = SyncError::from_http_error(403, "plain text".into());
+        assert!(matches!(plain, SyncError::TokenAuthenticationFailed { .. }));
     }
 }

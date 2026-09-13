@@ -51,7 +51,7 @@ onboarding friction and no identity data on the server.
 | Scope | one list × {`read`, `write`} |
 | Expiry | supported server-side (`expires_at`), but the frontend always mints with `null`, so tokens never expire in practice |
 | Rotation | none |
-| Revocation | `DELETE /api/tokens/revoke?token=` revokes **the token presented**. There is no listing of a list's tokens and no way to revoke a token you do not hold. A leaked share token you no longer have cannot be revoked except by deleting the list. (AUDIT R1f) |
+| Revocation | `DELETE /api/tokens/revoke?token=` revokes **the token presented**. There is no listing of a list's tokens and no way to revoke a token you do not hold. A leaked share token you no longer have cannot be revoked except by deleting the list. (AUDIT R1f) Deleting the list keeps its token rows (marked by the list tombstone) so holders receive `LIST_DELETED` rather than an indistinguishable 403. |
 | Bootstrap | `POST /api/lists` (no token) creates the list; `POST /api/lists/{id}/tokens` mints the first token with no auth **only while the list has zero tokens**. After that a write token is required to mint more. |
 
 ## Threats and their status

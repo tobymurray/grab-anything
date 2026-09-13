@@ -246,7 +246,12 @@ queued, mirroring the server's rules.
   (`share_tokens` table, with `permission`, optional `expires_at`, `revoked_at`)
 - A token grants `read` or `write` on **exactly one list**
 - `ExtractToken` (an Axum extractor) reads `Authorization: Bearer <token>` or the
-  `?token=` query parameter and yields a verified `TokenInfo`; failure is HTTP 403
+  `?token=` query parameter and yields a verified `TokenInfo`. Every error is a JSON
+  body `{ "errcode", "error" }`: `TOKEN_UNKNOWN` / `TOKEN_REVOKED` / `TOKEN_EXPIRED` /
+  `INSUFFICIENT_PERMISSION` (403) and `LIST_DELETED` (410). Tokens are **not** deleted
+  with their list, so a device that was offline during a deletion learns "gone" rather
+  than "forbidden" and drops the list (`ItemStore::forget_list`); a revoked token keeps
+  the local copy but stops syncing that list (`revoked_lists`)
 - Enforced on: `GET/POST /api/items`, `POST/DELETE /api/items/{id}`, `GET /api/lists`,
   `POST /api/sync` (writes additionally call `require_write`). `POST /api/sync` compares
   every mutation's `list_id()` against the token's list
@@ -519,8 +524,6 @@ See [AUDIT.md](./AUDIT.md) for the complete, dated risk assessment and
 
 - Conflict resolution is whole-entity last-write-wins on device wall clocks; the server
   applies updates without its own LWW guard (AUDIT R4, R5)
-- A list deleted on the server is not detected by a device that was offline once its
-  token has been cascade-deleted (the sync 403s instead of saying "gone")
 
 Resolved and no longer issues (kept here so nobody re-fixes them): CORS allowlist is
 enforced; WebSocket reconnect has exponential backoff; HTTP sync fires on WS reconnect;

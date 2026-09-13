@@ -18,8 +18,8 @@ use uuid::Uuid;
 
 use crate::{
     capability::{
-        AuthError, ExtractToken, TokenQuery, create_bootstrap_token_if_none, create_token, raw_token, require_write,
-        revoke_token, verify_token, verify_token_string,
+        AuthError, ExtractToken, TokenQuery, create_bootstrap_token_if_none, create_token, error_response, raw_token,
+        require_write, revoke_token, verify_token,
     },
     models::{
         CreateItemRequest, CreateListRequest, CreateTokenRequest, CreateTokenResponse, DbItem, DbList,
@@ -35,6 +35,7 @@ pub enum ApiError {
     NotFound,
     BadRequest(String),
     Forbidden(String),
+    Auth(AuthError),
 }
 
 impl IntoResponse for ApiError {
@@ -42,11 +43,12 @@ impl IntoResponse for ApiError {
         match self {
             ApiError::Database(e) => {
                 error!("Database error: {}", e);
-                (StatusCode::INTERNAL_SERVER_ERROR, "Database error").into_response()
+                error_response(StatusCode::INTERNAL_SERVER_ERROR, "DATABASE_ERROR", "Database error")
             }
-            ApiError::NotFound => (StatusCode::NOT_FOUND, "Not found").into_response(),
-            ApiError::BadRequest(msg) => (StatusCode::BAD_REQUEST, msg).into_response(),
-            ApiError::Forbidden(msg) => (StatusCode::FORBIDDEN, msg).into_response(),
+            ApiError::NotFound => error_response(StatusCode::NOT_FOUND, "NOT_FOUND", "Not found"),
+            ApiError::BadRequest(msg) => error_response(StatusCode::BAD_REQUEST, "BAD_REQUEST", &msg),
+            ApiError::Forbidden(msg) => error_response(StatusCode::FORBIDDEN, "FORBIDDEN", &msg),
+            ApiError::Auth(e) => e.into_response(),
         }
     }
 }
@@ -59,13 +61,7 @@ impl From<anyhow::Error> for ApiError {
 
 impl From<AuthError> for ApiError {
     fn from(e: AuthError) -> Self {
-        match e {
-            AuthError::InvalidToken => ApiError::Forbidden("Invalid, expired, or revoked capability token".to_string()),
-            AuthError::InsufficientPermission => {
-                ApiError::Forbidden("Insufficient permissions for this operation".to_string())
-            }
-            AuthError::InternalError => ApiError::Database(anyhow::anyhow!("Auth internal error")),
-        }
+        ApiError::Auth(e)
     }
 }
 
@@ -432,14 +428,14 @@ async fn ws_auth_phase(
     let mut authorized: HashSet<Uuid> = HashSet::new();
     for token_str in &tokens {
         match verify_token(state.db.pool(), token_str).await {
-            Ok(Some(info)) => {
+            Ok(info) => {
                 authorized.insert(info.list_id);
             }
-            Ok(None) => {
-                warn!("WS auth: invalid/revoked token (ignored)");
+            Err(AuthError::InternalError) => {
+                error!("WS auth: DB error verifying token");
             }
             Err(e) => {
-                error!("WS auth: DB error verifying token: {e}");
+                warn!(errcode = e.errcode(), "WS auth: token not accepted (ignored)");
             }
         }
     }
@@ -691,10 +687,10 @@ pub async fn create_list_token_authenticated(
     Json(req): Json<CreateTokenRequest>,
 ) -> Result<Json<CreateTokenResponse>, AuthError> {
     let presented = raw_token(&headers, &token_query)?;
-    let token_info = verify_token_string(&presented, state.db.pool()).await?;
+    let token_info = verify_token(state.db.pool(), &presented).await?;
 
     if token_info.list_id != list_id {
-        return Err(AuthError::InvalidToken);
+        return Err(AuthError::InsufficientPermission);
     }
 
     // Require write permission to create new tokens
@@ -737,7 +733,7 @@ pub async fn revoke_list_token(
     Query(token_query): Query<TokenQuery>,
 ) -> Result<StatusCode, AuthError> {
     let presented = raw_token(&headers, &token_query)?;
-    let token_info = verify_token_string(&presented, state.db.pool()).await?;
+    let token_info = verify_token(state.db.pool(), &presented).await?;
 
     require_write(&token_info)?;
 
@@ -760,14 +756,14 @@ pub async fn get_token_info(
     Query(token_query): Query<TokenQuery>,
 ) -> Result<Json<TokenInfoResponse>, AuthError> {
     let presented = raw_token(&headers, &token_query)?;
-    let token_info = verify_token_string(&presented, state.db.pool()).await?;
+    let token_info = verify_token(state.db.pool(), &presented).await?;
 
     let list = state
         .db
         .get_list(token_info.list_id)
         .await
         .map_err(|_| AuthError::InternalError)?
-        .ok_or(AuthError::InvalidToken)?;
+        .ok_or(AuthError::ListDeleted)?;
 
     Ok(Json(TokenInfoResponse {
         list_id: token_info.list_id,
@@ -796,7 +792,9 @@ mod tests {
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
 
         let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
-        assert_eq!(&body[..], b"invalid input");
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["errcode"], "BAD_REQUEST");
+        assert_eq!(json["error"], "invalid input");
     }
 
     /// A distinct message must produce a distinct body — this catches any
@@ -808,7 +806,8 @@ mod tests {
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
 
         let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
-        assert_eq!(body, msg.as_bytes());
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["error"], msg);
     }
 
     #[tokio::test]

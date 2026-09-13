@@ -42,6 +42,8 @@ pub struct ItemStore {
     gap_detected: RwSignal<u64>,
     sync_in_flight: StoredValue<bool>,
     unclaimable_lists: StoredValue<HashSet<Uuid>>,
+    /// Lists whose token the server rejected; kept locally but no longer synced.
+    revoked_lists: StoredValue<HashSet<Uuid>>,
     storage_ready: StoredValue<bool>,
 }
 
@@ -187,6 +189,7 @@ impl ItemStore {
             gap_detected,
             sync_in_flight: StoredValue::new(false),
             unclaimable_lists: StoredValue::new(HashSet::new()),
+            revoked_lists: StoredValue::new(HashSet::new()),
             storage_ready: StoredValue::new(false),
         };
 
@@ -597,6 +600,14 @@ impl ItemStore {
                     });
                     cursors_write(&self.cursors.get_value());
                 }
+                Err(SyncError::ListDeleted) => {
+                    log_debug!(
+                        "🗑️  {} sync: list {} was deleted on the server; dropping it",
+                        _label,
+                        list_id
+                    );
+                    self.forget_list(list_id);
+                }
                 Err(e) => {
                     log_debug!(
                         "❌ {} sync failed for list {}: {} (retriable: {})",
@@ -605,6 +616,11 @@ impl ItemStore {
                         e,
                         e.is_retriable()
                     );
+                    if matches!(e, SyncError::TokenAuthenticationFailed { .. }) {
+                        self.revoked_lists.update_value(|r| {
+                            r.insert(list_id);
+                        });
+                    }
                     if !e.is_retriable() && !group.is_empty() {
                         self.failed_mutations.update(|failed| {
                             for mutation in &group {
@@ -624,8 +640,43 @@ impl ItemStore {
         }
     }
 
+    /// Drop a list the server reports as deleted: its items, pending mutations, token and cursor.
+    fn forget_list(&self, list_id: Uuid) {
+        let removed_items: Vec<Uuid> = self
+            .items
+            .with_untracked(|items| items.iter().filter(|i| i.list_id == list_id).map(|i| i.id).collect());
+        self.items.update(|items| items.retain(|i| i.list_id != list_id));
+        self.lists.update(|lists| lists.retain(|l| l.id != list_id));
+        self.pending_mutations.update(|pending| {
+            pending.retain(|m| m.list_id() != list_id);
+            self.db.with_value(|db| persist_pending(pending, db));
+        });
+        let token = self.tokens_by_list.with_untracked(|t| t.get(&list_id).cloned());
+        self.tokens_by_list.update(|t| {
+            t.remove(&list_id);
+        });
+        if let Some(token) = token {
+            self.known_tokens.update(|t| t.retain(|k| *k != token));
+        }
+        self.cursors.update_value(|c| {
+            c.remove(&list_id);
+        });
+        cursors_write(&self.cursors.get_value());
+        if self.current_list_id.get_untracked() == list_id {
+            self.current_list_id.set(Uuid::nil());
+        }
+        self.db.with_value(|db| {
+            for id in removed_items {
+                db.delete(id);
+            }
+            db.delete_list(list_id);
+            db.delete_token(list_id);
+        });
+    }
+
     fn sync_targets(&self, lists_with_pending: impl Iterator<Item = Uuid>, scope: SyncScope) -> Vec<Uuid> {
-        let mut targets: Vec<Uuid> = lists_with_pending.collect();
+        let revoked = self.revoked_lists.get_value();
+        let mut targets: Vec<Uuid> = lists_with_pending.filter(|id| !revoked.contains(id)).collect();
         if scope == SyncScope::AllKnownLists {
             let with_token = self
                 .tokens_by_list
@@ -634,7 +685,7 @@ impl ItemStore {
                 .lists
                 .with_untracked(|l| l.iter().map(|l| l.id).collect::<Vec<_>>());
             for id in with_token.into_iter().chain(local) {
-                if !targets.contains(&id) {
+                if !targets.contains(&id) && !revoked.contains(&id) {
                     targets.push(id);
                 }
             }

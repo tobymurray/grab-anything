@@ -32,18 +32,18 @@ pub struct TokenQuery {
 /// The bearer token from `Authorization`, else the `?token=` query value.
 pub fn raw_token(headers: &axum::http::HeaderMap, query: &TokenQuery) -> Result<String, AuthError> {
     if let Some(auth_header) = headers.get(AUTHORIZATION) {
-        let header_val = auth_header.to_str().map_err(|_| AuthError::InvalidToken)?;
+        let header_val = auth_header.to_str().map_err(|_| AuthError::UnknownToken)?;
         return header_val
             .strip_prefix("Bearer ")
             .map(|t| t.trim().to_string())
             .filter(|t| !t.is_empty())
-            .ok_or(AuthError::InvalidToken);
+            .ok_or(AuthError::UnknownToken);
     }
     query
         .token
         .clone()
         .filter(|t| !t.is_empty())
-        .ok_or(AuthError::InvalidToken)
+        .ok_or(AuthError::UnknownToken)
 }
 
 /// Yields the request's verified [`TokenInfo`].
@@ -68,7 +68,7 @@ impl FromRequestParts<AppState> for ExtractToken {
             .unwrap_or_default();
         let token_str = raw_token(&parts.headers, &query)?;
 
-        let token_info = verify_token_string(&token_str, state.db.pool()).await?;
+        let token_info = verify_token(state.db.pool(), &token_str).await?;
         Ok(ExtractToken(token_info))
     }
 }
@@ -135,11 +135,10 @@ pub struct TokenInfo {
 /// - Ok(Some(TokenInfo)) if token is valid and not revoked/expired
 /// - Ok(None) if token is invalid or revoked/expired
 /// - Err if database error occurs
-pub async fn verify_token(pool: &SqlitePool, token: &str) -> Result<Option<TokenInfo>> {
+pub async fn verify_token(pool: &SqlitePool, token: &str) -> Result<TokenInfo, AuthError> {
     let token_hash = hash_token(token);
     let now = chrono::Utc::now().timestamp_millis();
 
-    // Query the database for the token
     let row = sqlx::query(
         r#"
         SELECT list_id, permission, created_at, expires_at, revoked_at
@@ -150,44 +149,49 @@ pub async fn verify_token(pool: &SqlitePool, token: &str) -> Result<Option<Token
     .bind(&token_hash)
     .fetch_optional(pool)
     .await
-    .context("Failed to verify token")?;
+    .map_err(|_| AuthError::InternalError)?;
 
     let Some(row) = row else {
-        return Ok(None);
+        return Err(AuthError::UnknownToken);
     };
 
-    // Check if token is revoked
-    let revoked_at: Option<i64> = row.try_get("revoked_at")?;
+    let revoked_at: Option<i64> = row.try_get("revoked_at").map_err(|_| AuthError::InternalError)?;
     if revoked_at.is_some() {
-        return Ok(None);
+        return Err(AuthError::RevokedToken);
     }
 
-    // Check if token is expired
-    let expires_at: Option<i64> = row.try_get("expires_at")?;
+    let expires_at: Option<i64> = row.try_get("expires_at").map_err(|_| AuthError::InternalError)?;
     if let Some(exp) = expires_at
         && now > exp
     {
-        return Ok(None);
+        return Err(AuthError::ExpiredToken);
     }
 
-    // Parse list_id
-    let list_id_str: String = row.try_get("list_id")?;
-    let list_id = Uuid::parse_str(&list_id_str).context("Invalid list_id in token")?;
+    let list_id_str: String = row.try_get("list_id").map_err(|_| AuthError::InternalError)?;
+    let list_id = Uuid::parse_str(&list_id_str).map_err(|_| AuthError::InternalError)?;
 
-    // Parse permission
-    let permission_str: String = row.try_get("permission")?;
+    let deleted: Option<(i64,)> = sqlx::query_as("SELECT deleted_at FROM deleted_lists WHERE list_id = ?")
+        .bind(&list_id_str)
+        .fetch_optional(pool)
+        .await
+        .map_err(|_| AuthError::InternalError)?;
+    if deleted.is_some() {
+        return Err(AuthError::ListDeleted);
+    }
+
+    let permission_str: String = row.try_get("permission").map_err(|_| AuthError::InternalError)?;
     let permission = permission_str
         .parse::<Permission>()
-        .map_err(|_| anyhow::anyhow!("Invalid permission: {}", permission_str))?;
+        .map_err(|_| AuthError::InternalError)?;
 
-    let created_at: i64 = row.try_get("created_at")?;
+    let created_at: i64 = row.try_get("created_at").map_err(|_| AuthError::InternalError)?;
 
-    Ok(Some(TokenInfo {
+    Ok(TokenInfo {
         list_id,
         permission,
         created_at,
         expires_at,
-    }))
+    })
 }
 
 /// Create a new capability token for a list
@@ -395,33 +399,63 @@ mod tests {
     }
 }
 
-/// Helper to verify a token string
-/// Returns the token info if valid
-pub async fn verify_token_string(token: &str, pool: &SqlitePool) -> Result<TokenInfo, AuthError> {
-    verify_token(pool, token)
-        .await
-        .map_err(|_| AuthError::InternalError)?
-        .ok_or(AuthError::InvalidToken)
-}
-
 /// Authorization errors
 #[derive(Debug)]
 pub enum AuthError {
-    InvalidToken,
+    UnknownToken,
+    RevokedToken,
+    ExpiredToken,
+    ListDeleted,
     InsufficientPermission,
     InternalError,
 }
 
+impl AuthError {
+    /// The machine-readable code clients branch on.
+    pub fn errcode(&self) -> &'static str {
+        match self {
+            AuthError::UnknownToken => "TOKEN_UNKNOWN",
+            AuthError::RevokedToken => "TOKEN_REVOKED",
+            AuthError::ExpiredToken => "TOKEN_EXPIRED",
+            AuthError::ListDeleted => "LIST_DELETED",
+            AuthError::InsufficientPermission => "INSUFFICIENT_PERMISSION",
+            AuthError::InternalError => "INTERNAL_ERROR",
+        }
+    }
+
+    pub fn status(&self) -> StatusCode {
+        match self {
+            AuthError::ListDeleted => StatusCode::GONE,
+            AuthError::InternalError => StatusCode::INTERNAL_SERVER_ERROR,
+            _ => StatusCode::FORBIDDEN,
+        }
+    }
+
+    pub fn message(&self) -> &'static str {
+        match self {
+            AuthError::UnknownToken => "Unknown capability token",
+            AuthError::RevokedToken => "This capability token has been revoked",
+            AuthError::ExpiredToken => "This capability token has expired",
+            AuthError::ListDeleted => "The list this token grants access to has been deleted",
+            AuthError::InsufficientPermission => "Insufficient permissions for this operation",
+            AuthError::InternalError => "Internal server error",
+        }
+    }
+}
+
 impl IntoResponse for AuthError {
     fn into_response(self) -> Response {
-        let (status, message) = match self {
-            AuthError::InvalidToken => (StatusCode::FORBIDDEN, "Invalid, expired, or revoked capability token"),
-            AuthError::InsufficientPermission => (StatusCode::FORBIDDEN, "Insufficient permissions for this operation"),
-            AuthError::InternalError => (StatusCode::INTERNAL_SERVER_ERROR, "Internal server error"),
-        };
-
-        (status, message).into_response()
+        error_response(self.status(), self.errcode(), self.message())
     }
+}
+
+/// A JSON error body: `{"errcode": "...", "error": "..."}`.
+pub fn error_response(status: StatusCode, errcode: &str, error: &str) -> Response {
+    (
+        status,
+        axum::Json(serde_json::json!({ "errcode": errcode, "error": error })),
+    )
+        .into_response()
 }
 
 /// Helper to check write permission

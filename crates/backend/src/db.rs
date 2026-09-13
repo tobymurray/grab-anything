@@ -157,6 +157,7 @@ impl Database {
         .await?;
 
         self.convert_numeric_positions_to_keys().await?;
+        self.detach_share_tokens_from_lists().await?;
 
         // Tombstones: prevent resurrection of deleted lists
         sqlx::query(
@@ -182,8 +183,7 @@ impl Database {
                 created_at INTEGER NOT NULL,
                 expires_at INTEGER,
                 revoked_at INTEGER,
-                created_by_device_id TEXT,
-                FOREIGN KEY (list_id) REFERENCES lists(id) ON DELETE CASCADE
+                created_by_device_id TEXT
             )
             "#,
         )
@@ -231,6 +231,55 @@ impl Database {
             .execute(&self.pool)
             .await?;
         }
+        Ok(())
+    }
+
+    /// Tokens used to be cascade-deleted with their list, which made "deleted" indistinguishable
+    /// from "revoked"; rebuild the table without the foreign key if an old database still has it.
+    async fn detach_share_tokens_from_lists(&self) -> Result<()> {
+        let fks = sqlx::query("PRAGMA foreign_key_list(share_tokens)")
+            .fetch_all(&self.pool)
+            .await?;
+        if fks.is_empty() {
+            return Ok(());
+        }
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("ALTER TABLE share_tokens RENAME TO share_tokens_old")
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query(
+            r#"
+            CREATE TABLE share_tokens (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                token_hash TEXT NOT NULL UNIQUE,
+                list_id TEXT NOT NULL,
+                permission TEXT NOT NULL CHECK(permission IN ('read', 'write')),
+                created_at INTEGER NOT NULL,
+                expires_at INTEGER,
+                revoked_at INTEGER,
+                created_by_device_id TEXT
+            )
+            "#,
+        )
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            r#"
+            INSERT INTO share_tokens (id, token_hash, list_id, permission, created_at, expires_at, revoked_at, created_by_device_id)
+            SELECT id, token_hash, list_id, permission, created_at, expires_at, revoked_at, created_by_device_id
+            FROM share_tokens_old
+            "#,
+        )
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query("DROP TABLE share_tokens_old").execute(&mut *tx).await?;
+        sqlx::query("CREATE INDEX IF NOT EXISTS idx_share_tokens_hash ON share_tokens (token_hash)")
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("CREATE INDEX IF NOT EXISTS idx_share_tokens_list_id ON share_tokens (list_id)")
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
         Ok(())
     }
 

@@ -114,4 +114,36 @@ test.describe("List bootstrap under enforced auth", () => {
     await expect.poll(() => syncBodies.length, { timeout: 15_000 }).toBeGreaterThan(0);
     expect(syncBodies.every((b) => typeof b.since === "number" && b.since > 0)).toBe(true);
   });
+
+  test("a list deleted on another device disappears after reconnecting", async ({ page }) => {
+    const name = `Deleted-${Date.now()}`;
+    const listId = await navigateToList(page, name);
+    const ownerToken = await waitForToken(page, listId);
+
+    const minted = await fetch(backendUrl(`lists/${listId}/tokens/authorized`), {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${ownerToken}` },
+      body: JSON.stringify({ permission: "write", expires_at: null }),
+    });
+    expect(minted.status).toBe(200);
+    const { token: otherDevice } = (await minted.json()) as { token: string };
+
+    await page.context().setOffline(true);
+    await expect(page.locator("div.offline-banner")).toHaveClass(/visible/, { timeout: 15_000 });
+
+    const deleted = await fetch(backendUrl("sync"), {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${otherDevice}` },
+      body: JSON.stringify({ mutations: [{ ListDelete: listId }], since: 1, device_id: "other" }),
+    });
+    expect(deleted.status).toBe(200);
+    const gone = await fetch(backendUrl("items"), { headers: { Authorization: `Bearer ${ownerToken}` } });
+    expect(gone.status).toBe(410);
+
+    await page.context().setOffline(false);
+    await page.locator("button", { hasText: "Back" }).click();
+    await waitForApp(page);
+    await expect(page.locator(".list-card", { hasText: name })).toHaveCount(0, { timeout: 20_000 });
+    expect(await getTokenForList(page, listId)).toBeNull();
+  });
 });
