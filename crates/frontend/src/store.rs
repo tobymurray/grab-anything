@@ -37,22 +37,10 @@ pub struct ItemStore {
     /// when sending the `Auth` handshake; appended to when a new bootstrap
     /// or shared-link token is saved.
     known_tokens: RwSignal<Vec<String>>,
-    /// Capability token per list (`list_id` → raw token). Mirrors the IndexedDB
-    /// `tokens` store; `known_tokens` is the flat view the WS handshake uses.
-    tokens: RwSignal<HashMap<Uuid, String>>,
-    /// Per-list `last_sync_timestamp` returned by the server. In-memory only:
-    /// a reload replays the list's history once (see AUDIT R2).
-    last_sync: StoredValue<HashMap<Uuid, i64>>,
-    /// True while an HTTP sync round is in progress. Rounds are multi-step and
-    /// async, and every trigger (periodic, online, reconnect, resync) funnels
-    /// through here, so overlapping rounds must be prevented.
+    tokens_by_list: RwSignal<HashMap<Uuid, String>>,
+    last_sync_by_list: StoredValue<HashMap<Uuid, i64>>,
     sync_in_flight: StoredValue<bool>,
-    /// Lists we could not mint a bootstrap token for because the server already
-    /// has tokens for them (someone else owns the list). Not retried until reload.
     unclaimable_lists: StoredValue<HashSet<Uuid>>,
-    /// False until lists, items, the pending queue and the tokens have all been
-    /// read from IndexedDB. No network sync runs before then: a round that
-    /// starts with an empty token map would try to re-bootstrap every list.
     storage_ready: StoredValue<bool>,
 }
 
@@ -62,7 +50,7 @@ impl ItemStore {
         let lists = RwSignal::new(Vec::new());
         let pending_mutations = RwSignal::new(Vec::new());
         let failed_mutations = RwSignal::new(Vec::new());
-        let db_stored = StoredValue::new(db.clone());
+        let db_stored = StoredValue::new(db);
 
         // Initialize network status signal
         let network_online = RwSignal::new(true);
@@ -79,10 +67,7 @@ impl ItemStore {
         // Initialize sequence number
         let sequence_number = RwSignal::new(0i64);
 
-        // Tokens used by the WS auth handshake (Phase 6.3). Seeded from
-        // IndexedDB below; appended whenever a new token is minted/imported.
         let known_tokens = RwSignal::new(Vec::<String>::new());
-        let tokens = RwSignal::new(HashMap::<Uuid, String>::new());
 
         // Create WebSocket service to handle real-time sync with unified mutations
         let ws = WebSocketService::new(
@@ -114,7 +99,6 @@ impl ItemStore {
                                 "✅ Removed {} mutation(s) from pending queue (confirmed by server)",
                                 removed
                             );
-                            // Persist updated queue
                             db.with_value(|db| persist_pending(pending, db));
                         }
                     });
@@ -178,115 +162,16 @@ impl ItemStore {
             device_id,
             sequence_number,
             known_tokens,
-            tokens,
-            last_sync: StoredValue::new(HashMap::new()),
+            tokens_by_list: RwSignal::new(HashMap::new()),
+            last_sync_by_list: StoredValue::new(HashMap::new()),
             sync_in_flight: StoredValue::new(false),
             unclaimable_lists: StoredValue::new(HashSet::new()),
             storage_ready: StoredValue::new(false),
         };
 
-        // When a new token is added (bootstrap mint, share-link import) the
-        // WebSocket's authorized list set — frozen at handshake time — no longer
-        // covers it.  Cycle the connection so the next `Auth` message carries
-        // the new set.  Skip the first run so we don't reconnect on the initial
-        // empty seed.
-        let initialized = StoredValue::new(false);
-        let handshake_tokens = StoredValue::new(Vec::<String>::new());
-        let ws_for_effect = ws;
-        Effect::new(move |_| {
-            // Subscribe to the signal and compare against the set the last
-            // handshake used, so re-setting an identical set (e.g. the empty
-            // seed on a fresh device) does not cycle the connection.
-            let current = known_tokens.get();
-            let changed = handshake_tokens.with_value(|prev| *prev != current);
-            handshake_tokens.set_value(current);
-            if initialized.get_value() {
-                if changed {
-                    ws_for_effect.request_reconnect();
-                }
-            } else {
-                initialized.set_value(true);
-            }
-        });
+        reconnect_ws_when_tokens_change(known_tokens, ws);
+        store.restore_local_state();
 
-        // Restore local state from IndexedDB in a fixed order — lists, items,
-        // pending queue, tokens — and only then touch the network. Server state
-        // is fetched per list with that list's token; there is no
-        // unauthenticated "fetch everything" call.
-        let db_for_chain = db.clone();
-        db.load_lists(move |mut loaded_lists| {
-            log_debug!("📦 Loaded {} lists from IndexedDB", loaded_lists.len());
-            // IndexedDB returns rows in key order; the UI expects position order.
-            loaded_lists.sort_by(|a, b| a.position.total_cmp(&b.position));
-            if !loaded_lists.is_empty() {
-                let cached_default = Self::get_cached_default_list_id();
-                if cached_default != Uuid::nil() && loaded_lists.iter().any(|l| l.id == cached_default) {
-                    current_list_id.set(cached_default);
-                } else if let Some(first_list) = loaded_lists.first() {
-                    current_list_id.set(first_list.id);
-                }
-                lists.set(loaded_lists);
-            }
-
-            let db2 = db_for_chain.clone();
-            db_for_chain.load_all(move |mut loaded| {
-                log_debug!("📦 Loaded {} items from IndexedDB", loaded.len());
-                loaded.sort_by(|a, b| a.position.total_cmp(&b.position));
-                if !loaded.is_empty() {
-                    items.set(loaded);
-                }
-
-                let db3 = db2.clone();
-                db2.load_pending_mutations(move |mut mutations| {
-                    // Union with the synchronous localStorage journal: an
-                    // IndexedDB write can be aborted by a navigation that
-                    // follows it within milliseconds; the journal cannot.
-                    for m in journal_read() {
-                        if !mutations.contains(&m) {
-                            mutations.push(m);
-                        }
-                    }
-                    Mutation::sort_by_dependency(&mut mutations);
-                    if !mutations.is_empty() {
-                        log_debug!(
-                            "📦 Restored {} pending mutations from previous session",
-                            mutations.len()
-                        );
-                        // Re-apply them to the state just loaded. They are this
-                        // device's own edits, idempotent, and may be newer than
-                        // the entity rows if the entity write was the one that
-                        // got cut off.
-                        for m in &mutations {
-                            lists.update(|l| m.apply_to_lists(l));
-                            items.update(|i| m.apply_to_items(i));
-                            store.persist_entity(m);
-                        }
-                        pending_mutations.set(mutations);
-                    } else {
-                        log_debug!("ℹ️  No pending mutations to restore");
-                    }
-
-                    db3.load_all_tokens(move |stored| {
-                        let mut by_list = HashMap::new();
-                        let mut flat = Vec::new();
-                        for t in stored {
-                            if let Ok(list_id) = Uuid::parse_str(&t.list_id) {
-                                by_list.insert(list_id, t.token.clone());
-                            }
-                            flat.push(t.token);
-                        }
-                        log_debug!("🔑 Seeded {} token(s) from IndexedDB", flat.len());
-                        tokens.set(by_list);
-                        // Arms the WS handshake (the reconnect effect below).
-                        known_tokens.set(flat);
-                        store.storage_ready.set_value(true);
-                        store.initial_fetch();
-                    });
-                });
-            });
-        });
-
-        // Set up network online/offline monitoring
         store.setup_network_monitoring();
 
         // Trigger HTTP sync on WebSocket reconnect to catch missed mutations
@@ -313,70 +198,115 @@ impl ItemStore {
     pub fn apply_unified_mutation(&self, mutation: Mutation) {
         log_debug!("🔧 Applying unified mutation: {:?}", mutation.mutation_type());
 
-        // The server enforces the same rules; rejecting here keeps a bad value
-        // from ever entering the pending queue, where it would be retried forever.
         if let Err(_msg) = mutation.validate() {
             log_debug!("⛔ Rejected invalid mutation: {}", _msg);
             return;
         }
 
-        // STEP 1: Apply to local state IMMEDIATELY (local-first principle)
-        // UI updates instantly without waiting for network
-        self.lists.update(|lists| {
-            mutation.apply_to_lists(lists);
-        });
-        self.items.update(|items| {
-            mutation.apply_to_items(items);
-        });
-
-        // STEP 2: Persist the affected entity to IndexedDB (async, non-blocking)
+        self.apply_locally(&mutation);
         self.persist_entity(&mutation);
+        self.enqueue_pending(&mutation);
+        self.send_over_ws_if_subscribed(mutation);
+    }
 
-        // STEP 3: Queue for sync (ALWAYS - whether WS connected or not)
-        // This ensures offline mutations are synced via HTTP fallback
+    fn apply_locally(&self, mutation: &Mutation) {
+        self.lists.update(|lists| mutation.apply_to_lists(lists));
+        self.items.update(|items| mutation.apply_to_items(items));
+    }
+
+    fn enqueue_pending(&self, mutation: &Mutation) {
         self.pending_mutations.update(|pending| {
-            // Deduplicate: remove any existing mutation for the same target
-            pending.retain(|m: &Mutation| !m.equals_for_dedup(&mutation));
-
-            // Add new mutation to queue
+            pending.retain(|m: &Mutation| !m.equals_for_dedup(mutation));
             pending.push(mutation.clone());
-
             log_debug!("📝 Queued mutation (pending: {})", pending.len());
-
-            // Persist queue: IndexedDB plus the synchronous localStorage journal
-            // (see `persist_pending`), so a reload in the next millisecond does
-            // not lose the mutation.
             self.db.with_value(|db| persist_pending(pending, db));
         });
+    }
 
-        // STEP 4: Send via WebSocket if the current connection is authenticated
-        // for this list (instant sync). The server silently drops mutations for
-        // lists outside the AuthAck set, so anything else waits for HTTP sync.
-        // When the server echoes the mutation back it is removed from the queue.
-        if self.ws.is_subscribed(mutation.list_id()) {
-            // Get current timestamp and sequence number
-            let timestamp = shared::current_timestamp_ms();
-            let seq = self.sequence_number.get_untracked();
-
-            // Increment sequence number for next mutation
-            self.sequence_number.set(seq + 1);
-
-            // Send via WebSocket with metadata
-            self.device_id.with_value(|device_id| {
-                self.ws.send_mutation(mutation, timestamp, device_id.clone(), seq);
-            });
-
-            log_debug!("📤 Sent mutation via WebSocket (seq: {})", seq);
-        } else {
+    fn send_over_ws_if_subscribed(&self, mutation: Mutation) {
+        if !self.ws.is_subscribed(mutation.list_id()) {
             log_debug!(
                 "⚠️  WebSocket not authenticated for this list - mutation queued for HTTP sync (pending: {})",
                 self.pending_mutations.with_untracked(|p| p.len())
             );
+            return;
         }
+        let timestamp = shared::current_timestamp_ms();
+        let seq = self.sequence_number.get_untracked();
+        self.sequence_number.set(seq + 1);
+        self.device_id.with_value(|device_id| {
+            self.ws.send_mutation(mutation, timestamp, device_id.clone(), seq);
+        });
+        log_debug!("📤 Sent mutation via WebSocket (seq: {})", seq);
     }
 
-    /// Write the entity a mutation touched to IndexedDB, using the current
-    /// in-memory version (the mutation has already been applied to the signals).
+    fn restore_local_state(&self) {
+        let store = *self;
+        let db = self.db.with_value(|db| db.clone());
+        let db_for_items = db.clone();
+        db.load_lists(move |mut loaded_lists| {
+            log_debug!("📦 Loaded {} lists from IndexedDB", loaded_lists.len());
+            loaded_lists.sort_by(|a, b| a.position.total_cmp(&b.position));
+            if !loaded_lists.is_empty() {
+                let cached_default = Self::get_cached_default_list_id();
+                if cached_default != Uuid::nil() && loaded_lists.iter().any(|l| l.id == cached_default) {
+                    store.current_list_id.set(cached_default);
+                } else if let Some(first_list) = loaded_lists.first() {
+                    store.current_list_id.set(first_list.id);
+                }
+                store.lists.set(loaded_lists);
+            }
+
+            let db_for_pending = db_for_items.clone();
+            db_for_items.load_all(move |mut loaded| {
+                log_debug!("📦 Loaded {} items from IndexedDB", loaded.len());
+                loaded.sort_by(|a, b| a.position.total_cmp(&b.position));
+                if !loaded.is_empty() {
+                    store.items.set(loaded);
+                }
+
+                let db_for_tokens = db_for_pending.clone();
+                db_for_pending.load_pending_mutations(move |mut mutations| {
+                    for m in read_pending_journal() {
+                        if !mutations.contains(&m) {
+                            mutations.push(m);
+                        }
+                    }
+                    Mutation::sort_by_dependency(&mut mutations);
+                    if !mutations.is_empty() {
+                        log_debug!(
+                            "📦 Restored {} pending mutations from previous session",
+                            mutations.len()
+                        );
+                        for m in &mutations {
+                            store.apply_locally(m);
+                            store.persist_entity(m);
+                        }
+                        store.pending_mutations.set(mutations);
+                    } else {
+                        log_debug!("ℹ️  No pending mutations to restore");
+                    }
+
+                    db_for_tokens.load_all_tokens(move |stored| {
+                        let mut by_list = HashMap::new();
+                        let mut flat = Vec::new();
+                        for t in stored {
+                            if let Ok(list_id) = Uuid::parse_str(&t.list_id) {
+                                by_list.insert(list_id, t.token.clone());
+                            }
+                            flat.push(t.token);
+                        }
+                        log_debug!("🔑 Seeded {} token(s) from IndexedDB", flat.len());
+                        store.tokens_by_list.set(by_list);
+                        store.known_tokens.set(flat);
+                        store.storage_ready.set_value(true);
+                        store.initial_fetch();
+                    });
+                });
+            });
+        });
+    }
+
     fn persist_entity(&self, mutation: &Mutation) {
         self.db.with_value(|db| match mutation {
             Mutation::ListAdd(list) => db.add_list(list.clone()),
@@ -549,7 +479,7 @@ impl ItemStore {
         let online_callback = Closure::<dyn FnMut(web_sys::Event)>::new(move |_event: web_sys::Event| {
             log_debug!("🌐 Network: ONLINE - triggering immediate sync");
             network_signal.set(true);
-            store_for_online.run_sync("network-online", false);
+            store_for_online.run_sync("network-online", SyncScope::PendingOnly);
         });
 
         let _ = window.add_event_listener_with_callback("online", online_callback.as_ref().unchecked_ref());
@@ -566,20 +496,7 @@ impl ItemStore {
         offline_callback.forget(); // Keep alive for lifetime of app
     }
 
-    /// Single HTTP-sync entry point used by every trigger (periodic, network
-    /// online, WS reconnect, broadcast-overflow resync, manual).
-    ///
-    /// `label` is used only for logging.
-    ///
-    /// `force_when_empty`:
-    ///   - `false` (periodic, online): only lists with pending mutations are synced.
-    ///   - `true` (startup, reconnect, resync, manual): every list we hold a
-    ///     token for is synced too, so the per-list `last_sync` pulls whatever
-    ///     the server saw while we were away.
-    ///
-    /// Rounds are serialised through `sync_in_flight`; a trigger that arrives
-    /// mid-round is dropped, and the next periodic tick picks up its work.
-    fn run_sync(&self, label: &'static str, force_when_empty: bool) {
+    fn run_sync(&self, label: &'static str, scope: SyncScope) {
         if !self.config.enable_server_sync.get_untracked() {
             return;
         }
@@ -591,41 +508,19 @@ impl ItemStore {
             log_debug!("⏳ {} sync skipped: a round is already in flight", label);
             return;
         }
-        // Claim the slot *before* yielding: two triggers in the same tick would
-        // otherwise both pass the check above and run concurrent rounds.
         self.sync_in_flight.set_value(true);
         let store = *self;
         leptos::task::spawn_local(async move {
-            store.sync_round(label, force_when_empty).await;
+            store.sync_round(label, scope).await;
             store.sync_in_flight.set_value(false);
         });
     }
 
-    /// One HTTP sync round. The pending queue may span several lists; each
-    /// list is synced with its own token in its own request, because the
-    /// server scopes `/api/sync` to the token's list and rejects anything else.
-    async fn sync_round(&self, _label: &'static str, force_when_empty: bool) {
+    async fn sync_round(&self, _label: &'static str, scope: SyncScope) {
         let mut pending = self.pending_mutations.get_untracked();
         Mutation::sort_by_dependency(&mut pending);
         let mut groups = group_by_list(pending);
-
-        // Which lists take part in this round.
-        let mut targets: Vec<Uuid> = groups.keys().copied().collect();
-        if force_when_empty {
-            for id in self.tokens.with_untracked(|t| t.keys().copied().collect::<Vec<_>>()) {
-                if !targets.contains(&id) {
-                    targets.push(id);
-                }
-            }
-            for id in self
-                .lists
-                .with_untracked(|l| l.iter().map(|l| l.id).collect::<Vec<_>>())
-            {
-                if !targets.contains(&id) {
-                    targets.push(id);
-                }
-            }
-        }
+        let targets = self.sync_targets(groups.keys().copied(), scope);
         if targets.is_empty() {
             return;
         }
@@ -640,20 +535,18 @@ impl ItemStore {
 
         for list_id in targets {
             let group = groups.remove(&list_id).unwrap_or_default();
-            if group.is_empty() && !force_when_empty {
+            if group.is_empty() && scope == SyncScope::PendingOnly {
                 continue;
             }
 
             let Some(token) = self.ensure_token(list_id).await else {
-                // Offline, not yet registered, or owned by someone else. Leave
-                // the group in the pending queue for the next round.
                 continue;
             };
 
-            let last_sync = self.last_sync.with_value(|m| m.get(&list_id).copied());
+            let last_sync = self.last_sync_by_list.with_value(|m| m.get(&list_id).copied());
             match self.sync.sync_list(&token, group.clone(), last_sync, &device_id).await {
                 Ok((server_mutations, timestamp)) => {
-                    self.last_sync.update_value(|m| {
+                    self.last_sync_by_list.update_value(|m| {
                         m.insert(list_id, timestamp);
                     });
                     if !group.is_empty() {
@@ -697,14 +590,29 @@ impl ItemStore {
                             list_id
                         );
                     }
-                    // Retriable errors: leave the group pending for the next round.
                 }
             }
         }
     }
 
-    /// Drop exactly `group` from the pending queue (mutations queued while the
-    /// round was in flight are untouched) and persist the queue.
+    fn sync_targets(&self, lists_with_pending: impl Iterator<Item = Uuid>, scope: SyncScope) -> Vec<Uuid> {
+        let mut targets: Vec<Uuid> = lists_with_pending.collect();
+        if scope == SyncScope::AllKnownLists {
+            let with_token = self
+                .tokens_by_list
+                .with_untracked(|t| t.keys().copied().collect::<Vec<_>>());
+            let local = self
+                .lists
+                .with_untracked(|l| l.iter().map(|l| l.id).collect::<Vec<_>>());
+            for id in with_token.into_iter().chain(local) {
+                if !targets.contains(&id) {
+                    targets.push(id);
+                }
+            }
+        }
+        targets
+    }
+
     fn remove_from_pending(&self, group: &[Mutation]) {
         self.pending_mutations.update(|pending| {
             pending.retain(|m| !group.contains(m));
@@ -712,33 +620,14 @@ impl ItemStore {
         });
     }
 
-    /// Return the capability token for `list_id`, bootstrapping one if this
-    /// device created the list and has not registered it with the server yet:
-    /// `POST /api/lists` (idempotent) then `POST /api/lists/{id}/tokens`.
-    ///
-    /// `None` means "cannot sync this list right now": offline, the list is
-    /// unknown locally, or the server already has tokens for it (someone else
-    /// owns it, and the only way in is a share link).
     async fn ensure_token(&self, list_id: Uuid) -> Option<String> {
-        if let Some(token) = self.tokens.with_untracked(|t| t.get(&list_id).cloned()) {
+        if let Some(token) = self.tokens_by_list.with_untracked(|t| t.get(&list_id).cloned()) {
             return Some(token);
         }
         if self.unclaimable_lists.with_value(|u| u.contains(&list_id)) {
             return None;
         }
-        let list = self
-            .lists
-            .with_untracked(|lists| lists.iter().find(|l| l.id == list_id).cloned())
-            .or_else(|| {
-                // A list created and deleted offline is gone from `lists` but its
-                // ListAdd may still be pending; the ListAdd itself carries the data.
-                self.pending_mutations.with_untracked(|pending| {
-                    pending.iter().find_map(|m| match m {
-                        Mutation::ListAdd(l) if l.id == list_id => Some(l.clone()),
-                        _ => None,
-                    })
-                })
-            })?;
+        let list = self.list_from_state_or_pending_add(list_id)?;
 
         log_debug!("🪪 Registering list {} with the server and minting its token", list_id);
         if let Err(_e) = self.sync.register_list(&list).await {
@@ -751,8 +640,7 @@ impl ItemStore {
                 Some(minted.token)
             }
             Err(e) => {
-                if let SyncError::ClientError { status: 400, .. } = e {
-                    // "Tokens already exist" — the list is owned elsewhere.
+                if list_already_claimed(&e) {
                     log_debug!(
                         "🔒 List {} already has tokens on the server; not ours to claim",
                         list_id
@@ -768,10 +656,21 @@ impl ItemStore {
         }
     }
 
-    /// Record a token in memory (both views) and in IndexedDB. Updating
-    /// `known_tokens` makes the WS service reconnect with the new handshake.
+    fn list_from_state_or_pending_add(&self, list_id: Uuid) -> Option<List> {
+        self.lists
+            .with_untracked(|lists| lists.iter().find(|l| l.id == list_id).cloned())
+            .or_else(|| {
+                self.pending_mutations.with_untracked(|pending| {
+                    pending.iter().find_map(|m| match m {
+                        Mutation::ListAdd(l) if l.id == list_id => Some(l.clone()),
+                        _ => None,
+                    })
+                })
+            })
+    }
+
     fn remember_token(&self, list_id: Uuid, token: String, permission: String) {
-        self.tokens.update(|t| {
+        self.tokens_by_list.update(|t| {
             t.insert(list_id, token.clone());
         });
         self.known_tokens.update(|t| {
@@ -782,9 +681,6 @@ impl ItemStore {
         self.db.with_value(|db| db.save_token(list_id, token, permission));
     }
 
-    /// Fetch the server's current lists and items for every token we hold and
-    /// merge them (LWW) into local state, then run a forced sync round so
-    /// token-less local lists get registered and history is caught up.
     fn initial_fetch(&self) {
         if !self.config.enable_server_sync.get_untracked() {
             log_debug!("⏸️  Server sync disabled, skipping initial fetch");
@@ -792,16 +688,14 @@ impl ItemStore {
         }
         let store = *self;
         leptos::task::spawn_local(async move {
-            let tokens: Vec<String> = store.tokens.with_untracked(|t| t.values().cloned().collect());
+            let tokens: Vec<String> = store.tokens_by_list.with_untracked(|t| t.values().cloned().collect());
             for token in tokens {
                 store.fetch_and_merge(&token).await;
             }
-            store.run_sync("startup", true);
+            store.run_sync("startup", SyncScope::AllKnownLists);
         });
     }
 
-    /// `GET /api/lists` + `GET /api/items` with one token, merged LWW into
-    /// local state and persisted. Used at startup and when a share link is accepted.
     async fn fetch_and_merge(&self, token: &str) {
         match self.sync.fetch_lists(token).await {
             Ok(server_lists) => {
@@ -847,7 +741,7 @@ impl ItemStore {
 
             if connected && !was_connected {
                 log_debug!("🔗 WebSocket reconnected — triggering HTTP sync for missed mutations");
-                store.run_sync("ws-reconnect", true);
+                store.run_sync("ws-reconnect", SyncScope::AllKnownLists);
             }
         });
     }
@@ -865,7 +759,7 @@ impl ItemStore {
                     "📡 Broadcast overflow detected ({} total missed) — triggering HTTP sync",
                     missed
                 );
-                store.run_sync("ws-resync", true);
+                store.run_sync("ws-resync", SyncScope::AllKnownLists);
             }
         });
     }
@@ -877,7 +771,7 @@ impl ItemStore {
         leptos::task::spawn_local(async move {
             loop {
                 gloo_timers::future::TimeoutFuture::new(sync_interval).await;
-                store_copy.run_sync("periodic", false);
+                store_copy.run_sync("periodic", SyncScope::PendingOnly);
             }
         });
     }
@@ -925,27 +819,20 @@ impl ItemStore {
                     pending.push(mutation);
                 }
             });
-            // Persist updated pending queue
             self.pending_mutations
                 .with_untracked(|pending| self.db.with_value(|db| persist_pending(pending, db)));
         });
         log_debug!("♻️  Moved failed mutations back to pending queue for retry");
     }
 
-    /// Trigger an immediate, forced sync with the server (every list we hold
-    /// a token for, whether or not anything is pending).
     pub fn trigger_sync(&self) {
-        self.run_sync("manual", true);
+        self.run_sync("manual", SyncScope::AllKnownLists);
     }
 
-    /// Add an item to the current list (see [`Self::add_item_to_list`]).
     pub fn add_item(&self, title: String) {
         self.add_item_to_list(self.current_list_id.get(), title);
     }
 
-    /// Add an item to an explicit list. Views pass the list from the route so
-    /// a deep link (`/list/:id`, a share link) never adds to whichever list was
-    /// current before.
     pub fn add_item_to_list(&self, list_id: Uuid, title: String) {
         let title = sanitize_text(&title);
         let position = self.items.with(|items| shared::next_item_position(items, list_id));
@@ -1051,10 +938,8 @@ impl ItemStore {
         })
     }
 
-    /// Create a new list
     pub fn create_list(&self, name: String) {
         let name = sanitize_text(&name);
-        // Calculate next position
         let next_position = self
             .lists
             .with(|lists| lists.iter().map(|l| l.position).fold(0.0, f64::max) + 1.0);
@@ -1063,17 +948,10 @@ impl ItemStore {
 
         log_debug!("Created list: {} (id: {})", list.name, list.id);
 
-        // Unified pipeline: updates signal, persists to IndexedDB, queues for sync, sends via WS
         self.apply_unified_mutation(Mutation::ListAdd(list));
-
-        // Register the list with the server and mint its bootstrap token now
-        // (the sync round does both via `ensure_token`). If we are offline the
-        // round fails quietly and the next one retries.
-        self.run_sync("create-list", false);
+        self.run_sync("create-list", SyncScope::PendingOnly);
     }
 
-    /// Mint a new share token for a list and return it via callback.
-    /// Bootstraps the list's own token first if this device has none yet.
     pub fn mint_share_token(&self, list_id: Uuid, callback: impl FnOnce(Result<String, String>) + 'static) {
         let store = *self;
         leptos::task::spawn_local(async move {
@@ -1091,14 +969,12 @@ impl ItemStore {
         });
     }
 
-    /// Accept a share link: remember the token, then pull the list and its
-    /// items so the view is populated before the WebSocket catches up.
     pub fn import_token(&self, list_id: Uuid, token: String, permission: String) {
         self.remember_token(list_id, token.clone(), permission);
         let store = *self;
         leptos::task::spawn_local(async move {
             store.fetch_and_merge(&token).await;
-            store.run_sync("join", true);
+            store.run_sync("join", SyncScope::AllKnownLists);
         });
     }
 
@@ -1162,12 +1038,10 @@ impl ItemStore {
                 "🗑️  Cleaned up {} orphaned pending mutations for deleted list",
                 cleaned_count
             );
-            // Persist the cleaned queue now; apply_unified_mutation will persist again after.
             self.pending_mutations
                 .with_untracked(|mutations| self.db.with_value(|db| persist_pending(mutations, db)));
         }
 
-        // If we were viewing this list, switch to default before the list disappears
         if self.current_list_id.get() == list_id
             && let Some(default_list) = self
                 .lists
@@ -1213,14 +1087,30 @@ impl ItemStore {
     }
 }
 
-/// localStorage key for the pending-queue journal.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SyncScope {
+    PendingOnly,
+    AllKnownLists,
+}
+
+fn list_already_claimed(e: &SyncError) -> bool {
+    matches!(e, SyncError::ClientError { status: 400, .. })
+}
+
+fn reconnect_ws_when_tokens_change(known_tokens: RwSignal<Vec<String>>, ws: WebSocketService) {
+    let handshake_tokens = StoredValue::new(None::<Vec<String>>);
+    Effect::new(move |_| {
+        let current = known_tokens.get();
+        let changed = handshake_tokens.with_value(|prev| prev.as_ref().is_some_and(|prev| *prev != current));
+        handshake_tokens.set_value(Some(current));
+        if changed {
+            ws.request_reconnect();
+        }
+    });
+}
+
 const PENDING_JOURNAL_KEY: &str = "pending_mutations_journal:v1";
 
-/// Persist the pending queue twice: to IndexedDB (the durable store) and, as
-/// a synchronous journal, to localStorage. IndexedDB writes are asynchronous
-/// and Chromium aborts uncommitted transactions when the page navigates, so an
-/// edit followed by an immediate reload would otherwise vanish. localStorage
-/// writes complete before the call returns.
 fn persist_pending(pending: &[Mutation], db: &DbService) {
     if pending.is_empty() {
         db.clear_pending_mutations();
@@ -1236,8 +1126,7 @@ fn persist_pending(pending: &[Mutation], db: &DbService) {
     }
 }
 
-/// Read the localStorage pending-queue journal (empty if absent or unreadable).
-fn journal_read() -> Vec<Mutation> {
+fn read_pending_journal() -> Vec<Mutation> {
     web_sys::window()
         .and_then(|w| w.local_storage().ok().flatten())
         .and_then(|s| s.get_item(PENDING_JOURNAL_KEY).ok().flatten())
@@ -1245,8 +1134,6 @@ fn journal_read() -> Vec<Mutation> {
         .unwrap_or_default()
 }
 
-/// Group a dependency-sorted pending queue by the list each mutation targets,
-/// preserving order within each group. `BTreeMap` for deterministic iteration.
 fn group_by_list(mutations: Vec<Mutation>) -> BTreeMap<Uuid, Vec<Mutation>> {
     let mut groups: BTreeMap<Uuid, Vec<Mutation>> = BTreeMap::new();
     for m in mutations {
@@ -1255,9 +1142,6 @@ fn group_by_list(mutations: Vec<Mutation>) -> BTreeMap<Uuid, Vec<Mutation>> {
     groups
 }
 
-/// Bring user-entered text within the shared validation rules instead of
-/// rejecting it: strip control characters (tabs excepted) and truncate to
-/// `MAX_TEXT_LEN` characters.
 fn sanitize_text(input: &str) -> String {
     input
         .chars()
@@ -1314,8 +1198,6 @@ mod tests {
                 .is_ok()
         );
     }
-
-    // Note: Tests below are integration tests that verify ItemStore behavior.
 
     #[test]
     fn test_deduplication_in_pending_queue() {
@@ -1973,7 +1855,6 @@ mod wasm_tests {
             updated_at: 2,
         };
 
-        // Simulate the deduplication logic from apply_unified_mutation
         pending.retain(|m: &Mutation| !m.equals_for_dedup(&new_mutation));
         pending.push(new_mutation);
 

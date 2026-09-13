@@ -1,14 +1,3 @@
-//! HTTP client for the backend.
-//!
-//! Every list-scoped call takes that list's capability token and sends it in
-//! the `Authorization: Bearer` header — never in the URL, which would put the
-//! token into server logs and browser history. The two unauthenticated calls
-//! (`register_list`, `mint_bootstrap_token`) are the bootstrap path for a list
-//! this device created.
-//!
-//! The service is stateless; the [`ItemStore`](crate::store::ItemStore) owns
-//! per-list `last_sync_timestamp`s and decides what to sync when.
-
 use crate::app_config::FrontendConfig;
 use crate::log_debug;
 use serde::{Deserialize, Serialize};
@@ -173,14 +162,12 @@ struct CreateListPayload<'a> {
     is_default: bool,
 }
 
-/// Response from the token-minting endpoints.
 #[derive(Debug, Clone, Deserialize)]
 pub struct TokenResponse {
     pub token: String,
     pub permission: String,
 }
 
-/// Stateless HTTP client. `Copy` so it can be captured by Leptos closures.
 #[derive(Clone, Copy, Default)]
 pub struct SyncService;
 
@@ -189,9 +176,7 @@ impl SyncService {
         Self
     }
 
-    /// `POST /api/sync` for one list: push `mutations`, pull that list's
-    /// mutations since `last_sync_timestamp`. Returns the pulled mutations and
-    /// the server timestamp to use as the next `last_sync_timestamp`.
+    /// Returns the list's mutations since `last_sync_timestamp` and the timestamp to pass next time.
     pub async fn sync_list(
         &self,
         token: &str,
@@ -217,7 +202,6 @@ impl SyncService {
         Ok((body.mutations, body.timestamp))
     }
 
-    /// `GET /api/items` for the token's list.
     pub async fn fetch_items(&self, token: &str) -> Result<Vec<Item>, SyncError> {
         let url = FrontendConfig::get().api_endpoint("items");
         let response = ok_or_error(
@@ -234,7 +218,6 @@ impl SyncService {
             .map_err(|e| SyncError::SerializationError(format!("JSON parse error: {:?}", e)))
     }
 
-    /// `GET /api/lists` for the token's list (a one-element array).
     pub async fn fetch_lists(&self, token: &str) -> Result<Vec<List>, SyncError> {
         let url = FrontendConfig::get().api_endpoint("lists");
         let response = ok_or_error(
@@ -251,7 +234,6 @@ impl SyncService {
             .map_err(|e| SyncError::SerializationError(format!("JSON parse error: {:?}", e)))
     }
 
-    /// `POST /api/lists` — the one unauthenticated write. Idempotent on the id.
     pub async fn register_list(&self, list: &List) -> Result<(), SyncError> {
         let url = FrontendConfig::get().api_endpoint("lists");
         let payload = CreateListPayload {
@@ -267,9 +249,6 @@ impl SyncService {
         Ok(())
     }
 
-    /// `POST /api/lists/{id}/tokens` — mint the first (write) token for a list
-    /// that has none. 400 if the list already has tokens, 404 if it does not
-    /// exist on the server.
     pub async fn mint_bootstrap_token(&self, list_id: Uuid) -> Result<TokenResponse, SyncError> {
         let url = format!("{}/api/lists/{}/tokens", FrontendConfig::get().api_url, list_id);
         let payload = serde_json::json!({
@@ -287,8 +266,6 @@ impl SyncService {
             .map_err(|e| SyncError::SerializationError(format!("JSON parse error: {:?}", e)))
     }
 
-    /// `POST /api/lists/{id}/tokens/authorized` — mint an additional write
-    /// token for sharing, authenticated with an existing write token.
     pub async fn mint_share_token(&self, list_id: Uuid, token: &str) -> Result<TokenResponse, SyncError> {
         let url = format!(
             "{}/api/lists/{}/tokens/authorized",
@@ -312,8 +289,6 @@ impl SyncService {
     }
 }
 
-/// Map a transport error to `SyncError::Network` and a non-2xx response to the
-/// matching `SyncError`, otherwise hand back the response.
 async fn ok_or_error(
     result: Result<gloo_net::http::Response, gloo_net::Error>,
     context: &str,

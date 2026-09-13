@@ -11,10 +11,6 @@ use shared::{Item, calculate_reorder_position};
 use uuid::Uuid;
 use wasm_bindgen::JsCast;
 
-/// The items of `list_id` that are visible under `mode`, sorted by ascending
-/// position. This is exactly the slice of `<li>` elements in the DOM, so an
-/// index into it is a DOM index. Both SortableJS's `onEnd` handler and the
-/// reorder-mode buttons must use this same slice.
 fn visible_sorted_items(items: &[Item], list_id: Uuid, mode: Mode) -> Vec<Item> {
     let mut visible: Vec<Item> = items
         .iter()
@@ -30,31 +26,20 @@ fn visible_sorted_items(items: &[Item], list_id: Uuid, mode: Mode) -> Vec<Item> 
     visible
 }
 
-/// Compute the `(item_id, new_position)` mutation for moving the row at `idx`
-/// one step in `direction`, or `None` if it is already at that end.
-fn step_position(slice: &[Item], idx: usize, direction: MoveDirection) -> Option<(Uuid, f64)> {
-    let new_idx = match direction {
-        MoveDirection::Up => idx.checked_sub(1)?,
-        MoveDirection::Down => {
-            let next = idx + 1;
-            if next >= slice.len() {
-                return None;
-            }
-            next
-        }
-    };
-    calculate_reorder_position(slice, idx, new_idx)
+fn step_index(len: usize, idx: usize, direction: MoveDirection) -> Option<usize> {
+    match direction {
+        MoveDirection::Up => idx.checked_sub(1),
+        MoveDirection::Down => (idx + 1 < len).then_some(idx + 1),
+    }
 }
 
-/// Return keyboard focus to the moved item's move button once Leptos has
-/// re-rendered the list. `<For>` re-sorts keyed nodes in place, so the same
-/// `<li>` element is reused; this is the explicit fallback for the case where
-/// the browser drops focus when a node is moved (or the button that was
-/// pressed is now disabled because the item reached an end of the list).
+async fn yield_to_event_loop() {
+    gloo_timers::future::TimeoutFuture::new(0).await;
+}
+
 fn refocus_move_button(item_id: Uuid, direction: MoveDirection) {
     leptos::task::spawn_local(async move {
-        // Yield one macrotask so the reactive effect that patches the DOM runs first.
-        gloo_timers::future::TimeoutFuture::new(0).await;
+        yield_to_event_loop().await;
         let (primary, fallback) = match direction {
             MoveDirection::Up => (".move-up", ".move-down"),
             MoveDirection::Down => (".move-down", ".move-up"),
@@ -88,8 +73,6 @@ pub fn ItemListView(store: ItemStore) -> impl IntoView {
     let (mode, set_mode) = signal(Mode::Active);
     let navigate = use_navigate();
 
-    // Keep the store's notion of "current list" in step with the route, so a
-    // deep link or share link behaves like clicking the card on the dashboard.
     Effect::new(move || {
         let id = list_id();
         if id != Uuid::nil() && store.get_current_list_id() != id {
@@ -97,12 +80,9 @@ pub fn ItemListView(store: ItemStore) -> impl IntoView {
         }
     });
 
-    // Accessible reorder mode (separate from the display-mode filter).
     let reordering = RwSignal::new(false);
-    // Text for the polite live region: announces moves and mode changes.
     let announcement = RwSignal::new(String::new());
 
-    // Input ref
     let input_ref = NodeRef::<leptos::html::Input>::new();
 
     // Todo list ref for SortableJS
@@ -159,7 +139,6 @@ pub fn ItemListView(store: ItemStore) -> impl IntoView {
             .collect::<Vec<Item>>()
     };
 
-    // Whether the current list has any items at all (any completion state).
     let has_items = move || {
         let current_list_id = list_id();
         store
@@ -167,8 +146,6 @@ pub fn ItemListView(store: ItemStore) -> impl IntoView {
             .with(|items| items.iter().any(|i| i.list_id == current_list_id))
     };
 
-    // IDs of the visible rows in DOM order; drives the disabled state of the
-    // per-row "Move up" / "Move down" buttons.
     let visible_ids = Memo::new(move |_| {
         let items = store.items().get();
         visible_sorted_items(&items, list_id(), mode.get())
@@ -177,7 +154,6 @@ pub fn ItemListView(store: ItemStore) -> impl IntoView {
             .collect::<Vec<Uuid>>()
     });
 
-    // Get current list name
     let list_name = move || {
         let current_list_id = list_id();
         store.lists.with(|lists| {
@@ -204,21 +180,16 @@ pub fn ItemListView(store: ItemStore) -> impl IntoView {
         );
     };
 
-    // Reorder-mode move: same slice as the drag handler, one step at a time.
     let on_move = UnsyncCallback::new(move |(item_id, direction): (Uuid, MoveDirection)| {
         let items = store.items().get();
         let slice = visible_sorted_items(&items, list_id(), mode.get());
         let Some(idx) = slice.iter().position(|i| i.id == item_id) else {
             return;
         };
-        let new_idx = match direction {
-            MoveDirection::Up => idx.checked_sub(1),
-            MoveDirection::Down => (idx + 1 < slice.len()).then_some(idx + 1),
-        };
-        let Some(new_idx) = new_idx else {
+        let Some(new_idx) = step_index(slice.len(), idx, direction) else {
             return;
         };
-        if let Some((target_id, new_position)) = step_position(&slice, idx, direction) {
+        if let Some((target_id, new_position)) = calculate_reorder_position(&slice, idx, new_idx) {
             store.update_position(target_id, new_position);
             announcement.set(format!(
                 "{} moved to position {} of {}",
@@ -230,7 +201,6 @@ pub fn ItemListView(store: ItemStore) -> impl IntoView {
         }
     });
 
-    // Initialize SortableJS when the list is mounted
     Effect::new(move || {
         if let Some(list_element) = todo_list_ref.get() {
             use wasm_bindgen::prelude::*;
@@ -244,8 +214,6 @@ pub fn ItemListView(store: ItemStore) -> impl IntoView {
                 fn new(element: &web_sys::Element, options: &JsValue) -> Result<Sortable, JsValue>;
             }
 
-            // SortableJS is vendored and precached, but guard anyway: if the
-            // script failed to load, reorder mode still works without it.
             let has_sortable = js_sys::Reflect::has(&js_sys::global(), &"Sortable".into()).unwrap_or(false);
             if !has_sortable {
                 crate::log_debug!(
@@ -259,23 +227,10 @@ pub fn ItemListView(store: ItemStore) -> impl IntoView {
                 let _ = js_sys::Reflect::set(&options, &key.into(), &value);
             };
 
-            // Handle selector - only drag from the drag handle
             set("handle", ".drag-handle".into());
-
-            // Animation
             set("animation", 150.into());
-
-            // Ghost class for dragging
             set("ghostClass", "sortable-ghost".into());
-
-            // Drag class
             set("dragClass", "sortable-drag".into());
-
-            // Touch tuning. `forceFallback` is deliberately NOT set: it would
-            // replace native desktop drag-and-drop. Instead a short hold is
-            // required on touch only, so a finger that starts scrolling is
-            // not mistaken for a drag, and the list auto-scrolls while
-            // dragging near its edges.
             set("delay", 150.into());
             set("delayOnTouchOnly", true.into());
             set("touchStartThreshold", 4.into());
@@ -284,7 +239,6 @@ pub fn ItemListView(store: ItemStore) -> impl IntoView {
             set("scrollSensitivity", 60.into());
             set("scrollSpeed", 12.into());
 
-            // On end callback
             let store_clone = store;
             // Both list_id and mode are Copy (all their captures are Leptos
             // signals / ItemStore, which are Copy).
@@ -304,11 +258,6 @@ pub fn ItemListView(store: ItemStore) -> impl IntoView {
                 if let (Some(old_idx), Some(new_idx)) = (old_index, new_index)
                     && old_idx != new_idx
                 {
-                    // Build the exact same item slice SortableJS is operating
-                    // on: filtered to the current list and current display mode,
-                    // sorted by position to match DOM order. Using the full
-                    // unfiltered item list would cause old_idx / new_idx to
-                    // reference items from other lists.
                     let items = store_clone.items().get();
                     let list_items = visible_sorted_items(&items, list_id_for_drag(), mode_for_drag.get());
 
@@ -320,10 +269,8 @@ pub fn ItemListView(store: ItemStore) -> impl IntoView {
 
             set("onEnd", on_end.as_ref().clone());
 
-            // Store the closure so it doesn't get dropped
             on_end.forget();
 
-            // Initialize Sortable
             if let Err(_err) = Sortable::new(&list_element, &options) {
                 crate::log_debug!("⚠️ Sortable initialisation failed: {:?}", _err);
             }
@@ -341,7 +288,6 @@ pub fn ItemListView(store: ItemStore) -> impl IntoView {
                     else { "disconnected" }
                 }
             >
-                // Offline indicator banner
                 <div
                     class="offline-banner"
                     role="status"
@@ -353,7 +299,6 @@ pub fn ItemListView(store: ItemStore) -> impl IntoView {
                     </span>
                 </div>
 
-                // Polite live region for reorder announcements (screen readers only).
                 <div class="visually-hidden reorder-live" aria-live="polite" aria-atomic="true">
                     {move || announcement.get()}
                 </div>
@@ -385,7 +330,6 @@ pub fn ItemListView(store: ItemStore) -> impl IntoView {
                                             on:click=move |_| {
                                                 let was_enabled = store.config().enable_server_sync.get();
                                                 store.config().toggle_server_sync();
-                                                // If we just turned sync ON, trigger an immediate sync
                                                 if !was_enabled {
                                                     store.trigger_sync();
                                                 }

@@ -73,30 +73,42 @@ pub fn Dashboard(store: ItemStore) -> impl IntoView {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ShareState {
+    Idle,
+    Working,
+    Copied,
+    Error,
+}
+
 #[component]
 fn ListCard(list: List, store: ItemStore, #[prop(into)] is_current: Signal<bool>) -> impl IntoView {
     let list_id = list.id;
     let list_name = list.name.clone();
     let list_name2 = list.name.clone();
     let is_default = list.is_default;
-    // Accessible names for the card's action buttons, e.g. "Share Groceries".
     let share_label = format!("Share {}", list.name);
     let delete_label = format!("Delete {}", list.name);
     let confirm_yes_label = format!("Yes, delete {}", list.name);
     let confirm_no_label = format!("Cancel deleting {}", list.name);
     let list_href = format!("/list/{}", list_id);
 
-    // Count items in this list
     let item_count = move || {
         store
             .items
             .with(|items| items.iter().filter(|item| item.list_id == list_id).count())
     };
 
-    let share_state = RwSignal::new(0u8); // 0=idle 1=working 2=copied 3=error
+    let share_state = RwSignal::new(ShareState::Idle);
     let delete_confirmation = RwSignal::new(false);
     let navigate = use_navigate();
-    let navigate_link = navigate.clone();
+    let open_list = move || {
+        if !delete_confirmation.get() {
+            store.switch_list(list_id);
+            navigate(&format!("/list/{}", list_id), Default::default());
+        }
+    };
+    let open_list_from_title = open_list.clone();
 
     let card_class = move || {
         if is_current.get() {
@@ -109,29 +121,16 @@ fn ListCard(list: List, store: ItemStore, #[prop(into)] is_current: Signal<bool>
     view! {
         <div
             class=card_class
-            on:click=move |_| {
-                if !delete_confirmation.get() {
-                    store.switch_list(list_id);
-                    navigate(&format!("/list/{}", list_id), Default::default());
-                }
-            }
+            on:click=move |_| open_list()
         >
             <div class="list-card-content">
-                // The title is a real link so the card is reachable and
-                // operable from the keyboard; the surrounding div's click
-                // handler remains as a larger pointer target.
                 <h3>
                     <a
                         href=list_href
                         on:click=move |ev| {
-                            // Handle the navigation ourselves so the card's
-                            // click handler and the router do not both fire.
                             ev.prevent_default();
                             ev.stop_propagation();
-                            if !delete_confirmation.get() {
-                                store.switch_list(list_id);
-                                navigate_link(&format!("/list/{}", list_id), Default::default());
-                            }
+                            open_list_from_title();
                         }
                     >
                         {list_name.clone()}
@@ -156,8 +155,8 @@ fn ListCard(list: List, store: ItemStore, #[prop(into)] is_current: Signal<bool>
                     aria-label=share_label
                     on:click=move |ev| {
                         ev.stop_propagation();
-                        if share_state.get() == 1 { return; }
-                        share_state.set(1);
+                        if share_state.get() == ShareState::Working { return; }
+                        share_state.set(ShareState::Working);
                         store.mint_share_token(list_id, move |result| {
                             match result {
                                 Ok(token) => {
@@ -170,19 +169,19 @@ fn ListCard(list: List, store: ItemStore, #[prop(into)] is_current: Signal<bool>
                                         let promise = clipboard.write_text(&join_url);
                                         leptos::task::spawn_local(async move {
                                             let _ = wasm_bindgen_futures::JsFuture::from(promise).await;
-                                            share_state.set(2);
+                                            share_state.set(ShareState::Copied);
                                             gloo_timers::future::TimeoutFuture::new(2_000).await;
-                                            share_state.set(0);
+                                            share_state.set(ShareState::Idle);
                                         });
                                     } else {
-                                        share_state.set(2);
+                                        share_state.set(ShareState::Copied);
                                     }
                                 }
                                 Err(_) => {
-                                    share_state.set(3);
+                                    share_state.set(ShareState::Error);
                                     leptos::task::spawn_local(async move {
                                         gloo_timers::future::TimeoutFuture::new(2_000).await;
-                                        share_state.set(0);
+                                        share_state.set(ShareState::Idle);
                                     });
                                 }
                             }
@@ -190,10 +189,10 @@ fn ListCard(list: List, store: ItemStore, #[prop(into)] is_current: Signal<bool>
                     }
                 >
                     {move || match share_state.get() {
-                        1 => "Sharing...",
-                        2 => "Copied!",
-                        3 => "Error",
-                        _ => "Share",
+                        ShareState::Working => "Sharing...",
+                        ShareState::Copied => "Copied!",
+                        ShareState::Error => "Error",
+                        ShareState::Idle => "Share",
                     }}
                 </button>
             </div>

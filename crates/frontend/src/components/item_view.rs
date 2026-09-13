@@ -8,20 +8,13 @@ use wasm_bindgen::JsCast;
 pub fn ItemView(
     item: Item,
     store: ItemStore,
-    /// Whether the parent list is in accessible reorder mode.
     reordering: RwSignal<bool>,
-    /// IDs of the items currently visible in the list, in DOM (position) order.
-    /// Used to disable "Move up" on the first row and "Move down" on the last.
     visible_ids: Memo<Vec<Uuid>>,
-    /// Invoked with `(item_id, direction)` when a reorder-mode button is pressed.
     on_move: UnsyncCallback<(Uuid, MoveDirection)>,
 ) -> impl IntoView {
     let (editing, set_editing) = signal(false);
     let id = item.id;
     let initial_title = item.title.clone();
-    // Derive title and completed from the store so a rename or completion
-    // arriving over the WebSocket (another tab or device) re-renders this row;
-    // `<For>` keeps the node alive, so a local copy would go stale.
     let title = Memo::new(move |_| {
         store
             .items()
@@ -45,8 +38,8 @@ pub fn ItemView(
     };
 
     let save = StoredValue::new(save);
+    let edit_already_closed = move || !editing.get_untracked();
 
-    // Index of this row within the visible slice, and the slice length.
     let position_info = move || visible_ids.with(|ids| ids.iter().position(|i| *i == id).map(|idx| (idx, ids.len())));
     let is_first = move || position_info().is_none_or(|(idx, _)| idx == 0);
     let is_last = move || position_info().is_none_or(|(idx, len)| idx + 1 >= len);
@@ -59,8 +52,6 @@ pub fn ItemView(
         }
     };
 
-    // SortableJS handles all drag-and-drop, no manual handlers needed
-
     view! {
         <li
             class="item"
@@ -69,14 +60,12 @@ pub fn ItemView(
             data-id=id.to_string()
         >
             <div class="view">
-                // Pointer-only affordance; reorder mode is the accessible path.
                 <span class="drag-handle" aria-hidden="true">"☰"</span>
                 <input
                     type="checkbox"
                     class="toggle"
                     aria-label=toggle_label
                     prop:checked=move || completed.get()
-                    // Disabled (not hidden) in reorder mode so the row keeps its context.
                     prop:disabled=move || reordering.get()
                     on:change=move |ev| {
                         let input: web_sys::HtmlInputElement = ev.target().unwrap().unchecked_into();
@@ -129,12 +118,7 @@ pub fn ItemView(
                     aria-label=move || format!("Edit {}", title.get())
                     prop:value=move || title.get()
                     on:focusout=move |ev| {
-                        // Chromium fires focusout when a focused element is
-                        // removed from the DOM. Enter and Escape both end
-                        // editing before the input disappears, so a focusout
-                        // that arrives after that must not save again (Enter)
-                        // or save the discarded text (Escape).
-                        if !editing.get_untracked() {
+                        if edit_already_closed() {
                             return;
                         }
                         let input: web_sys::HtmlInputElement = ev.target().unwrap().unchecked_into();

@@ -6,6 +6,8 @@ use leptos::prelude::*;
 use shared::{Mutation, WsMessage};
 use uuid::Uuid;
 
+const WS_CLOSE_NORMAL: u16 = 1000;
+
 /// Mutation with metadata for sending over WebSocket
 #[derive(Debug, Clone)]
 pub struct MutationWithMetadata {
@@ -22,10 +24,6 @@ pub struct WebSocketService {
     /// True after the server sends AuthAck with at least one subscribed list.
     /// Cleared on disconnect. Useful for tests waiting on `[data-ws-state="authenticated"]`.
     authenticated: RwSignal<bool>,
-    /// Lists the server acknowledged in `AuthAck` for the current connection.
-    /// The server drops inbound mutations for any other list, so the store
-    /// only sends over the socket for lists in this set and lets HTTP sync
-    /// carry the rest. Cleared on disconnect.
     subscribed: RwSignal<Vec<Uuid>>,
     /// Cumulative count of mutations missed due to broadcast channel overflow.
     /// Incremented each time the server sends ResyncRequired. Watched by the
@@ -81,8 +79,6 @@ impl WebSocketService {
         });
     }
 
-    /// True if the current connection is authenticated for `list_id`, i.e. a
-    /// mutation for that list sent now will be applied rather than dropped.
     pub fn is_subscribed(&self, list_id: Uuid) -> bool {
         self.connected.get_untracked() && self.subscribed.with_untracked(|s| s.contains(&list_id))
     }
@@ -328,16 +324,10 @@ impl WebSocketService {
                         log_debug!("⚠️ Mutation channel returned None");
                     }
                 }
-                // Reconnect requested (e.g. after a new capability token was
-                // saved): break out so the outer loop reconnects with the
-                // updated token set.
                 _ = reconnect_rx.next().fuse() => {
                     log_debug!("🔄 Reconnect requested (token set changed); closing WS cleanly");
-                    // Close with a normal-closure frame instead of dropping the
-                    // halves: the server sees an orderly close, and WebKit does
-                    // not report "the network connection was lost" on the console.
                     if let Ok(ws) = write.reunite(read) {
-                        let _ = ws.close(Some(1000), Some("token set changed"));
+                        let _ = ws.close(Some(WS_CLOSE_NORMAL), Some("token set changed"));
                     }
                     connected.set(false);
                     authenticated.set(false);
