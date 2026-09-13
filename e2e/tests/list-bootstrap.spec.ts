@@ -94,4 +94,24 @@ test.describe("List bootstrap under enforced auth", () => {
     });
     await expect(page.locator(".header h1")).toHaveText(name);
   });
+
+  test("a reload resumes from the stored cursor instead of replaying history", async ({ page }) => {
+    const listId = await navigateToList(page, `Cursor-${Date.now()}`);
+    const token = await waitForToken(page, listId);
+    await addItem(page, "First");
+    await expect.poll(async () => (await apiItems(token)).map((i) => i.title), { timeout: 15_000 }).toContain("First");
+
+    const syncBodies: Array<{ since: number | null }> = [];
+    page.on("request", (req) => {
+      if (req.url().endsWith("/api/sync") && req.method() === "POST") {
+        const body = req.postDataJSON() as { since: number | null };
+        syncBodies.push(body);
+      }
+    });
+    await page.reload();
+    await page.waitForSelector(".todoapp", { state: "visible", timeout: 10_000 });
+    await expect(page.locator("li.item label", { hasText: "First" })).toBeVisible({ timeout: 10_000 });
+    await expect.poll(() => syncBodies.length, { timeout: 15_000 }).toBeGreaterThan(0);
+    expect(syncBodies.every((b) => typeof b.since === "number" && b.since > 0)).toBe(true);
+  });
 });

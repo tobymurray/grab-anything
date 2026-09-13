@@ -18,6 +18,10 @@ pub struct Config {
     pub rate_limit_per_minute: u32,
     pub rate_limit_unauth_per_minute: u32,
     pub trust_proxy_headers: bool,
+    /// Mutation log rows older than this are pruned; 0 keeps the whole log.
+    pub mutation_retention_days: u32,
+    /// Seconds between compaction passes; 0 disables compaction.
+    pub compaction_interval_secs: u32,
 }
 
 impl Config {
@@ -48,6 +52,8 @@ impl Config {
         let trust_proxy_headers = std::env::var("TRUST_PROXY_HEADERS")
             .map(|v| matches!(v.to_lowercase().as_str(), "on" | "true" | "1" | "yes"))
             .unwrap_or(false);
+        let mutation_retention_days = parse_u32_env("MUTATION_RETENTION_DAYS", 30)?;
+        let compaction_interval_secs = parse_u32_env("COMPACTION_INTERVAL_SECS", 3600)?;
 
         Ok(Config {
             bind_address,
@@ -58,6 +64,8 @@ impl Config {
             rate_limit_per_minute,
             rate_limit_unauth_per_minute,
             trust_proxy_headers,
+            mutation_retention_days,
+            compaction_interval_secs,
         })
     }
 
@@ -137,6 +145,11 @@ impl Config {
             self.rate_limit_per_minute,
             self.rate_limit_unauth_per_minute,
             self.trust_proxy_headers
+        );
+        tracing::info!(
+            "   Mutation log: retention {} days, compaction every {} s",
+            self.mutation_retention_days,
+            self.compaction_interval_secs
         );
     }
 }

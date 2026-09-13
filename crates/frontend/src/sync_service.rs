@@ -1,7 +1,7 @@
 use crate::app_config::FrontendConfig;
 use crate::log_debug;
 use serde::{Deserialize, Serialize};
-use shared::{Item, List, Mutation};
+use shared::{List, Mutation, SyncRequest, SyncResponse};
 use uuid::Uuid;
 use web_sys::console;
 
@@ -142,23 +142,10 @@ impl std::fmt::Display for SyncError {
 }
 
 #[derive(Debug, Serialize)]
-struct SyncRequestPayload {
-    mutations: Vec<Mutation>,
-    last_sync_timestamp: Option<i64>,
-    device_id: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-struct SyncResponsePayload {
-    mutations: Vec<Mutation>,
-    timestamp: i64,
-}
-
-#[derive(Debug, Serialize)]
 struct CreateListPayload<'a> {
     id: Uuid,
     name: &'a str,
-    position: f64,
+    position: &'a str,
     is_default: bool,
 }
 
@@ -176,18 +163,19 @@ impl SyncService {
         Self
     }
 
-    /// Returns the list's mutations since `last_sync_timestamp` and the timestamp to pass next time.
+    /// Returns the server's answer for one list: mutations after `since`, or a snapshot when
+    /// `since` is `None` or older than the retained history.
     pub async fn sync_list(
         &self,
         token: &str,
         mutations: Vec<Mutation>,
-        last_sync_timestamp: Option<i64>,
+        since: Option<i64>,
         device_id: &str,
-    ) -> Result<(Vec<Mutation>, i64), SyncError> {
+    ) -> Result<SyncResponse, SyncError> {
         let url = FrontendConfig::get().api_endpoint("sync");
-        let payload = SyncRequestPayload {
+        let payload = SyncRequest {
             mutations,
-            last_sync_timestamp,
+            since,
             device_id: Some(device_id.to_string()),
         };
         let request = gloo_net::http::Request::post(&url)
@@ -195,39 +183,6 @@ impl SyncService {
             .json(&payload)
             .map_err(|e| SyncError::SerializationError(format!("JSON serialize error: {:?}", e)))?;
         let response = ok_or_error(request.send().await, "Failed to sync").await?;
-        let body: SyncResponsePayload = response
-            .json()
-            .await
-            .map_err(|e| SyncError::SerializationError(format!("JSON parse error: {:?}", e)))?;
-        Ok((body.mutations, body.timestamp))
-    }
-
-    pub async fn fetch_items(&self, token: &str) -> Result<Vec<Item>, SyncError> {
-        let url = FrontendConfig::get().api_endpoint("items");
-        let response = ok_or_error(
-            gloo_net::http::Request::get(&url)
-                .header("Authorization", &format!("Bearer {token}"))
-                .send()
-                .await,
-            "Failed to fetch items",
-        )
-        .await?;
-        response
-            .json()
-            .await
-            .map_err(|e| SyncError::SerializationError(format!("JSON parse error: {:?}", e)))
-    }
-
-    pub async fn fetch_lists(&self, token: &str) -> Result<Vec<List>, SyncError> {
-        let url = FrontendConfig::get().api_endpoint("lists");
-        let response = ok_or_error(
-            gloo_net::http::Request::get(&url)
-                .header("Authorization", &format!("Bearer {token}"))
-                .send()
-                .await,
-            "Failed to fetch lists",
-        )
-        .await?;
         response
             .json()
             .await
@@ -239,7 +194,7 @@ impl SyncService {
         let payload = CreateListPayload {
             id: list.id,
             name: &list.name,
-            position: list.position,
+            position: &list.position,
             is_default: list.is_default,
         };
         let request = gloo_net::http::Request::post(&url)
@@ -306,6 +261,7 @@ async fn ok_or_error(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use shared::Item;
 
     // --- SyncError::is_retriable ---
 
@@ -470,9 +426,9 @@ mod tests {
     fn test_sync_request_payload_includes_device_id() {
         let device_id = "device-abc-123".to_string();
 
-        let payload = SyncRequestPayload {
+        let payload = SyncRequest {
             mutations: vec![],
-            last_sync_timestamp: None,
+            since: None,
             device_id: Some(device_id.clone()),
         };
 
@@ -488,10 +444,10 @@ mod tests {
     #[test]
     fn test_sync_request_payload_old_behavior_had_null_device_id() {
         // Documents what the payload looked like before the fix.
-        let payload = SyncRequestPayload {
+        let payload = SyncRequest {
             mutations: vec![],
-            last_sync_timestamp: None,
-            device_id: None, // This was the hardcoded value before the fix
+            since: None,
+            device_id: None,
         };
 
         let json = serde_json::to_string(&payload).unwrap();
@@ -522,7 +478,7 @@ mod tests {
             "list_id": "018f4e6b-0000-7000-8000-000000000002",
             "title": "Milk",
             "completed": false,
-            "position": 1.0,
+            "position": "a0",
             "created_at": 1700000000000,
             "updated_at": 1700000001000
         }"#;
@@ -532,7 +488,7 @@ mod tests {
 
         assert_eq!(item.title, "Milk");
         assert!(!item.completed);
-        assert_eq!(item.position, 1.0);
+        assert_eq!(item.position, "a0");
         assert_eq!(item.updated_at, 1700000001000);
     }
 }

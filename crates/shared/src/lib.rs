@@ -1,3 +1,5 @@
+pub mod fractional;
+
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -50,24 +52,29 @@ pub struct Item {
     pub list_id: Uuid, // Required, non-null
     pub title: String,
     pub completed: bool,
-    pub position: f64,
+    pub position: String,
     /// Timestamp of last update in milliseconds since Unix epoch
     /// Used for Last-Write-Wins conflict resolution
     pub updated_at: i64,
 }
 
 impl Item {
-    pub fn new(list_id: Uuid, title: impl Into<String>, position: f64) -> Self {
+    pub fn new(list_id: Uuid, title: impl Into<String>, position: impl Into<String>) -> Self {
         Self::new_with_timestamp(list_id, title, position, current_timestamp_ms())
     }
 
-    pub fn new_with_timestamp(list_id: Uuid, title: impl Into<String>, position: f64, updated_at: i64) -> Self {
+    pub fn new_with_timestamp(
+        list_id: Uuid,
+        title: impl Into<String>,
+        position: impl Into<String>,
+        updated_at: i64,
+    ) -> Self {
         Self {
             id: Uuid::now_v7(),
             list_id,
             title: title.into(),
             completed: false,
-            position,
+            position: position.into(),
             updated_at,
         }
     }
@@ -80,19 +87,19 @@ pub struct List {
     pub name: String,
     pub created_at: i64,
     pub updated_at: i64,
-    pub position: f64,
+    pub position: String,
     pub is_default: bool,
 }
 
 impl List {
-    pub fn new(name: impl Into<String>, position: f64, is_default: bool) -> Self {
+    pub fn new(name: impl Into<String>, position: impl Into<String>, is_default: bool) -> Self {
         let now = current_timestamp_ms();
         Self {
             id: Uuid::now_v7(),
             name: name.into(),
             created_at: now,
             updated_at: now,
-            position,
+            position: position.into(),
             is_default,
         }
     }
@@ -126,7 +133,7 @@ pub enum Mutation {
     },
     ListUpdatePosition {
         id: Uuid,
-        position: f64,
+        position: String,
         updated_at: i64,
     },
     ListDelete(Uuid),
@@ -150,7 +157,7 @@ pub enum Mutation {
     ItemUpdatePosition {
         id: Uuid,
         list_id: Uuid,
-        position: f64,
+        position: String,
         updated_at: i64,
     },
     ItemDelete {
@@ -166,7 +173,7 @@ impl Mutation {
             Mutation::ListAdd(list) if !lists.iter().any(|l| l.id == list.id) => {
                 // Idempotent: only add if absent.
                 lists.push(list.clone());
-                lists.sort_by(|a, b| a.position.partial_cmp(&b.position).unwrap());
+                lists.sort_by(|a, b| a.position.cmp(&b.position));
             }
             Mutation::ListUpdateName { id, name, updated_at } => {
                 if let Some(list) = lists.iter_mut().find(|l| l.id == *id) {
@@ -180,10 +187,10 @@ impl Mutation {
                 updated_at,
             } => {
                 if let Some(list) = lists.iter_mut().find(|l| l.id == *id) {
-                    list.position = *position;
+                    list.position = position.clone();
                     list.updated_at = *updated_at;
                     // Re-sort by position
-                    lists.sort_by(|a, b| a.position.partial_cmp(&b.position).unwrap());
+                    lists.sort_by(|a, b| a.position.cmp(&b.position));
                 }
             }
             Mutation::ListDelete(id) => {
@@ -199,7 +206,7 @@ impl Mutation {
             Mutation::ItemAdd(item) if !items.iter().any(|i| i.id == item.id) => {
                 // Idempotent: only add if absent.
                 items.push(item.clone());
-                items.sort_by(|a, b| a.position.partial_cmp(&b.position).unwrap());
+                items.sort_by(|a, b| a.position.cmp(&b.position));
             }
             Mutation::ItemUpdateTitle {
                 id, title, updated_at, ..
@@ -227,10 +234,10 @@ impl Mutation {
                 ..
             } => {
                 if let Some(item) = items.iter_mut().find(|i| i.id == *id) {
-                    item.position = *position;
+                    item.position = position.clone();
                     item.updated_at = *updated_at;
                     // Re-sort by position
-                    items.sort_by(|a, b| a.position.partial_cmp(&b.position).unwrap());
+                    items.sort_by(|a, b| a.position.cmp(&b.position));
                 }
             }
             Mutation::ItemDelete { id, .. } => {
@@ -437,7 +444,7 @@ pub fn merge_items_lww(mut local: Vec<Item>, server: Vec<Item>) -> Vec<Item> {
             local.push(server_item);
         }
     }
-    local.sort_by(|a, b| a.position.partial_cmp(&b.position).unwrap());
+    local.sort_by(|a, b| a.position.cmp(&b.position));
     local
 }
 
@@ -455,7 +462,7 @@ pub fn merge_lists_lww(mut local: Vec<List>, server: Vec<List>) -> Vec<List> {
             local.push(server_list);
         }
     }
-    local.sort_by(|a, b| a.position.partial_cmp(&b.position).unwrap());
+    local.sort_by(|a, b| a.position.cmp(&b.position));
     local
 }
 
@@ -464,13 +471,13 @@ pub fn merge_lists_lww(mut local: Vec<List>, server: Vec<List>) -> Vec<List> {
 ///
 /// Items from other lists are ignored; only items belonging to `list_id`
 /// contribute to the maximum.  Returns `1.0` when the list is empty.
-pub fn next_item_position(items: &[Item], list_id: Uuid) -> f64 {
-    items
+pub fn next_item_position(items: &[Item], list_id: Uuid) -> String {
+    let last = items
         .iter()
         .filter(|i| i.list_id == list_id)
-        .map(|i| i.position)
-        .fold(0.0, f64::max)
-        + 1.0
+        .map(|i| i.position.as_str())
+        .max();
+    fractional::key_between(last, None).unwrap_or_else(|_| fractional::first_key())
 }
 
 /// Calculate the new position for a drag-reordered item.
@@ -486,31 +493,24 @@ pub fn next_item_position(items: &[Item], list_id: Uuid) -> f64 {
 ///
 /// Returns `Some((item_id, new_position))`, or `None` if the move is a no-op
 /// (`old_idx == new_idx`) or `old_idx` is out of bounds.
-pub fn calculate_reorder_position(list_items: &[Item], old_idx: usize, new_idx: usize) -> Option<(Uuid, f64)> {
+pub fn calculate_reorder_position(list_items: &[Item], old_idx: usize, new_idx: usize) -> Option<(Uuid, String)> {
     if old_idx == new_idx {
         return None;
     }
-
     let moved_item = list_items.get(old_idx)?;
-
     let remaining: Vec<&Item> = list_items
         .iter()
         .enumerate()
         .filter(|(i, _)| *i != old_idx)
         .map(|(_, item)| item)
         .collect();
-
-    let new_position = if new_idx == 0 {
-        remaining.first().map_or(1.0, |first| first.position - 1.0)
-    } else if new_idx >= remaining.len() {
-        remaining.last().map_or(1.0, |last| last.position + 1.0)
-    } else {
-        let before = remaining[new_idx - 1];
-        let after = remaining[new_idx];
-        (before.position + after.position) / 2.0
-    };
-
-    Some((moved_item.id, new_position))
+    let before = new_idx
+        .checked_sub(1)
+        .and_then(|i| remaining.get(i))
+        .map(|i| i.position.as_str());
+    let after = remaining.get(new_idx).map(|i| i.position.as_str());
+    let position = fractional::key_between(before, after).ok()?;
+    Some((moved_item.id, position))
 }
 
 /// Wire protocol message for WebSocket communication between frontend and backend.
@@ -530,12 +530,16 @@ pub fn calculate_reorder_position(list_items: &[Item], old_idx: usize, new_idx: 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type")]
 pub enum WsMessage {
-    /// A mutation to apply, forwarded to all other connected clients.
-    UnifiedMutation {
+    /// Client → server: apply this mutation.
+    Mutate {
         mutation: Mutation,
-        timestamp: i64,
         device_id: String,
-        sequence_number: i64,
+    },
+    /// Server → clients: `mutation` was applied as sequence number `seq` of its list.
+    Mutated {
+        mutation: Mutation,
+        seq: i64,
+        device_id: String,
     },
     /// Server broadcast channel overflowed; the client missed `missed` mutations.
     /// Client must perform a full HTTP sync to recover.
@@ -556,6 +560,33 @@ pub enum WsMessage {
     },
 }
 
+/// `POST /api/sync` body: pending mutations plus the list's last seen cursor.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SyncRequest {
+    pub mutations: Vec<Mutation>,
+    /// The `cursor` from the previous response; `None` asks for a snapshot.
+    pub since: Option<i64>,
+    pub device_id: Option<String>,
+}
+
+/// The current state of one list.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Snapshot {
+    pub list: List,
+    pub items: Vec<Item>,
+}
+
+/// `POST /api/sync` response: either the mutations after `since`, or a snapshot when
+/// the client had no cursor or one older than the retained history (`reset`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SyncResponse {
+    pub mutations: Vec<Mutation>,
+    /// Pass back as `since` next time.
+    pub cursor: i64,
+    pub snapshot: Option<Snapshot>,
+    pub reset: bool,
+}
+
 /// Maximum length of a user-supplied text field, in chars.
 pub const MAX_TEXT_LEN: usize = 1_000;
 
@@ -570,11 +601,11 @@ pub fn validate_text(field: &str, value: &str) -> Result<(), String> {
     Ok(())
 }
 
-pub fn validate_position(field: &str, value: f64) -> Result<(), String> {
-    if value.is_finite() {
+pub fn validate_position(field: &str, value: &str) -> Result<(), String> {
+    if fractional::is_valid_key(value) {
         Ok(())
     } else {
-        Err(format!("{field} must be a finite number, got {value}"))
+        Err(format!("{field} is not a valid order key: {value:?}"))
     }
 }
 
@@ -583,18 +614,18 @@ impl Mutation {
         match self {
             Mutation::ListAdd(list) => {
                 validate_text("list name", &list.name)?;
-                validate_position("list position", list.position)
+                validate_position("list position", &list.position)
             }
             Mutation::ListUpdateName { name, .. } => validate_text("list name", name),
-            Mutation::ListUpdatePosition { position, .. } => validate_position("list position", *position),
+            Mutation::ListUpdatePosition { position, .. } => validate_position("list position", position),
             Mutation::ListDelete(_) => Ok(()),
             Mutation::ItemAdd(item) => {
                 validate_text("item title", &item.title)?;
-                validate_position("item position", item.position)
+                validate_position("item position", &item.position)
             }
             Mutation::ItemUpdateTitle { title, .. } => validate_text("item title", title),
             Mutation::ItemSetComplete { .. } => Ok(()),
-            Mutation::ItemUpdatePosition { position, .. } => validate_position("item position", *position),
+            Mutation::ItemUpdatePosition { position, .. } => validate_position("item position", position),
             Mutation::ItemDelete { .. } => Ok(()),
         }
     }
@@ -602,6 +633,11 @@ impl Mutation {
 
 #[cfg(test)]
 mod tests {
+    /// An order key whose rank matches `n` (tenths), so numeric test fixtures keep their order.
+    fn key(n: f64) -> String {
+        static KEYS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+        KEYS.get_or_init(|| fractional::keys_between(None, None, 2_000).unwrap())[(n * 10.0).round() as usize].clone()
+    }
     use super::*;
 
     #[test]
@@ -618,7 +654,7 @@ mod tests {
                 list_id,
                 title: "Item 1".to_string(),
                 completed: false,
-                position: 1.0,
+                position: key(1.0),
                 updated_at: 100,
             }),
             Mutation::ItemSetComplete {
@@ -642,7 +678,7 @@ mod tests {
                 name: "Test List".to_string(),
                 created_at: 100,
                 updated_at: 100,
-                position: 1.0,
+                position: key(1.0),
                 is_default: false,
             }),
             // More item operations
@@ -651,7 +687,7 @@ mod tests {
                 list_id,
                 title: "Item 2".to_string(),
                 completed: false,
-                position: 2.0,
+                position: key(2.0),
                 updated_at: 100,
             }),
             // List updates (should be after list add, before items)
@@ -662,7 +698,7 @@ mod tests {
             },
             Mutation::ListUpdatePosition {
                 id: list_id,
-                position: 5.0,
+                position: key(5.0),
                 updated_at: 100,
             },
             // Item deletion (should be before list deletion)
@@ -713,7 +749,7 @@ mod tests {
                 list_id,
                 title: "Item".to_string(),
                 completed: false,
-                position: 1.0,
+                position: key(1.0),
                 updated_at: 100,
             }),
             Mutation::ListAdd(List {
@@ -721,7 +757,7 @@ mod tests {
                 name: "List".to_string(),
                 created_at: 100,
                 updated_at: 100,
-                position: 1.0,
+                position: key(1.0),
                 is_default: false,
             }),
         ];
@@ -750,7 +786,7 @@ mod tests {
             name: "List".to_string(),
             created_at: 100,
             updated_at: 100,
-            position: 1.0,
+            position: key(1.0),
             is_default: false,
         })];
 
@@ -772,7 +808,7 @@ mod tests {
                 name: "List".to_string(),
                 created_at: 100,
                 updated_at: 100,
-                position: 1.0,
+                position: key(1.0),
                 is_default: false,
             }),
             Mutation::ItemAdd(Item {
@@ -780,7 +816,7 @@ mod tests {
                 list_id,
                 title: "Item 1".to_string(),
                 completed: false,
-                position: 1.0,
+                position: key(1.0),
                 updated_at: 100,
             }),
             Mutation::ItemAdd(Item {
@@ -788,7 +824,7 @@ mod tests {
                 list_id,
                 title: "Item 2".to_string(),
                 completed: false,
-                position: 2.0,
+                position: key(2.0),
                 updated_at: 100,
             }),
             Mutation::ItemAdd(Item {
@@ -796,7 +832,7 @@ mod tests {
                 list_id,
                 title: "Item 3".to_string(),
                 completed: false,
-                position: 3.0,
+                position: key(3.0),
                 updated_at: 100,
             }),
         ];
@@ -827,7 +863,7 @@ mod tests {
             list_id,
             title: "Item".to_string(),
             completed: false,
-            position: 1.0,
+            position: key(1.0),
             updated_at: 100,
         });
 
@@ -836,7 +872,7 @@ mod tests {
             list_id,
             title: "Item".to_string(), // Same item, even with same data
             completed: false,
-            position: 1.0,
+            position: key(1.0),
             updated_at: 100,
         });
 
@@ -857,7 +893,7 @@ mod tests {
             list_id,
             title: "Item 1".to_string(),
             completed: false,
-            position: 1.0,
+            position: key(1.0),
             updated_at: 100,
         });
 
@@ -866,7 +902,7 @@ mod tests {
             list_id,
             title: "Item 2".to_string(),
             completed: false,
-            position: 2.0,
+            position: key(2.0),
             updated_at: 100,
         });
 
@@ -971,7 +1007,7 @@ mod tests {
             list_id,
             title: "item".to_string(),
             completed: false,
-            position: 1.0,
+            position: key(1.0),
             updated_at: 0,
         }
     }
@@ -1156,13 +1192,13 @@ mod tests {
             Mutation::ItemUpdatePosition {
                 id: item_id,
                 list_id,
-                position: 1.0,
+                position: key(1.0),
                 updated_at: 100,
             },
             Mutation::ItemUpdatePosition {
                 id: item_id,
                 list_id,
-                position: 5.0,
+                position: key(5.0),
                 updated_at: 200,
             },
         ];
@@ -1176,7 +1212,7 @@ mod tests {
         );
         match &result[0] {
             Mutation::ItemUpdatePosition { position, .. } => {
-                assert_eq!(*position, 5.0, "Last position update wins");
+                assert_eq!(*position, key(5.0), "Last position update wins");
             }
             other => panic!("Expected ItemUpdatePosition, got {:?}", other),
         }
@@ -1211,7 +1247,7 @@ mod tests {
             list_id,
             title: "Old".to_string(),
             completed: false,
-            position: 1.0,
+            position: key(1.0),
             updated_at: 1_000,
         }];
 
@@ -1240,7 +1276,7 @@ mod tests {
             list_id,
             title: "Task".to_string(),
             completed: false,
-            position: 1.0,
+            position: key(1.0),
             updated_at: 1_000,
         }];
 
@@ -1269,19 +1305,19 @@ mod tests {
             list_id,
             title: "Item".to_string(),
             completed: false,
-            position: 1.0,
+            position: key(1.0),
             updated_at: 1_000,
         }];
 
         Mutation::ItemUpdatePosition {
             id: item_id,
             list_id,
-            position: 5.0,
+            position: key(5.0),
             updated_at: mutation_ts,
         }
         .apply_to_items(&mut items);
 
-        assert_eq!(items[0].position, 5.0);
+        assert_eq!(items[0].position, key(5.0));
         assert_eq!(
             items[0].updated_at, mutation_ts,
             "apply_to_items must use the mutation's timestamp, not current_timestamp_ms()"
@@ -1297,7 +1333,7 @@ mod tests {
             name: "Old Name".to_string(),
             created_at: 1_000,
             updated_at: 1_000,
-            position: 1.0,
+            position: key(1.0),
             is_default: false,
         }];
 
@@ -1324,18 +1360,18 @@ mod tests {
             name: "List".to_string(),
             created_at: 1_000,
             updated_at: 1_000,
-            position: 1.0,
+            position: key(1.0),
             is_default: false,
         }];
 
         Mutation::ListUpdatePosition {
             id: list_id,
-            position: 99.0,
+            position: key(99.0),
             updated_at: mutation_ts,
         }
         .apply_to_lists(&mut lists);
 
-        assert_eq!(lists[0].position, 99.0);
+        assert_eq!(lists[0].position, key(99.0));
         assert_eq!(
             lists[0].updated_at, mutation_ts,
             "apply_to_lists must use the mutation's timestamp, not current_timestamp_ms()"
@@ -1363,10 +1399,7 @@ mod tests {
 
         let pos = next_item_position(&all_items, list_b);
 
-        assert_eq!(
-            pos, 3.0,
-            "New item in list B must be placed at 3.0, not inflated by list A's position 100.0"
-        );
+        assert!(pos > key(2.0) && pos < key(100.0), "{pos}");
     }
 
     /// After the fix, next_item_position must use only the target list's items.
@@ -1383,10 +1416,7 @@ mod tests {
 
         let pos = next_item_position(&all_items, list_b);
 
-        assert_eq!(
-            pos, 3.0,
-            "New item in list B should be placed at 3.0 (list B max 2.0 + 1)"
-        );
+        assert!(pos > key(2.0) && pos < key(100.0), "{pos}");
     }
 
     /// Empty list: should return 1.0 (the conventional first position).
@@ -1400,7 +1430,7 @@ mod tests {
 
         let pos = next_item_position(&items, list_id);
 
-        assert_eq!(pos, 1.0, "Empty list should yield position 1.0");
+        assert_eq!(pos, fractional::first_key());
     }
 
     /// Single existing item: new item should be placed directly after it.
@@ -1411,18 +1441,19 @@ mod tests {
 
         let pos = next_item_position(&items, list_id);
 
-        assert_eq!(pos, 8.5, "Position after a single item at 7.5 should be 8.5");
+        assert!(pos > key(7.5), "{pos}");
     }
 
     // ── calculate_reorder_position ────────────────────────────────────────────
 
     fn make_item(id: Uuid, list_id: Uuid, position: f64) -> Item {
+        let position_key = key(position);
         Item {
             id,
             list_id,
             title: format!("item-{position}"),
             completed: false,
-            position,
+            position: position_key,
             updated_at: 0,
         }
     }
@@ -1468,7 +1499,7 @@ mod tests {
         ];
         let (moved_id, pos) = calculate_reorder_position(&items, 2, 0).expect("Should return a result");
         assert_eq!(moved_id, id0, "Should identify the dragged item");
-        assert!(pos < 1.0, "Position before first item ({}) should be < 1.0", pos);
+        assert!(pos < key(1.0), "{pos}");
     }
 
     #[test]
@@ -1482,7 +1513,7 @@ mod tests {
         ];
         let (moved_id, pos) = calculate_reorder_position(&items, 0, 2).expect("Should return a result");
         assert_eq!(moved_id, id0, "Should identify the dragged item");
-        assert!(pos > 3.0, "Position after last item ({}) should be > 3.0", pos);
+        assert!(pos > key(3.0), "{pos}");
     }
 
     #[test]
@@ -1501,7 +1532,7 @@ mod tests {
         let (moved_id, pos) = calculate_reorder_position(&items, 2, 1).expect("Should return a result");
         assert_eq!(moved_id, id_last, "Should identify the dragged item");
         // Midpoint of items[0].position=1.0 and items[1].position=3.0 = 2.0
-        assert_eq!(pos, 2.0, "Position should be midpoint of neighbours");
+        assert!(pos > key(1.0) && pos < key(3.0), "{pos}");
     }
 
     #[test]
@@ -1515,7 +1546,7 @@ mod tests {
         ];
         let (moved_id, pos) = calculate_reorder_position(&items, 0, 1).expect("Should return a result");
         assert_eq!(moved_id, id_a);
-        assert_eq!(pos, 2.5, "A must sit between B (2.0) and C (3.0)");
+        assert!(pos > key(2.0) && pos < key(3.0), "{pos}");
     }
 
     #[test]
@@ -1528,7 +1559,7 @@ mod tests {
         ];
         let (moved_id, pos) = calculate_reorder_position(&items, 2, 1).expect("Should return a result");
         assert_eq!(moved_id, items[2].id);
-        assert_eq!(pos, 1.5);
+        assert!(pos > key(1.0) && pos < key(2.0), "{pos}");
     }
 
     #[test]
@@ -1541,11 +1572,17 @@ mod tests {
                     continue;
                 }
                 let (id, pos) = calculate_reorder_position(&items, old, new).unwrap();
-                let mut after: Vec<(f64, Uuid)> = items
+                let mut after: Vec<(String, Uuid)> = items
                     .iter()
-                    .map(|i| if i.id == id { (pos, i.id) } else { (i.position, i.id) })
+                    .map(|i| {
+                        if i.id == id {
+                            (pos.clone(), i.id)
+                        } else {
+                            (i.position.clone(), i.id)
+                        }
+                    })
                     .collect();
-                after.sort_by(|a, b| a.0.total_cmp(&b.0));
+                after.sort();
                 let order: Vec<Uuid> = after.into_iter().map(|(_, id)| id).collect();
                 let mut expected: Vec<Uuid> = items.iter().map(|i| i.id).collect();
                 let moved = expected.remove(old);
@@ -1611,18 +1648,14 @@ mod tests {
 
         // Fix: filter to current list before passing to calculate_reorder_position.
         let mut list_b_items: Vec<Item> = all_items.into_iter().filter(|i| i.list_id == list_b_id).collect();
-        list_b_items.sort_by(|a, b| a.position.partial_cmp(&b.position).unwrap_or(std::cmp::Ordering::Equal));
+        list_b_items.sort_by(|a, b| a.position.cmp(&b.position));
 
         let (moved_id, pos) = calculate_reorder_position(&list_b_items, 0, 1).expect("Should return a result");
 
         // Fix: returns the correct item from list B.
         assert_eq!(moved_id, b1_id, "Should move b1 (the item the user dragged)");
         // b1 moved to after b2 (the only other item), so pos > b2.position = 2.0
-        assert!(
-            pos > 2.0,
-            "b1 should be placed after b2, position {} should be > 2.0",
-            pos
-        );
+        assert!(pos > key(2.0), "{pos}");
     }
 
     // ── merge_items_lww ───────────────────────────────────────────────────────
@@ -1641,7 +1674,7 @@ mod tests {
             list_id,
             title: title.to_string(),
             completed: false,
-            position,
+            position: key(position),
             updated_at,
         }
     }
@@ -1652,7 +1685,7 @@ mod tests {
             name: name.to_string(),
             created_at: 0,
             updated_at,
-            position,
+            position: key(position),
             is_default: false,
         }
     }
@@ -1928,7 +1961,7 @@ mod tests {
             list_id,
             title: "new".to_string(),
             completed: false,
-            position: 1.0,
+            position: key(1.0),
             updated_at: 1,
         });
         // Even with a very high local_updated_at the add is always permitted.
@@ -1983,7 +2016,7 @@ mod tests {
         let list_id = Uuid::now_v7();
         let m = Mutation::ListUpdatePosition {
             id: list_id,
-            position: 5.0,
+            position: key(5.0),
             updated_at: 100,
         };
         assert!(!list_mutation_wins_lww(&m, Some(100)));
@@ -1997,7 +2030,7 @@ mod tests {
             name: "new".to_string(),
             created_at: 0,
             updated_at: 1,
-            position: 1.0,
+            position: key(1.0),
             is_default: false,
         });
         assert!(list_mutation_wins_lww(&m, Some(i64::MAX)));
@@ -2012,47 +2045,57 @@ mod tests {
 
     // ---- WsMessage wire format ----
 
-    /// `WsMessage::UnifiedMutation` must serialise with `"type":"UnifiedMutation"`
-    /// so both backend and frontend agree on the JSON envelope.
-    ///
-    /// Would fail to compile on pre-fix code because `WsMessage` did not exist
-    /// in the shared crate.  At runtime it validates the `serde(tag)` format
-    /// matches what both sides previously produced independently.
     #[test]
-    fn test_ws_message_unified_mutation_serialises_with_type_tag() {
+    fn test_ws_message_mutated_round_trips_with_seq() {
         let item_id = Uuid::now_v7();
         let list_id = Uuid::now_v7();
-        let msg = WsMessage::UnifiedMutation {
+        let msg = WsMessage::Mutated {
             mutation: Mutation::ItemDelete { id: item_id, list_id },
-            timestamp: 12345,
+            seq: 7,
             device_id: "test-device".to_string(),
-            sequence_number: 7,
         };
         let json = serde_json::to_string(&msg).unwrap();
-        assert!(
-            json.contains(r#""type":"UnifiedMutation""#),
-            "Expected type tag in JSON: {}",
-            json
-        );
-        // Round-trip
+        assert!(json.contains(r#""type":"Mutated""#), "{json}");
+        assert!(json.contains(r#""seq":7"#), "{json}");
         let decoded: WsMessage = serde_json::from_str(&json).unwrap();
-        if let WsMessage::UnifiedMutation {
-            timestamp,
-            sequence_number,
-            device_id,
-            ..
-        } = decoded
-        {
-            assert_eq!(timestamp, 12345);
-            assert_eq!(sequence_number, 7);
-            assert_eq!(device_id, "test-device");
-        } else {
-            panic!("Expected UnifiedMutation after round-trip");
-        }
+        assert!(matches!(decoded, WsMessage::Mutated { seq: 7, .. }));
+
+        let client = WsMessage::Mutate {
+            mutation: Mutation::ItemDelete { id: item_id, list_id },
+            device_id: "test-device".to_string(),
+        };
+        let json = serde_json::to_string(&client).unwrap();
+        assert!(json.contains(r#""type":"Mutate""#), "{json}");
+        assert!(matches!(
+            serde_json::from_str::<WsMessage>(&json).unwrap(),
+            WsMessage::Mutate { .. }
+        ));
     }
 
-    /// `WsMessage::ResyncRequired` must serialise with the correct type tag and
-    /// preserve the `missed` field, so both backend and frontend agree on the envelope.
+    #[test]
+    fn test_sync_response_round_trips_snapshot_and_cursor() {
+        let list = List::new("Groceries", fractional::first_key(), false);
+        let item = Item::new_with_timestamp(list.id, "Milk", fractional::first_key(), 1);
+        let response = SyncResponse {
+            mutations: vec![],
+            cursor: 42,
+            snapshot: Some(Snapshot {
+                list: list.clone(),
+                items: vec![item.clone()],
+            }),
+            reset: true,
+        };
+        let json = serde_json::to_string(&response).unwrap();
+        let decoded: SyncResponse = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded.cursor, 42);
+        assert!(decoded.reset);
+        assert_eq!(decoded.snapshot.unwrap().items, vec![item]);
+
+        let request: SyncRequest = serde_json::from_str(r#"{"mutations":[],"since":null}"#).unwrap();
+        assert_eq!(request.since, None);
+        assert_eq!(request.device_id, None);
+    }
+
     #[test]
     fn test_ws_message_resync_required_round_trip() {
         let msg = WsMessage::ResyncRequired { missed: 42 };
@@ -2100,18 +2143,18 @@ mod tests {
     }
 
     #[test]
-    fn test_validate_position_rejects_non_finite() {
-        assert!(validate_position("p", 1.5).is_ok());
-        assert!(validate_position("p", -1e300).is_ok());
-        assert!(validate_position("p", f64::NAN).is_err());
-        assert!(validate_position("p", f64::INFINITY).is_err());
-        assert!(validate_position("p", f64::NEG_INFINITY).is_err());
+    fn test_validate_position_requires_a_valid_order_key() {
+        assert!(validate_position("p", "a0").is_ok());
+        assert!(validate_position("p", &key(1.5)).is_ok());
+        assert!(validate_position("p", "").is_err());
+        assert!(validate_position("p", "1.5").is_err());
+        assert!(validate_position("p", "a00").is_err());
     }
 
     #[test]
     fn test_mutation_validate_covers_every_user_field() {
         let list_id = Uuid::now_v7();
-        let ok_item = Item::new_with_timestamp(list_id, "Milk", 1.0, 1);
+        let ok_item = Item::new_with_timestamp(list_id, "Milk", key(1.0), 1);
         assert!(Mutation::ItemAdd(ok_item.clone()).validate().is_ok());
 
         let mut bad_title = ok_item.clone();
@@ -2119,14 +2162,14 @@ mod tests {
         assert!(Mutation::ItemAdd(bad_title).validate().is_err());
 
         let mut bad_pos = ok_item.clone();
-        bad_pos.position = f64::NAN;
+        bad_pos.position = "not a key".to_string();
         assert!(Mutation::ItemAdd(bad_pos).validate().is_err());
 
         assert!(
             Mutation::ItemUpdatePosition {
                 id: ok_item.id,
                 list_id,
-                position: f64::INFINITY,
+                position: "a00".to_string(),
                 updated_at: 2,
             }
             .validate()

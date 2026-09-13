@@ -21,7 +21,7 @@ export async function createListWithToken(
   const listRes = await fetch(backendUrl("lists"), {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ id: listId, name, position: 1.0 }),
+    body: JSON.stringify({ id: listId, name, position: "a0", is_default: false }),
   });
   if (!listRes.ok) throw new Error(`createList failed: ${listRes.status}`);
 

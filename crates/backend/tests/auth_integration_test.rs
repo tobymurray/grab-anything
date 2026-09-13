@@ -38,7 +38,7 @@ async fn create_list(app: Router, list_id: Uuid) {
     let body = serde_json::json!({
         "id": list_id,
         "name": "Test List",
-        "position": 1.0,
+        "position": "a0",
         "is_default": false
     });
 
@@ -136,7 +136,7 @@ async fn test_sync_no_token_returns_403() {
 
     let body = serde_json::json!({
         "mutations": [],
-        "last_sync_timestamp": null,
+        "since": null,
         "device_id": null
     });
     let resp = app
@@ -367,13 +367,13 @@ async fn test_sync_rejects_mutation_for_wrong_list() {
         name: "Rogue list".to_string(),
         created_at: 1000,
         updated_at: 1000,
-        position: 1.0,
+        position: "a0".to_string(),
         is_default: false,
     });
 
     let body = serde_json::json!({
         "mutations": [mutation],
-        "last_sync_timestamp": null,
+        "since": null,
         "device_id": "test"
     });
 
@@ -412,13 +412,13 @@ async fn test_sync_returns_only_mutations_for_token_list() {
         list_id: list_b,
         title: "B item".to_string(),
         completed: false,
-        position: 1.0,
+        position: "a0".to_string(),
         updated_at: 2000,
     };
     let b_mutation = shared::Mutation::ItemAdd(item_b);
     let body_b = serde_json::json!({
         "mutations": [b_mutation],
-        "last_sync_timestamp": 0,
+        "since": 0,
         "device_id": "device-b"
     });
     let resp = app
@@ -440,7 +440,7 @@ async fn test_sync_returns_only_mutations_for_token_list() {
     // The response should contain mutations for list_a only — not the list_b item.
     let body_a = serde_json::json!({
         "mutations": [],
-        "last_sync_timestamp": 0,
+        "since": 0,
         "device_id": "device-a"
     });
     let resp = app

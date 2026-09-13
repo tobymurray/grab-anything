@@ -19,7 +19,7 @@ async fn test_list_must_exist_before_items() {
         list_id,
         title: "Item".to_string(),
         completed: false,
-        position: 1.0,
+        position: "a0".to_string(),
         updated_at: 100,
     });
 
@@ -51,7 +51,7 @@ async fn test_dependency_ordered_sync_succeeds() {
             name: "Shopping".to_string(),
             created_at: 100,
             updated_at: 100,
-            position: 1.0,
+            position: "a0".to_string(),
             is_default: false,
         }),
         // Step 2: Add items AFTER list exists
@@ -60,7 +60,7 @@ async fn test_dependency_ordered_sync_succeeds() {
             list_id,
             title: "Milk".to_string(),
             completed: false,
-            position: 1.0,
+            position: "a0".to_string(),
             updated_at: 101,
         }),
         Mutation::ItemAdd(Item {
@@ -68,7 +68,7 @@ async fn test_dependency_ordered_sync_succeeds() {
             list_id,
             title: "Eggs".to_string(),
             completed: false,
-            position: 2.0,
+            position: "a1".to_string(),
             updated_at: 102,
         }),
         // Step 3: Update items
@@ -136,7 +136,7 @@ async fn test_out_of_order_mutations_fail() {
             list_id,
             title: "Milk".to_string(),
             completed: false,
-            position: 1.0,
+            position: "a0".to_string(),
             updated_at: 100,
         }),
         // List comes second (too late!)
@@ -145,7 +145,7 @@ async fn test_out_of_order_mutations_fail() {
             name: "Shopping".to_string(),
             created_at: 100,
             updated_at: 100,
-            position: 1.0,
+            position: "a0".to_string(),
             is_default: false,
         }),
     ];
@@ -175,7 +175,7 @@ async fn test_idempotent_mutations() {
         name: "Test".to_string(),
         created_at: 100,
         updated_at: 100,
-        position: 1.0,
+        position: "a0".to_string(),
         is_default: false,
     });
 
@@ -207,7 +207,7 @@ async fn test_delete_list_cascades_to_items() {
             name: "Shopping".to_string(),
             created_at: 100,
             updated_at: 100,
-            position: 1.0,
+            position: "a0".to_string(),
             is_default: false,
         }),
         Mutation::ItemAdd(Item {
@@ -215,7 +215,7 @@ async fn test_delete_list_cascades_to_items() {
             list_id,
             title: "Milk".to_string(),
             completed: false,
-            position: 1.0,
+            position: "a0".to_string(),
             updated_at: 100,
         }),
     ];
@@ -265,7 +265,7 @@ async fn test_tombstone_prevents_resurrection() {
             name: "Deleted List".to_string(),
             created_at: 100,
             updated_at: 100,
-            position: 1.0,
+            position: "a0".to_string(),
             is_default: false,
         }),
         Mutation::ListDelete(list_id),
@@ -283,7 +283,7 @@ async fn test_tombstone_prevents_resurrection() {
         list_id,
         title: "Orphan Item".to_string(),
         completed: false,
-        position: 1.0,
+        position: "a0".to_string(),
         updated_at: 200,
     });
 
@@ -316,7 +316,7 @@ async fn test_real_world_offline_scenario() {
             name: "Weekend Shopping".to_string(),
             created_at: 1000,
             updated_at: 1000,
-            position: 1.0,
+            position: "a0".to_string(),
             is_default: false,
         }),
         // Add 3 items
@@ -325,7 +325,7 @@ async fn test_real_world_offline_scenario() {
             list_id,
             title: "Milk".to_string(),
             completed: false,
-            position: 1.0,
+            position: "a0".to_string(),
             updated_at: 1001,
         }),
         Mutation::ItemAdd(Item {
@@ -333,7 +333,7 @@ async fn test_real_world_offline_scenario() {
             list_id,
             title: "Eggs".to_string(),
             completed: false,
-            position: 2.0,
+            position: "a1".to_string(),
             updated_at: 1002,
         }),
         Mutation::ItemAdd(Item {
@@ -341,7 +341,7 @@ async fn test_real_world_offline_scenario() {
             list_id,
             title: "Bread".to_string(),
             completed: false,
-            position: 3.0,
+            position: "a2".to_string(),
             updated_at: 1003,
         }),
         // User completes the milk item

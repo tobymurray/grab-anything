@@ -147,7 +147,7 @@ export async function seedListWithToken(
   await page.evaluate(
     ({ listId, listName, token }) => {
       return new Promise<void>((resolve, reject) => {
-        const req = indexedDB.open("database", 5);
+        const req = indexedDB.open("database", 6);
         req.onerror = () => reject(req.error);
         req.onsuccess = () => {
           const db = req.result;
@@ -163,7 +163,7 @@ export async function seedListWithToken(
             name: listName,
             created_at: now,
             updated_at: now,
-            position: 1.0,
+            position: "a0",
             is_default: false,
           });
 
@@ -185,7 +185,7 @@ export async function seedListWithToken(
 export async function getTokenForList(page: Page, listId: string): Promise<string | null> {
   return page.evaluate(async (id) => {
     return new Promise<string | null>((resolve) => {
-      const req = indexedDB.open("database", 5);
+      const req = indexedDB.open("database", 6);
       req.onsuccess = () => {
         const db = req.result;
         if (!db.objectStoreNames.contains("tokens")) { resolve(null); return; }
@@ -221,7 +221,7 @@ export async function apiCreateListWithToken(
   const listRes = await fetch(backendUrl("lists"), {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ id: listId, name, position: 1.0, is_default: false }),
+    body: JSON.stringify({ id: listId, name, position: "a0", is_default: false }),
   });
   if (!listRes.ok) throw new Error(`POST /api/lists failed: ${listRes.status}`);
 

@@ -1,5 +1,5 @@
 use anyhow::Result;
-use shared::Mutation;
+use shared::{Mutation, Snapshot};
 use sqlx::{
     Row, SqlitePool,
     sqlite::{SqliteConnectOptions, SqlitePoolOptions},
@@ -36,12 +36,13 @@ impl Database {
             .await?;
 
         let db = Self { pool };
-        db.run_migrations().await?;
+        db.migrate().await?;
 
         Ok(db)
     }
 
-    async fn run_migrations(&self) -> Result<()> {
+    /// Creates or upgrades the schema; safe to call on an already-migrated database.
+    pub async fn migrate(&self) -> Result<()> {
         // Create lists table
         sqlx::query(
             r#"
@@ -50,8 +51,9 @@ impl Database {
                 name TEXT NOT NULL,
                 created_at INTEGER NOT NULL,
                 updated_at INTEGER NOT NULL,
-                position REAL NOT NULL,
-                is_default INTEGER NOT NULL DEFAULT 0
+                position TEXT NOT NULL,
+                is_default INTEGER NOT NULL DEFAULT 0,
+                compaction_floor INTEGER NOT NULL DEFAULT 0
             )
             "#,
         )
@@ -76,7 +78,7 @@ impl Database {
                 list_id TEXT NOT NULL,
                 title TEXT NOT NULL,
                 completed INTEGER NOT NULL DEFAULT 0,
-                position REAL NOT NULL DEFAULT 0,
+                position TEXT NOT NULL,
                 created_at INTEGER NOT NULL,
                 updated_at INTEGER NOT NULL,
                 FOREIGN KEY (list_id) REFERENCES lists(id) ON DELETE CASCADE
@@ -105,7 +107,8 @@ impl Database {
                 data TEXT NOT NULL,
                 timestamp INTEGER NOT NULL,
                 device_id TEXT NOT NULL,
-                sequence_number INTEGER NOT NULL
+                sequence_number INTEGER NOT NULL,
+                list_seq INTEGER NOT NULL DEFAULT 0
             )
             "#,
         )
@@ -129,6 +132,31 @@ impl Database {
         )
         .execute(&self.pool)
         .await?;
+
+        self.add_column_if_missing("mutations", "list_seq", "INTEGER NOT NULL DEFAULT 0")
+            .await?;
+        self.add_column_if_missing("lists", "compaction_floor", "INTEGER NOT NULL DEFAULT 0")
+            .await?;
+
+        sqlx::query(
+            r#"
+            CREATE INDEX IF NOT EXISTS idx_mutations_list_seq
+            ON mutations (list_id, list_seq)
+            "#,
+        )
+        .execute(&self.pool)
+        .await?;
+
+        sqlx::query(
+            r#"
+            CREATE INDEX IF NOT EXISTS idx_mutations_target
+            ON mutations (mutation_type, target_id, id)
+            "#,
+        )
+        .execute(&self.pool)
+        .await?;
+
+        self.convert_numeric_positions_to_keys().await?;
 
         // Tombstones: prevent resurrection of deleted lists
         sqlx::query(
@@ -189,6 +217,82 @@ impl Database {
         Ok(())
     }
 
+    async fn add_column_if_missing(&self, table: &str, column: &str, definition: &str) -> Result<()> {
+        let columns = sqlx::query(sqlx::AssertSqlSafe(format!("PRAGMA table_info({table})")))
+            .fetch_all(&self.pool)
+            .await?;
+        let present = columns
+            .iter()
+            .any(|row| row.try_get::<String, _>("name").map(|n| n == column).unwrap_or(false));
+        if !present {
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "ALTER TABLE {table} ADD COLUMN {column} {definition}"
+            )))
+            .execute(&self.pool)
+            .await?;
+        }
+        Ok(())
+    }
+
+    /// Databases written before positions became order keys hold numbers; give every row of
+    /// a table (per list, for items) that has any non-key position a key preserving the order.
+    pub async fn convert_numeric_positions_to_keys(&self) -> Result<()> {
+        let mut tx = self.pool.begin().await?;
+
+        let list_rows = sqlx::query(
+            "SELECT id, CAST(position AS TEXT) AS position FROM lists ORDER BY CAST(position AS REAL), position",
+        )
+        .fetch_all(&mut *tx)
+        .await?;
+        if list_rows
+            .iter()
+            .any(|row| !shared::fractional::is_valid_key(&row.try_get::<String, _>("position").unwrap_or_default()))
+        {
+            let keys = shared::fractional::keys_between(None, None, list_rows.len())?;
+            for (row, key) in list_rows.iter().zip(keys) {
+                let id: String = row.try_get("id")?;
+                sqlx::query("UPDATE lists SET position = ? WHERE id = ?")
+                    .bind(key)
+                    .bind(id)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+        }
+
+        let list_ids: Vec<String> = sqlx::query("SELECT DISTINCT list_id FROM items")
+            .fetch_all(&mut *tx)
+            .await?
+            .iter()
+            .map(|row| row.try_get::<String, _>("list_id"))
+            .collect::<Result<_, _>>()?;
+        for list_id in list_ids {
+            let item_rows = sqlx::query(
+                "SELECT id, CAST(position AS TEXT) AS position FROM items WHERE list_id = ? ORDER BY CAST(position AS REAL), position",
+            )
+            .bind(&list_id)
+            .fetch_all(&mut *tx)
+            .await?;
+            let all_keys = item_rows
+                .iter()
+                .all(|row| shared::fractional::is_valid_key(&row.try_get::<String, _>("position").unwrap_or_default()));
+            if all_keys {
+                continue;
+            }
+            let keys = shared::fractional::keys_between(None, None, item_rows.len())?;
+            for (row, key) in item_rows.iter().zip(keys) {
+                let id: String = row.try_get("id")?;
+                sqlx::query("UPDATE items SET position = ? WHERE id = ?")
+                    .bind(key)
+                    .bind(id)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+        }
+
+        tx.commit().await?;
+        Ok(())
+    }
+
     // Items CRUD
     pub async fn get_item(&self, id: Uuid) -> Result<Option<DbItem>> {
         let item = sqlx::query_as::<_, DbItem>(
@@ -221,7 +325,7 @@ impl Database {
         .bind(item.list_id.to_string())
         .bind(&item.title)
         .bind(item.completed as i64)
-        .bind(item.position)
+        .bind(&item.position)
         .bind(item.created_at)
         .bind(item.updated_at)
         .execute(&self.pool)
@@ -240,7 +344,7 @@ impl Database {
         )
         .bind(&item.title)
         .bind(item.completed as i64)
-        .bind(item.position)
+        .bind(&item.position)
         .bind(item.updated_at)
         .bind(item.id.to_string())
         .execute(&self.pool)
@@ -317,7 +421,7 @@ impl Database {
         .bind(&list.name)
         .bind(list.created_at)
         .bind(list.updated_at)
-        .bind(list.position)
+        .bind(&list.position)
         .bind(list.is_default as i64)
         .execute(&self.pool)
         .await?;
@@ -365,18 +469,18 @@ impl Database {
     }
 
     /// Apply a unified mutation with proper logging, cascade deletes, and tombstone checking
+    /// Applies `mutation` and appends it to the log; returns its per-list sequence number.
     pub async fn apply_mutation(
         &self,
         mutation: &Mutation,
         timestamp: i64,
         device_id: &str,
         sequence_number: i64,
-    ) -> Result<()> {
+    ) -> Result<i64> {
         let mut tx = self.pool.begin().await?;
 
-        // Log mutation first (audit trail).  Every variant carries its list_id,
-        // so the audit row's list_id column is always populated.
-        self.log_unified_mutation_tx(&mut tx, mutation, timestamp, device_id, sequence_number)
+        let seq = self
+            .log_unified_mutation_tx(&mut tx, mutation, timestamp, device_id, sequence_number)
             .await?;
 
         // Apply mutation to appropriate table
@@ -392,7 +496,7 @@ impl Database {
                 .bind(&list.name)
                 .bind(list.created_at)
                 .bind(list.updated_at)
-                .bind(list.position)
+                .bind(&list.position)
                 .bind(list.is_default as i64)
                 .execute(&mut *tx)
                 .await?;
@@ -452,9 +556,8 @@ impl Database {
                         .await?;
 
                 if tombstone.is_some() {
-                    // Already deleted, idempotent no-op
                     tx.commit().await?;
-                    return Ok(());
+                    return Ok(seq);
                 }
 
                 // Delete the list (CASCADE handles items via FK constraint)
@@ -511,7 +614,7 @@ impl Database {
                 .bind(item.list_id.to_string())
                 .bind(&item.title)
                 .bind(item.completed as i64)
-                .bind(item.position)
+                .bind(&item.position)
                 .bind(shared::current_timestamp_ms())
                 .bind(item.updated_at)
                 .execute(&mut *tx)
@@ -584,39 +687,25 @@ impl Database {
         }
 
         tx.commit().await?;
-        Ok(())
+        Ok(seq)
     }
 
-    /// Log a unified mutation to the mutations table (standalone, outside a transaction).
-    ///
-    /// `list_id` is taken from the mutation itself — every variant carries it.
+    /// Appends `mutation` to the log without applying it; returns its per-list sequence number.
     pub async fn log_unified_mutation(
         &self,
         mutation: &Mutation,
         timestamp: i64,
         device_id: &str,
         sequence_number: i64,
-    ) -> Result<()> {
-        sqlx::query(
-            r#"
-            INSERT INTO mutations (mutation_type, target_id, list_id, data, timestamp, device_id, sequence_number)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
-            "#,
-        )
-        .bind(mutation.mutation_type())
-        .bind(mutation.target_id().to_string())
-        .bind(mutation.list_id().to_string())
-        .bind(serde_json::to_string(mutation)?)
-        .bind(timestamp)
-        .bind(device_id)
-        .bind(sequence_number)
-        .execute(&self.pool)
-        .await?;
-
-        Ok(())
+    ) -> Result<i64> {
+        let mut tx = self.pool.begin().await?;
+        let seq = self
+            .log_unified_mutation_tx(&mut tx, mutation, timestamp, device_id, sequence_number)
+            .await?;
+        tx.commit().await?;
+        Ok(seq)
     }
 
-    /// Log a unified mutation within an existing transaction.
     async fn log_unified_mutation_tx(
         &self,
         tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
@@ -624,90 +713,228 @@ impl Database {
         timestamp: i64,
         device_id: &str,
         sequence_number: i64,
-    ) -> Result<()> {
+    ) -> Result<i64> {
+        let list_id = mutation.list_id().to_string();
+        let (last_seq,): (i64,) = sqlx::query_as("SELECT COALESCE(MAX(list_seq), 0) FROM mutations WHERE list_id = ?")
+            .bind(&list_id)
+            .fetch_one(&mut **tx)
+            .await?;
+        let seq = last_seq + 1;
         sqlx::query(
             r#"
-            INSERT INTO mutations (mutation_type, target_id, list_id, data, timestamp, device_id, sequence_number)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO mutations (mutation_type, target_id, list_id, data, timestamp, device_id, sequence_number, list_seq)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
             "#,
         )
         .bind(mutation.mutation_type())
         .bind(mutation.target_id().to_string())
-        .bind(mutation.list_id().to_string())
+        .bind(&list_id)
         .bind(serde_json::to_string(mutation)?)
         .bind(timestamp)
         .bind(device_id)
         .bind(sequence_number)
+        .bind(seq)
         .execute(&mut **tx)
         .await?;
 
-        Ok(())
+        Ok(seq)
     }
 
-    /// Get mutations for a specific list since a given timestamp.
-    ///
-    /// Because all mutation log rows now carry a non-NULL `list_id` (resolved
-    /// during `apply_mutation`), this query correctly filters to only the
-    /// mutations that affect the requested list.
-    pub async fn get_mutations_since_unified_for_list(
-        &self,
-        timestamp: i64,
-        list_id: Uuid,
-    ) -> Result<Vec<(Mutation, i64, String, i64)>> {
+    /// The list's mutations with `list_seq > since`, oldest first, each with its `list_seq`.
+    pub async fn mutations_after(&self, list_id: Uuid, since: i64) -> Result<Vec<(Mutation, i64)>> {
         let records = sqlx::query(
             r#"
-            SELECT data, timestamp, device_id, sequence_number
+            SELECT data, list_seq
             FROM mutations
-            WHERE timestamp > ? AND list_id = ?
-            ORDER BY timestamp ASC, device_id ASC, sequence_number ASC
+            WHERE list_id = ? AND list_seq > ?
+            ORDER BY list_seq ASC
             "#,
         )
-        .bind(timestamp)
         .bind(list_id.to_string())
+        .bind(since)
         .fetch_all(&self.pool)
         .await?;
 
-        let mut mutations = Vec::new();
-        for record in records {
-            let data: String = record.try_get("data")?;
-            let ts: i64 = record.try_get("timestamp")?;
-            let device_id: String = record.try_get("device_id")?;
-            let sequence_number: i64 = record.try_get("sequence_number")?;
-
-            let mutation: Mutation = serde_json::from_str(&data)?;
-            mutations.push((mutation, ts, device_id, sequence_number));
-        }
-
-        Ok(mutations)
+        records
+            .iter()
+            .map(|record| {
+                let data: String = record.try_get("data")?;
+                let seq: i64 = record.try_get("list_seq")?;
+                Ok((serde_json::from_str(&data)?, seq))
+            })
+            .collect()
     }
 
-    /// Get mutations since a given timestamp, ordered by (timestamp, device_id, sequence_number)
-    pub async fn get_mutations_since_unified(&self, timestamp: i64) -> Result<Vec<(Mutation, i64, String, i64)>> {
+    /// Every list's mutations with row `id > since`, oldest first, each with its row id.
+    pub async fn mutations_after_any_list(&self, since: i64) -> Result<Vec<(Mutation, i64)>> {
         let records = sqlx::query(
             r#"
-            SELECT data, timestamp, device_id, sequence_number
+            SELECT data, id
             FROM mutations
-            WHERE timestamp > ?
-            ORDER BY timestamp ASC, device_id ASC, sequence_number ASC
+            WHERE id > ?
+            ORDER BY id ASC
             "#,
         )
-        .bind(timestamp)
+        .bind(since)
         .fetch_all(&self.pool)
         .await?;
 
-        let mut mutations = Vec::new();
-        for record in records {
-            let data: String = record.try_get("data")?;
-            let timestamp: i64 = record.try_get("timestamp")?;
-            let device_id: String = record.try_get("device_id")?;
-            let sequence_number: i64 = record.try_get("sequence_number")?;
+        records
+            .iter()
+            .map(|record| {
+                let data: String = record.try_get("data")?;
+                let id: i64 = record.try_get("id")?;
+                Ok((serde_json::from_str(&data)?, id))
+            })
+            .collect()
+    }
 
-            let mutation: Mutation = serde_json::from_str(&data)?;
-            mutations.push((mutation, timestamp, device_id, sequence_number));
+    /// The highest `list_seq` logged for the list (0 if none).
+    pub async fn list_cursor(&self, list_id: Uuid) -> Result<i64> {
+        let (seq,): (i64,) = sqlx::query_as("SELECT COALESCE(MAX(list_seq), 0) FROM mutations WHERE list_id = ?")
+            .bind(list_id.to_string())
+            .fetch_one(&self.pool)
+            .await?;
+        Ok(seq)
+    }
+
+    /// The oldest `list_seq` a client may resume from without missing pruned history.
+    pub async fn compaction_floor(&self, list_id: Uuid) -> Result<i64> {
+        let row: Option<(i64,)> = sqlx::query_as("SELECT compaction_floor FROM lists WHERE id = ?")
+            .bind(list_id.to_string())
+            .fetch_optional(&self.pool)
+            .await?;
+        Ok(row.map(|(f,)| f).unwrap_or(0))
+    }
+
+    /// The list's current state and the cursor it is consistent with, or `None` if the list is gone.
+    pub async fn snapshot(&self, list_id: Uuid) -> Result<Option<(Snapshot, i64)>> {
+        let mut tx = self.pool.begin().await?;
+        let list = sqlx::query_as::<_, crate::models::DbList>(
+            r#"
+            SELECT id, name, created_at, updated_at, position, is_default
+            FROM lists
+            WHERE id = ?
+            "#,
+        )
+        .bind(list_id.to_string())
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(list) = list else {
+            return Ok(None);
+        };
+        let items = sqlx::query_as::<_, DbItem>(
+            r#"
+            SELECT id, list_id, title, completed, position, created_at, updated_at
+            FROM items
+            WHERE list_id = ?
+            ORDER BY position ASC
+            "#,
+        )
+        .bind(list_id.to_string())
+        .fetch_all(&mut *tx)
+        .await?;
+        let (cursor,): (i64,) = sqlx::query_as("SELECT COALESCE(MAX(list_seq), 0) FROM mutations WHERE list_id = ?")
+            .bind(list_id.to_string())
+            .fetch_one(&mut *tx)
+            .await?;
+        tx.commit().await?;
+
+        Ok(Some((
+            Snapshot {
+                list: list.to_list(),
+                items: items.iter().map(DbItem::to_item).collect(),
+            },
+            cursor,
+        )))
+    }
+
+    /// Shrinks the mutation log: superseded updates and operations on deleted targets older
+    /// than `compact_after_ms` are dropped outright; everything older than `retention_ms`
+    /// is dropped and the affected lists' `compaction_floor` raised so stale clients resync
+    /// from a snapshot. `retention_ms == 0` disables retention pruning.
+    pub async fn compact(&self, now_ms: i64, compact_after_ms: i64, retention_ms: i64) -> Result<CompactionStats> {
+        let mut tx = self.pool.begin().await?;
+        let compact_before = now_ms - compact_after_ms;
+
+        let superseded = sqlx::query(
+            r#"
+            DELETE FROM mutations
+            WHERE timestamp < ?
+              AND mutation_type IN ('ItemUpdateTitle', 'ItemSetComplete', 'ItemUpdatePosition',
+                                    'ListUpdateName', 'ListUpdatePosition')
+              AND EXISTS (
+                  SELECT 1 FROM mutations newer
+                  WHERE newer.target_id = mutations.target_id
+                    AND newer.mutation_type = mutations.mutation_type
+                    AND newer.id > mutations.id
+              )
+            "#,
+        )
+        .bind(compact_before)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+
+        let deleted_targets = sqlx::query(
+            r#"
+            DELETE FROM mutations
+            WHERE timestamp < ?
+              AND mutation_type NOT IN ('ItemDelete', 'ListDelete')
+              AND (
+                  target_id IN (SELECT target_id FROM mutations WHERE mutation_type = 'ItemDelete')
+                  OR list_id IN (SELECT target_id FROM mutations WHERE mutation_type = 'ListDelete')
+              )
+            "#,
+        )
+        .bind(compact_before)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+
+        let mut expired = 0;
+        if retention_ms > 0 {
+            let retain_after = now_ms - retention_ms;
+            let floors = sqlx::query(
+                "SELECT list_id, MAX(list_seq) AS floor FROM mutations WHERE timestamp < ? GROUP BY list_id",
+            )
+            .bind(retain_after)
+            .fetch_all(&mut *tx)
+            .await?;
+            for row in &floors {
+                let list_id: String = row.try_get("list_id")?;
+                let floor: i64 = row.try_get("floor")?;
+                sqlx::query("UPDATE lists SET compaction_floor = MAX(compaction_floor, ?) WHERE id = ?")
+                    .bind(floor)
+                    .bind(list_id)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+            expired = sqlx::query("DELETE FROM mutations WHERE timestamp < ?")
+                .bind(retain_after)
+                .execute(&mut *tx)
+                .await?
+                .rows_affected();
         }
 
-        Ok(mutations)
+        tx.commit().await?;
+        Ok(CompactionStats {
+            superseded,
+            deleted_targets,
+            expired,
+        })
     }
+}
+
+/// Age after which a superseded update or an operation on a deleted target is compacted away.
+pub const COMPACT_AFTER_MS: i64 = 10 * 60 * 1000;
+
+/// Rows removed by one [`Database::compact`] pass, per rule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct CompactionStats {
+    pub superseded: u64,
+    pub deleted_targets: u64,
+    pub expired: u64,
 }
 
 #[cfg(test)]
@@ -733,7 +960,7 @@ mod tests {
             list_id,
             title: "Item".to_string(),
             completed: false,
-            position: 1.0,
+            position: "a0".to_string(),
             updated_at: 100,
         });
 
@@ -765,7 +992,7 @@ mod tests {
                 name: "Shopping".to_string(),
                 created_at: 100,
                 updated_at: 100,
-                position: 1.0,
+                position: "a0".to_string(),
                 is_default: false,
             }),
             // Step 2: Add items AFTER list exists
@@ -774,7 +1001,7 @@ mod tests {
                 list_id,
                 title: "Milk".to_string(),
                 completed: false,
-                position: 1.0,
+                position: "a0".to_string(),
                 updated_at: 101,
             }),
             Mutation::ItemAdd(Item {
@@ -782,7 +1009,7 @@ mod tests {
                 list_id,
                 title: "Eggs".to_string(),
                 completed: false,
-                position: 2.0,
+                position: "a1".to_string(),
                 updated_at: 102,
             }),
             // Step 3: Update items
@@ -848,7 +1075,7 @@ mod tests {
             list_id,
             title: "Milk".to_string(),
             completed: false,
-            position: 1.0,
+            position: "a0".to_string(),
             updated_at: 100,
         });
 
@@ -863,7 +1090,7 @@ mod tests {
             name: "Shopping".to_string(),
             created_at: 100,
             updated_at: 100,
-            position: 1.0,
+            position: "a0".to_string(),
             is_default: false,
         });
 
@@ -885,7 +1112,7 @@ mod tests {
             name: "Test".to_string(),
             created_at: 100,
             updated_at: 100,
-            position: 1.0,
+            position: "a0".to_string(),
             is_default: false,
         });
 
@@ -917,7 +1144,7 @@ mod tests {
                 name: "Shopping".to_string(),
                 created_at: 100,
                 updated_at: 100,
-                position: 1.0,
+                position: "a0".to_string(),
                 is_default: false,
             }),
             Mutation::ItemAdd(Item {
@@ -925,7 +1152,7 @@ mod tests {
                 list_id,
                 title: "Milk".to_string(),
                 completed: false,
-                position: 1.0,
+                position: "a0".to_string(),
                 updated_at: 100,
             }),
         ];
@@ -989,7 +1216,7 @@ mod tests {
         .bind(missing_list_id.to_string())
         .bind("Orphan")
         .bind(0i64)
-        .bind(1.0f64)
+        .bind("a0")
         .bind(now)
         .bind(now)
         .execute(db.pool())
@@ -1026,7 +1253,7 @@ mod tests {
         .bind("Test List")
         .bind(now)
         .bind(now)
-        .bind(1.0f64)
+        .bind("a0")
         .bind(0i64)
         .execute(db.pool())
         .await
@@ -1041,7 +1268,7 @@ mod tests {
         .bind(list_id.to_string())
         .bind("Item")
         .bind(0i64)
-        .bind(1.0f64)
+        .bind("a0")
         .bind(now)
         .bind(now)
         .execute(db.pool())

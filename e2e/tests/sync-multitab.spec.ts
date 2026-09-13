@@ -69,7 +69,7 @@ test.describe("Multi-Tab Sync (WebSocket broadcast)", () => {
         list_id: listId,
         title: "Complete via tab 1",
         completed: false,
-        position: 1.0,
+        position: "a0",
       }),
     });
 
@@ -112,7 +112,7 @@ test.describe("Multi-Tab Sync (WebSocket broadcast)", () => {
         list_id: listId,
         title: "Delete via tab 1",
         completed: false,
-        position: 1.0,
+        position: "a0",
       }),
     });
 

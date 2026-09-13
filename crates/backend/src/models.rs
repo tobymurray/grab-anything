@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use shared::{Item, Mutation};
+use shared::{Item, List};
 use uuid::Uuid;
 
 /// Database representation of a list
@@ -9,7 +9,7 @@ pub struct DbList {
     pub name: String,
     pub created_at: i64,
     pub updated_at: i64,
-    pub position: f64,
+    pub position: String,
     pub is_default: bool,
 }
 
@@ -34,6 +34,19 @@ impl<'r> sqlx::FromRow<'r, sqlx::sqlite::SqliteRow> for DbList {
     }
 }
 
+impl DbList {
+    pub fn to_list(&self) -> List {
+        List {
+            id: self.id,
+            name: self.name.clone(),
+            created_at: self.created_at,
+            updated_at: self.updated_at,
+            position: self.position.clone(),
+            is_default: self.is_default,
+        }
+    }
+}
+
 /// Database representation of an item with timestamps
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DbItem {
@@ -41,7 +54,7 @@ pub struct DbItem {
     pub list_id: Uuid,
     pub title: String,
     pub completed: bool,
-    pub position: f64,
+    pub position: String,
     pub created_at: i64,
     pub updated_at: i64,
 }
@@ -78,7 +91,7 @@ impl DbItem {
             list_id: self.list_id,
             title: self.title.clone(),
             completed: self.completed,
-            position: self.position,
+            position: self.position.clone(),
             updated_at: self.updated_at,
         }
     }
@@ -97,21 +110,6 @@ impl DbItem {
     }
 }
 
-/// Request to sync mutations from client
-#[derive(Debug, Deserialize)]
-pub struct SyncRequest {
-    pub mutations: Vec<Mutation>,
-    pub last_sync_timestamp: Option<i64>,
-    pub device_id: Option<String>,
-}
-
-/// Response with mutations from server
-#[derive(Debug, Serialize)]
-pub struct SyncResponse {
-    pub mutations: Vec<Mutation>,
-    pub timestamp: i64,
-}
-
 /// Request to create a new item
 #[derive(Debug, Deserialize)]
 pub struct CreateItemRequest {
@@ -123,7 +121,7 @@ pub struct CreateItemRequest {
 pub struct UpdateItemRequest {
     pub title: Option<String>,
     pub completed: Option<bool>,
-    pub position: Option<f64>,
+    pub position: Option<String>,
 }
 
 /// Request to create a new list
@@ -131,7 +129,7 @@ pub struct UpdateItemRequest {
 pub struct CreateListRequest {
     pub id: Uuid,
     pub name: String,
-    pub position: f64,
+    pub position: String,
     pub is_default: bool,
 }
 

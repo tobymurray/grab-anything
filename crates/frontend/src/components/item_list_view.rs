@@ -22,7 +22,7 @@ fn visible_sorted_items(items: &[Item], list_id: Uuid, mode: Mode) -> Vec<Item> 
         })
         .cloned()
         .collect();
-    visible.sort_by(|a, b| a.position.partial_cmp(&b.position).unwrap_or(std::cmp::Ordering::Equal));
+    visible.sort_by(|a, b| a.position.cmp(&b.position));
     visible
 }
 

@@ -49,6 +49,22 @@ async fn main() -> anyhow::Result<()> {
     let mut state = AppState::new(db);
     state.auth_required = config.auth_required;
 
+    if config.compaction_interval_secs > 0 {
+        let db = state.db.clone();
+        let interval = std::time::Duration::from_secs(u64::from(config.compaction_interval_secs));
+        let retention_ms = i64::from(config.mutation_retention_days) * 24 * 60 * 60 * 1000;
+        tokio::spawn(async move {
+            loop {
+                let now = chrono::Utc::now().timestamp_millis();
+                match db.compact(now, backend::db::COMPACT_AFTER_MS, retention_ms).await {
+                    Ok(stats) => info!(?stats, "Compacted mutation log"),
+                    Err(e) => tracing::error!(error = %e, "Mutation log compaction failed"),
+                }
+                tokio::time::sleep(interval).await;
+            }
+        });
+    }
+
     // Configure CORS with allowed origins
     let cors = if config.cors_origins.iter().any(|o| o == "*") {
         tracing::warn!("🔓 CORS configured to allow ALL origins (insecure for production!)");

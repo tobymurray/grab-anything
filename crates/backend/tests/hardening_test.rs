@@ -58,7 +58,7 @@ fn get_req(uri: &str) -> Request<Body> {
 }
 
 fn list_body(id: Uuid) -> serde_json::Value {
-    serde_json::json!({ "id": id, "name": "Test", "position": 1.0, "is_default": false })
+    serde_json::json!({ "id": id, "name": "Test", "position": "a0", "is_default": false })
 }
 
 fn list_body_forwarded_from(ip: &str) -> Request<Body> {
@@ -69,12 +69,12 @@ fn list_body_forwarded_from(ip: &str) -> Request<Body> {
 
 fn item_add(list_id: Uuid, title: &str) -> serde_json::Value {
     serde_json::json!({ "ItemAdd": {
-        "id": Uuid::new_v4(), "list_id": list_id, "title": title, "completed": false, "position": 1.0, "updated_at": 1
+        "id": Uuid::new_v4(), "list_id": list_id, "title": title, "completed": false, "position": "a0", "updated_at": 1
     }})
 }
 
 fn sync_body(mutations: Vec<serde_json::Value>) -> serde_json::Value {
-    serde_json::json!({ "mutations": mutations, "last_sync_timestamp": null })
+    serde_json::json!({ "mutations": mutations, "since": null })
 }
 
 fn bootstrap_token_req(list_id: Uuid) -> Request<Body> {
@@ -194,7 +194,7 @@ async fn oversized_list_body_is_rejected() {
         .oneshot(json_req(
             "POST",
             "/api/lists",
-            serde_json::json!({ "id": Uuid::new_v4(), "name": huge_name, "position": 1.0, "is_default": false }),
+            serde_json::json!({ "id": Uuid::new_v4(), "name": huge_name, "position": "a0", "is_default": false }),
         ))
         .await
         .unwrap();
@@ -210,14 +210,14 @@ async fn sync_accepts_a_body_larger_than_the_default_limit() {
 
     let item_id = Uuid::new_v4();
     let mut mutations = vec![serde_json::json!({ "ItemAdd": {
-        "id": item_id, "list_id": list_id, "title": "Milk", "completed": false, "position": 1.0, "updated_at": 1
+        "id": item_id, "list_id": list_id, "title": "Milk", "completed": false, "position": "a0", "updated_at": 1
     }})];
     for i in 0..400 {
         mutations.push(serde_json::json!({ "ItemSetComplete": {
             "id": item_id, "list_id": list_id, "completed": i % 2 == 0, "updated_at": 2 + i
         }}));
     }
-    let body = serde_json::json!({ "mutations": mutations, "last_sync_timestamp": null, "device_id": "d" });
+    let body = serde_json::json!({ "mutations": mutations, "since": null, "device_id": "d" });
     assert!(serde_json::to_vec(&body).unwrap().len() > DEFAULT_BODY_LIMIT);
 
     let resp = app
@@ -238,7 +238,7 @@ async fn over_long_list_name_is_a_400_not_a_row() {
         .oneshot(json_req(
             "POST",
             "/api/lists",
-            serde_json::json!({ "id": id, "name": "x".repeat(shared::MAX_TEXT_LEN + 1), "position": 1.0, "is_default": false }),
+            serde_json::json!({ "id": id, "name": "x".repeat(shared::MAX_TEXT_LEN + 1), "position": "a0", "is_default": false }),
         ))
         .await
         .unwrap();
@@ -254,7 +254,7 @@ async fn sync_rejects_out_of_range_position_literal() {
     let token = write_token(&state, list_id).await;
 
     let raw = format!(
-        r#"{{"mutations":[{{"ItemAdd":{{"id":"{}","list_id":"{}","title":"Milk","completed":false,"position":1e999,"updated_at":1}}}}],"last_sync_timestamp":null}}"#,
+        r#"{{"mutations":[{{"ItemAdd":{{"id":"{}","list_id":"{}","title":"Milk","completed":false,"position":1e999,"updated_at":1}}}}],"since":null}}"#,
         Uuid::new_v4(),
         list_id
     );
@@ -312,8 +312,8 @@ async fn bypass_mode_sync_and_reads_work_without_tokens() {
     let body = body_json(resp).await;
     assert_eq!(
         body["mutations"].as_array().unwrap().len(),
-        2,
-        "returns every list's mutations"
+        4,
+        "both ListAdds and both ItemAdds"
     );
 
     assert_eq!(state.db.get_items_for_list(list_a).await.unwrap().len(), 1);

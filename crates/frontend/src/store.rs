@@ -31,14 +31,15 @@ pub struct ItemStore {
     current_list_id: RwSignal<Uuid>,
     /// Stable device identifier for mutation ordering
     device_id: StoredValue<String>,
-    /// Per-device monotonic counter for mutation ordering
-    sequence_number: RwSignal<i64>,
     /// All capability tokens this client knows about. Read by the WS service
     /// when sending the `Auth` handshake; appended to when a new bootstrap
     /// or shared-link token is saved.
     known_tokens: RwSignal<Vec<String>>,
     tokens_by_list: RwSignal<HashMap<Uuid, String>>,
-    last_sync_by_list: StoredValue<HashMap<Uuid, i64>>,
+    /// Per-list sync cursor (the server's `list_seq`); `None` means the list still needs a snapshot.
+    cursors: StoredValue<HashMap<Uuid, i64>>,
+    /// Bumped when a WebSocket mutation arrives out of sequence, so the HTTP sync catches up.
+    gap_detected: RwSignal<u64>,
     sync_in_flight: StoredValue<bool>,
     unclaimable_lists: StoredValue<HashSet<Uuid>>,
     storage_ready: StoredValue<bool>,
@@ -65,7 +66,8 @@ impl ItemStore {
         let device_id = StoredValue::new(device_id_str);
 
         // Initialize sequence number
-        let sequence_number = RwSignal::new(0i64);
+        let cursors = StoredValue::new(cursors_read());
+        let gap_detected = RwSignal::new(0u64);
 
         let known_tokens = RwSignal::new(Vec::<String>::new());
 
@@ -73,23 +75,42 @@ impl ItemStore {
         let ws = WebSocketService::new(
             {
                 let db = db_stored;
-                move |mutation| {
-                    log_debug!(
-                        "📥 Applying unified mutation from WebSocket: {:?}",
-                        mutation.mutation_type()
-                    );
+                move |mutation: Mutation, seq: i64| {
+                    let list_id = mutation.list_id();
+                    let cursor = cursors.with_value(|c| c.get(&list_id).copied());
+                    match cursor {
+                        Some(current) if seq <= current => {
+                            log_debug!(
+                                "⏭️  WebSocket mutation seq {} already covered by cursor {}",
+                                seq,
+                                current
+                            );
+                        }
+                        Some(current) if seq == current + 1 => {
+                            cursors.update_value(|c| {
+                                c.insert(list_id, seq);
+                            });
+                            cursors_write(&cursors.get_value());
+                        }
+                        Some(current) => {
+                            log_debug!(
+                                "⚠️  WebSocket gap for list {}: cursor {}, got seq {}",
+                                list_id,
+                                current,
+                                seq
+                            );
+                            gap_detected.update(|n| *n += 1);
+                        }
+                        None => {}
+                    }
 
-                    // Apply to lists state
                     lists.update(|lists| {
                         mutation.apply_to_lists(lists);
                     });
-
-                    // Apply to items state
                     items.update(|items| {
                         mutation.apply_to_items(items);
                     });
 
-                    // Remove from pending queue (mutation confirmed by server)
                     pending_mutations.update(|pending| {
                         let original_len = pending.len();
                         pending.retain(|m: &Mutation| !m.equals_for_dedup(&mutation));
@@ -160,10 +181,10 @@ impl ItemStore {
             network_online,
             current_list_id,
             device_id,
-            sequence_number,
             known_tokens,
             tokens_by_list: RwSignal::new(HashMap::new()),
-            last_sync_by_list: StoredValue::new(HashMap::new()),
+            cursors,
+            gap_detected,
             sync_in_flight: StoredValue::new(false),
             unclaimable_lists: StoredValue::new(HashSet::new()),
             storage_ready: StoredValue::new(false),
@@ -231,13 +252,10 @@ impl ItemStore {
             );
             return;
         }
-        let timestamp = shared::current_timestamp_ms();
-        let seq = self.sequence_number.get_untracked();
-        self.sequence_number.set(seq + 1);
         self.device_id.with_value(|device_id| {
-            self.ws.send_mutation(mutation, timestamp, device_id.clone(), seq);
+            self.ws.send_mutation(mutation, device_id.clone());
         });
-        log_debug!("📤 Sent mutation via WebSocket (seq: {})", seq);
+        log_debug!("📤 Sent mutation via WebSocket");
     }
 
     fn restore_local_state(&self) {
@@ -246,7 +264,7 @@ impl ItemStore {
         let db_for_items = db.clone();
         db.load_lists(move |mut loaded_lists| {
             log_debug!("📦 Loaded {} lists from IndexedDB", loaded_lists.len());
-            loaded_lists.sort_by(|a, b| a.position.total_cmp(&b.position));
+            loaded_lists.sort_by(|a, b| a.position.cmp(&b.position));
             if !loaded_lists.is_empty() {
                 let cached_default = Self::get_cached_default_list_id();
                 if cached_default != Uuid::nil() && loaded_lists.iter().any(|l| l.id == cached_default) {
@@ -260,7 +278,7 @@ impl ItemStore {
             let db_for_pending = db_for_items.clone();
             db_for_items.load_all(move |mut loaded| {
                 log_debug!("📦 Loaded {} items from IndexedDB", loaded.len());
-                loaded.sort_by(|a, b| a.position.total_cmp(&b.position));
+                loaded.sort_by(|a, b| a.position.cmp(&b.position));
                 if !loaded.is_empty() {
                     store.items.set(loaded);
                 }
@@ -543,12 +561,9 @@ impl ItemStore {
                 continue;
             };
 
-            let last_sync = self.last_sync_by_list.with_value(|m| m.get(&list_id).copied());
-            match self.sync.sync_list(&token, group.clone(), last_sync, &device_id).await {
-                Ok((server_mutations, timestamp)) => {
-                    self.last_sync_by_list.update_value(|m| {
-                        m.insert(list_id, timestamp);
-                    });
+            let since = self.cursors.with_value(|c| c.get(&list_id).copied());
+            match self.sync.sync_list(&token, group.clone(), since, &device_id).await {
+                Ok(response) => {
                     if !group.is_empty() {
                         self.remove_from_pending(&group);
                         log_debug!(
@@ -558,15 +573,29 @@ impl ItemStore {
                             group.len()
                         );
                     }
-                    if !server_mutations.is_empty() {
+                    if let Some(snapshot) = response.snapshot {
+                        log_debug!(
+                            "📸 {} sync: list {} snapshot with {} item(s) (reset: {})",
+                            _label,
+                            list_id,
+                            snapshot.items.len(),
+                            response.reset
+                        );
+                        self.apply_snapshot(snapshot);
+                    }
+                    if !response.mutations.is_empty() {
                         log_debug!(
                             "📥 {} sync: list {} received {} mutation(s)",
                             _label,
                             list_id,
-                            server_mutations.len()
+                            response.mutations.len()
                         );
-                        self.apply_server_mutations(server_mutations);
+                        self.apply_server_mutations(response.mutations);
                     }
+                    self.cursors.update_value(|c| {
+                        c.insert(list_id, response.cursor);
+                    });
+                    cursors_write(&self.cursors.get_value());
                 }
                 Err(e) => {
                     log_debug!(
@@ -686,45 +715,38 @@ impl ItemStore {
             log_debug!("⏸️  Server sync disabled, skipping initial fetch");
             return;
         }
-        let store = *self;
-        leptos::task::spawn_local(async move {
-            let tokens: Vec<String> = store.tokens_by_list.with_untracked(|t| t.values().cloned().collect());
-            for token in tokens {
-                store.fetch_and_merge(&token).await;
-            }
-            store.run_sync("startup", SyncScope::AllKnownLists);
-        });
+        self.run_sync("startup", SyncScope::AllKnownLists);
     }
 
-    async fn fetch_and_merge(&self, token: &str) {
-        match self.sync.fetch_lists(token).await {
-            Ok(server_lists) => {
-                let merged = self
-                    .lists
-                    .with_untracked(|local| shared::merge_lists_lww(local.clone(), server_lists));
-                self.lists.set(merged.clone());
-                self.db.with_value(|db| db.save_lists(merged));
+    /// Merge the server's current state for one list: LWW per entity, and drop local items of
+    /// that list the server no longer has unless a pending mutation still references them.
+    fn apply_snapshot(&self, snapshot: shared::Snapshot) {
+        let list_id = snapshot.list.id;
+        let merged_lists = self
+            .lists
+            .with_untracked(|local| shared::merge_lists_lww(local.clone(), vec![snapshot.list]));
+        self.lists.set(merged_lists.clone());
+        self.db.with_value(|db| db.save_lists(merged_lists));
+
+        let pending_targets: HashSet<Uuid> = self
+            .pending_mutations
+            .with_untracked(|pending| pending.iter().map(|m| m.target_id()).collect());
+        let server_ids: HashSet<Uuid> = snapshot.items.iter().map(|i| i.id).collect();
+        let (kept, dropped): (Vec<Item>, Vec<Item>) = self.items.with_untracked(|local| {
+            local.iter().cloned().partition(|item| {
+                item.list_id != list_id || server_ids.contains(&item.id) || pending_targets.contains(&item.id)
+            })
+        });
+        let merged_items = shared::merge_items_lww(kept, snapshot.items);
+        self.db.with_value(|db| {
+            for item in &dropped {
+                db.delete(item.id);
             }
-            Err(_e) => {
-                log_debug!("⚠️  Failed to fetch lists: {}", _e);
+            for item in merged_items.iter().filter(|i| i.list_id == list_id) {
+                db.update(item.clone());
             }
-        }
-        match self.sync.fetch_items(token).await {
-            Ok(server_items) => {
-                let merged = self
-                    .items
-                    .with_untracked(|local| shared::merge_items_lww(local.clone(), server_items));
-                self.db.with_value(|db| {
-                    for item in &merged {
-                        db.update(item.clone());
-                    }
-                });
-                self.items.set(merged);
-            }
-            Err(_e) => {
-                log_debug!("⚠️  Failed to fetch items: {}", _e);
-            }
-        }
+        });
+        self.items.set(merged_items);
     }
 
     /// Watch the WebSocket connected signal and fire an HTTP sync whenever it transitions
@@ -750,16 +772,19 @@ impl ItemStore {
     /// reports a broadcast channel overflow (ResyncRequired message).
     fn setup_ws_resync_handler(&self) {
         let resync_signal = self.ws.resync_signal();
+        let gap_detected = self.gap_detected;
         let store = *self;
 
         Effect::new(move || {
             let missed = resync_signal.get();
-            if missed > 0 {
+            let gaps = gap_detected.get();
+            if missed > 0 || gaps > 0 {
                 log_debug!(
-                    "📡 Broadcast overflow detected ({} total missed) — triggering HTTP sync",
-                    missed
+                    "📡 Catching up over HTTP (broadcast overflow: {}, sequence gaps: {})",
+                    missed,
+                    gaps
                 );
-                store.run_sync("ws-resync", SyncScope::AllKnownLists);
+                store.run_sync("ws-catch-up", SyncScope::AllKnownLists);
             }
         });
     }
@@ -882,7 +907,7 @@ impl ItemStore {
     }
 
     /// Helper to apply a position update to an item
-    fn apply_position_update(&self, item_id: Uuid, position: f64) {
+    fn apply_position_update(&self, item_id: Uuid, position: String) {
         let Some(list_id) = self.list_id_for_item(item_id) else {
             return;
         };
@@ -895,7 +920,7 @@ impl ItemStore {
     }
 
     /// Public method to update an item's position
-    pub fn update_position(&self, item_id: Uuid, position: f64) {
+    pub fn update_position(&self, item_id: Uuid, position: String) {
         self.apply_position_update(item_id, position);
     }
 
@@ -940,9 +965,10 @@ impl ItemStore {
 
     pub fn create_list(&self, name: String) {
         let name = sanitize_text(&name);
-        let next_position = self
-            .lists
-            .with(|lists| lists.iter().map(|l| l.position).fold(0.0, f64::max) + 1.0);
+        let next_position = self.lists.with(|lists| {
+            let last = lists.iter().map(|l| l.position.as_str()).max();
+            shared::fractional::key_between(last, None).unwrap_or_else(|_| shared::fractional::first_key())
+        });
 
         let list = List::new(name, next_position, false);
 
@@ -971,11 +997,7 @@ impl ItemStore {
 
     pub fn import_token(&self, list_id: Uuid, token: String, permission: String) {
         self.remember_token(list_id, token.clone(), permission);
-        let store = *self;
-        leptos::task::spawn_local(async move {
-            store.fetch_and_merge(&token).await;
-            store.run_sync("join", SyncScope::AllKnownLists);
-        });
+        self.run_sync("join", SyncScope::AllKnownLists);
     }
 
     /// Delete a list (cannot delete default list)
@@ -1109,6 +1131,24 @@ fn reconnect_ws_when_tokens_change(known_tokens: RwSignal<Vec<String>>, ws: WebS
     });
 }
 
+const CURSORS_KEY: &str = "sync_cursors:v1";
+
+fn cursors_read() -> HashMap<Uuid, i64> {
+    web_sys::window()
+        .and_then(|w| w.local_storage().ok().flatten())
+        .and_then(|s| s.get_item(CURSORS_KEY).ok().flatten())
+        .and_then(|json| serde_json::from_str(&json).ok())
+        .unwrap_or_default()
+}
+
+fn cursors_write(cursors: &HashMap<Uuid, i64>) {
+    if let Some(storage) = web_sys::window().and_then(|w| w.local_storage().ok().flatten())
+        && let Ok(json) = serde_json::to_string(cursors)
+    {
+        let _ = storage.set_item(CURSORS_KEY, &json);
+    }
+}
+
 const PENDING_JOURNAL_KEY: &str = "pending_mutations_journal:v1";
 
 fn persist_pending(pending: &[Mutation], db: &DbService) {
@@ -1159,9 +1199,9 @@ mod tests {
     fn test_group_by_list_keeps_order_within_a_list() {
         let list_a = Uuid::now_v7();
         let list_b = Uuid::now_v7();
-        let a1 = Mutation::ItemAdd(Item::new_with_timestamp(list_a, "a1", 1.0, 1));
-        let b1 = Mutation::ItemAdd(Item::new_with_timestamp(list_b, "b1", 1.0, 1));
-        let a2 = Mutation::ItemAdd(Item::new_with_timestamp(list_a, "a2", 2.0, 2));
+        let a1 = Mutation::ItemAdd(Item::new_with_timestamp(list_a, "a1", "a0", 1));
+        let b1 = Mutation::ItemAdd(Item::new_with_timestamp(list_b, "b1", "a0", 1));
+        let a2 = Mutation::ItemAdd(Item::new_with_timestamp(list_a, "a2", "a1", 2));
         let groups = super::group_by_list(vec![a1.clone(), b1.clone(), a2.clone()]);
         assert_eq!(groups.len(), 2);
         assert_eq!(groups[&list_a], vec![a1, a2]);
@@ -1193,7 +1233,7 @@ mod tests {
         let out = super::sanitize_text(&long);
         assert_eq!(out.chars().count(), shared::MAX_TEXT_LEN);
         assert!(
-            Mutation::ItemAdd(Item::new_with_timestamp(Uuid::now_v7(), out, 1.0, 1))
+            Mutation::ItemAdd(Item::new_with_timestamp(Uuid::now_v7(), out, "a0", 1))
                 .validate()
                 .is_ok()
         );
@@ -1210,7 +1250,7 @@ mod tests {
             list_id,
             title: "Original".to_string(),
             completed: false,
-            position: 1.0,
+            position: "a0".to_string(),
             updated_at: 100,
         })];
 
@@ -1220,7 +1260,7 @@ mod tests {
             list_id,
             title: "Updated".to_string(),
             completed: true,
-            position: 2.0,
+            position: "a1".to_string(),
             updated_at: 200,
         });
 
@@ -1235,7 +1275,7 @@ mod tests {
             Mutation::ItemAdd(item) => {
                 assert_eq!(item.title, "Updated");
                 assert!(item.completed);
-                assert_eq!(item.position, 2.0);
+                assert_eq!(item.position, "a1");
             }
             _ => panic!("Expected ItemAdd mutation"),
         }
@@ -1252,7 +1292,7 @@ mod tests {
                 list_id,
                 title: "Item".to_string(),
                 completed: false,
-                position: 1.0,
+                position: "a0".to_string(),
                 updated_at: 100,
             }),
             Mutation::ItemUpdateTitle {
@@ -1323,7 +1363,7 @@ mod tests {
             list_id,
             title: "Milk".to_string(),
             completed: false,
-            position: 1.0,
+            position: "a0".to_string(),
             updated_at: 100,
         });
 
@@ -1338,7 +1378,7 @@ mod tests {
             list_id,
             title: "Bread".to_string(),
             completed: false,
-            position: 2.0,
+            position: "a1".to_string(),
             updated_at: 101,
         });
 
@@ -1440,13 +1480,13 @@ mod tests {
 
         let mut pending = vec![Mutation::ListUpdatePosition {
             id: list_id,
-            position: 1.0,
+            position: "a0".to_string(),
             updated_at: 100,
         }];
 
         let new_mutation = Mutation::ListUpdatePosition {
             id: list_id,
-            position: 5.0,
+            position: "a4".to_string(),
             updated_at: 200,
         };
 
@@ -1456,7 +1496,7 @@ mod tests {
         assert_eq!(pending.len(), 1, "ListUpdatePosition should dedup for same list id");
         match &pending[0] {
             Mutation::ListUpdatePosition { position, .. } => {
-                assert_eq!(*position, 5.0)
+                assert_eq!(position, "a4")
             }
             _ => panic!("expected ListUpdatePosition"),
         }
@@ -1545,7 +1585,7 @@ mod tests {
             Mutation::ItemUpdatePosition {
                 id: item_id,
                 list_id,
-                position: 3.0,
+                position: "a2".to_string(),
                 updated_at: now,
             },
             Mutation::ItemSetComplete {
@@ -1565,12 +1605,12 @@ mod tests {
                 list_id,
                 title: "Item".to_string(),
                 completed: false,
-                position: 1.0,
+                position: "a0".to_string(),
                 updated_at: now,
             }),
             Mutation::ListUpdatePosition {
                 id: list_id,
-                position: 2.0,
+                position: "a1".to_string(),
                 updated_at: now,
             },
             Mutation::ListUpdateName {
@@ -1583,7 +1623,7 @@ mod tests {
                 name: "New List".to_string(),
                 created_at: now,
                 updated_at: now,
-                position: 1.0,
+                position: "a0".to_string(),
                 is_default: false,
             }),
         ];
@@ -1626,7 +1666,7 @@ mod tests {
         use crate::db_service::DbRequest;
         use shared::List;
 
-        let list = List::new("Groceries", 1.0, false);
+        let list = List::new("Groceries", "a0", false);
         let list_id = list.id;
 
         let add_req = DbRequest::AddList(list.clone());
@@ -1673,7 +1713,7 @@ mod tests {
             name: "Groceries".to_string(),
             created_at: now,
             updated_at: now,
-            position: 1.0,
+            position: "a0".to_string(),
             is_default: false,
         };
         let item = Item {
@@ -1681,7 +1721,7 @@ mod tests {
             list_id,
             title: "Milk".to_string(),
             completed: false,
-            position: 1.0,
+            position: "a0".to_string(),
             updated_at: now,
         };
 
@@ -1779,7 +1819,7 @@ mod wasm_tests {
             list_id,
             title: "Item".to_string(),
             completed: false,
-            position: 1.0,
+            position: "a0".to_string(),
             updated_at: 100,
         });
 
@@ -1788,7 +1828,7 @@ mod wasm_tests {
             list_id,
             title: "Item Modified".to_string(),
             completed: true,
-            position: 2.0,
+            position: "a1".to_string(),
             updated_at: 200,
         });
 
@@ -1809,7 +1849,7 @@ mod wasm_tests {
                 list_id,
                 title: "Item".to_string(),
                 completed: false,
-                position: 1.0,
+                position: "a0".to_string(),
                 updated_at: 100,
             }),
             Mutation::ListAdd(List {
@@ -1817,7 +1857,7 @@ mod wasm_tests {
                 name: "List".to_string(),
                 created_at: 100,
                 updated_at: 100,
-                position: 1.0,
+                position: "a0".to_string(),
                 is_default: false,
             }),
         ];

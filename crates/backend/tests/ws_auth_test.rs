@@ -47,7 +47,7 @@ async fn db_create_list(state: &AppState, list_id: Uuid) {
         name: "Test".to_string(),
         created_at: 1000,
         updated_at: 1000,
-        position: 1.0,
+        position: "a0".to_string(),
         is_default: false,
     };
     state.db.create_list(&list).await.expect("create list");
@@ -200,10 +200,10 @@ async fn test_ws_only_receives_mutations_for_authorized_list() {
         name: "List A".to_string(),
         created_at: 1000,
         updated_at: 1000,
-        position: 1.0,
+        position: "a0".to_string(),
         is_default: false,
     });
-    state.broadcast_to_list(list_a, mut_a);
+    state.broadcast_to_list(list_a, 1, "test", mut_a);
 
     let received = tokio::time::timeout(Duration::from_millis(300), rx.next())
         .await
@@ -211,14 +211,13 @@ async fn test_ws_only_receives_mutations_for_authorized_list() {
         .expect("stream ended")
         .expect("ws error");
 
-    // Sanity-check: it's a UnifiedMutation text frame.
     let TMsg::Text(text) = received else {
         panic!("Expected text frame, got {received:?}");
     };
     let ws_msg: WsMessage = serde_json::from_str(&text).expect("parse mutation frame");
     assert!(
-        matches!(ws_msg, WsMessage::UnifiedMutation { .. }),
-        "Expected UnifiedMutation"
+        matches!(ws_msg, WsMessage::Mutated { seq: 1, .. }),
+        "Expected Mutated with seq 1"
     );
 
     // Broadcast a mutation for list_b — the client must NOT receive it.
@@ -227,10 +226,10 @@ async fn test_ws_only_receives_mutations_for_authorized_list() {
         name: "List B".to_string(),
         created_at: 1000,
         updated_at: 1000,
-        position: 2.0,
+        position: "a1".to_string(),
         is_default: false,
     });
-    state.broadcast_to_list(list_b, mut_b);
+    state.broadcast_to_list(list_b, 1, "test", mut_b);
 
     // Allow a short window; nothing should arrive for list_b.
     let leaked = tokio::time::timeout(Duration::from_millis(150), rx.next()).await;
@@ -260,18 +259,16 @@ async fn test_ws_rejects_mutation_for_unauthorized_list() {
     let mut observer_rx = state.subscribe_mutations();
 
     // Send a mutation for list_b (which the client is NOT authorized for).
-    let rogue = WsMessage::UnifiedMutation {
+    let rogue = WsMessage::Mutate {
         mutation: Mutation::ListAdd(List {
             id: list_b,
             name: "Rogue".to_string(),
             created_at: 2000,
             updated_at: 2000,
-            position: 1.0,
+            position: "a0".to_string(),
             is_default: false,
         }),
-        timestamp: 2000,
         device_id: "rogue".to_string(),
-        sequence_number: 0,
     };
     let rogue_json = serde_json::to_string(&rogue).unwrap();
     tx.send(TMsg::Text(rogue_json.into()))

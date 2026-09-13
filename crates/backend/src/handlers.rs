@@ -11,7 +11,7 @@ use futures::{
     sink::SinkExt,
     stream::{SplitSink, SplitStream, StreamExt},
 };
-use shared::{Mutation, WsMessage};
+use shared::{Mutation, SyncRequest, SyncResponse, WsMessage};
 use std::{collections::HashSet, sync::Arc};
 use tracing::{debug, error, info, warn};
 use uuid::Uuid;
@@ -22,8 +22,8 @@ use crate::{
         revoke_token, verify_token, verify_token_string,
     },
     models::{
-        CreateItemRequest, CreateListRequest, CreateTokenRequest, CreateTokenResponse, DbItem, DbList, SyncRequest,
-        SyncResponse, TokenInfoResponse, UpdateItemRequest,
+        CreateItemRequest, CreateListRequest, CreateTokenRequest, CreateTokenResponse, DbItem, DbList,
+        TokenInfoResponse, UpdateItemRequest,
     },
     state::AppState,
 };
@@ -103,23 +103,29 @@ pub async fn create_list(
     Json(req): Json<CreateListRequest>,
 ) -> Result<Json<DbList>, ApiError> {
     shared::validate_text("list name", &req.name).map_err(ApiError::BadRequest)?;
-    shared::validate_position("list position", req.position).map_err(ApiError::BadRequest)?;
+    shared::validate_position("list position", &req.position).map_err(ApiError::BadRequest)?;
 
     if let Some(existing) = state.db.get_list(req.id).await? {
         tracing::debug!(list_id = %req.id, "List already exists, returning existing");
         return Ok(Json(existing));
     }
+    if state.db.is_list_deleted(req.id).await? {
+        return Err(ApiError::BadRequest(format!("List {} was deleted", req.id)));
+    }
 
+    let now = chrono::Utc::now().timestamp_millis();
     let list = DbList {
         id: req.id,
         name: req.name,
-        created_at: chrono::Utc::now().timestamp_millis(),
-        updated_at: chrono::Utc::now().timestamp_millis(),
+        created_at: now,
+        updated_at: now,
         position: req.position,
         is_default: req.is_default,
     };
 
-    state.db.create_list(&list).await?;
+    let mutation = Mutation::ListAdd(list.to_list());
+    let seq = state.db.apply_mutation(&mutation, now, "api", 0).await?;
+    state.broadcast_to_list(list.id, seq, "api", mutation);
     tracing::info!(list_id = %list.id, name = %list.name, "Created list");
 
     Ok(Json(list))
@@ -140,7 +146,9 @@ pub async fn create_item(
     }
 
     let items = state.db.get_items_for_list(token.list_id).await?;
-    let max_position = items.iter().map(|i| i.position).fold(0.0, f64::max);
+    let last_position = items.iter().map(|i| i.position.as_str()).max();
+    let position =
+        shared::fractional::key_between(last_position, None).map_err(|e| ApiError::BadRequest(e.to_string()))?;
 
     let now = chrono::Utc::now().timestamp_millis();
     let item = DbItem {
@@ -148,17 +156,15 @@ pub async fn create_item(
         list_id: token.list_id,
         title: req.title,
         completed: false,
-        position: max_position + 1.0,
+        position,
         created_at: now,
         updated_at: now,
     };
     state.db.create_item(&item).await?;
 
-    // Log mutation and broadcast using unified mutation system
     let mutation = Mutation::ItemAdd(item.to_item());
-    let timestamp = chrono::Utc::now().timestamp_millis();
-    state.db.log_unified_mutation(&mutation, timestamp, "api", 0).await?;
-    state.broadcast_to_list(token.list_id, mutation);
+    let seq = state.db.log_unified_mutation(&mutation, now, "api", 0).await?;
+    state.broadcast_to_list(token.list_id, seq, "api", mutation);
 
     Ok(Json(item))
 }
@@ -174,7 +180,7 @@ pub async fn update_item(
     if let Some(title) = &req.title {
         shared::validate_text("item title", title).map_err(ApiError::BadRequest)?;
     }
-    if let Some(position) = req.position {
+    if let Some(position) = &req.position {
         shared::validate_position("item position", position).map_err(ApiError::BadRequest)?;
     }
 
@@ -216,9 +222,9 @@ pub async fn update_item(
     }
 
     if let Some(position) = req.position
-        && (item.position - position).abs() > 0.0001
+        && item.position != position
     {
-        item.position = position;
+        item.position = position.clone();
         item.updated_at = now;
         mutations.push(Mutation::ItemUpdatePosition {
             id,
@@ -230,10 +236,9 @@ pub async fn update_item(
 
     state.db.update_item(&item).await?;
 
-    // Log and broadcast mutations using unified mutation system
     for (idx, mutation) in mutations.iter().enumerate() {
-        state.db.log_unified_mutation(mutation, now, "api", idx as i64).await?;
-        state.broadcast_to_list(list_id, mutation.clone());
+        let seq = state.db.log_unified_mutation(mutation, now, "api", idx as i64).await?;
+        state.broadcast_to_list(list_id, seq, "api", mutation.clone());
     }
 
     Ok(Json(item))
@@ -262,17 +267,15 @@ pub async fn delete_item(
 
     let mutation = Mutation::ItemDelete { id, list_id };
     let timestamp = chrono::Utc::now().timestamp_millis();
-    state.db.log_unified_mutation(&mutation, timestamp, "api", 0).await?;
-    state.broadcast_to_list(list_id, mutation);
+    let seq = state.db.log_unified_mutation(&mutation, timestamp, "api", 0).await?;
+    state.broadcast_to_list(list_id, seq, "api", mutation);
 
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// POST /api/sync - Sync mutations with server (requires write permission)
-///
-/// Incoming mutations are validated against `token.list_id`: any mutation that
-/// targets a different list is rejected with 403. Returned mutations are also
-/// filtered to only those belonging to `token.list_id`.
+/// POST /api/sync: apply the client's mutations, then return either the list's
+/// mutations after `since` or, when `since` is missing or older than the retained
+/// history, a snapshot of the list.
 pub async fn sync_mutations(
     ExtractToken(token): ExtractToken,
     State(state): State<AppState>,
@@ -281,13 +284,13 @@ pub async fn sync_mutations(
     require_write(&token).map_err(ApiError::from)?;
 
     tracing::info!(
-        "📥 Sync request with {} mutations for list {}",
+        "📥 Sync request with {} mutations for list {} (since {:?})",
         req.mutations.len(),
-        token.list_id
+        token.list_id,
+        req.since
     );
 
-    // Apply client mutations to server using unified mutation system.
-    // Mutations should already be dependency-ordered (lists before items) by frontend.
+    let device_id = req.device_id.as_deref().unwrap_or("unknown");
     for (idx, mutation) in req.mutations.iter().enumerate() {
         let list_id = mutation.list_id();
 
@@ -316,22 +319,20 @@ pub async fn sync_mutations(
         }
 
         let timestamp = chrono::Utc::now().timestamp_millis();
-        let device_id = req.device_id.as_deref().unwrap_or("unknown");
-        let sequence_number = idx as i64;
-
         match state
             .db
-            .apply_mutation(mutation, timestamp, device_id, sequence_number)
+            .apply_mutation(mutation, timestamp, device_id, idx as i64)
             .await
         {
-            Ok(_) => {
+            Ok(seq) => {
                 tracing::debug!(
                     mutation_type = mutation.mutation_type(),
                     target_id = %mutation.target_id(),
+                    seq,
                     source = "http_sync",
                     "Applied mutation"
                 );
-                state.broadcast_to_list(list_id, mutation.clone());
+                state.broadcast_to_list(list_id, seq, device_id, mutation.clone());
             }
             Err(e) => {
                 tracing::error!(
@@ -346,31 +347,52 @@ pub async fn sync_mutations(
         }
     }
 
-    let last_sync = req.last_sync_timestamp.unwrap_or(0);
-    let mutation_tuples = if auth_bypassed(&state) {
-        state.db.get_mutations_since_unified(last_sync).await?
-    } else {
-        state
-            .db
-            .get_mutations_since_unified_for_list(last_sync, token.list_id)
-            .await?
+    if auth_bypassed(&state) {
+        let since = req.since.unwrap_or(0);
+        let rows = state.db.mutations_after_any_list(since).await?;
+        let cursor = rows.last().map(|(_, id)| *id).unwrap_or(since);
+        return Ok(Json(SyncResponse {
+            mutations: rows.into_iter().map(|(m, _)| m).collect(),
+            cursor,
+            snapshot: None,
+            reset: false,
+        }));
+    }
+
+    let floor = state.db.compaction_floor(token.list_id).await?;
+    let resumable = req.since.filter(|since| *since >= floor);
+    let response = match resumable {
+        Some(since) => {
+            let rows = state.db.mutations_after(token.list_id, since).await?;
+            let cursor = rows.last().map(|(_, seq)| *seq).unwrap_or(since);
+            SyncResponse {
+                mutations: rows.into_iter().map(|(m, _)| m).collect(),
+                cursor,
+                snapshot: None,
+                reset: false,
+            }
+        }
+        None => {
+            let (snapshot, cursor) = state.db.snapshot(token.list_id).await?.ok_or(ApiError::NotFound)?;
+            SyncResponse {
+                mutations: Vec::new(),
+                cursor,
+                snapshot: Some(snapshot),
+                reset: req.since.is_some(),
+            }
+        }
     };
 
-    let mutations: Vec<Mutation> = mutation_tuples
-        .into_iter()
-        .map(|(mutation, _ts, _device, _seq)| mutation)
-        .collect();
-
-    let timestamp = chrono::Utc::now().timestamp_millis();
-
     tracing::info!(
-        "📤 Sync response with {} mutations (since timestamp {}) for list {}",
-        mutations.len(),
-        last_sync,
-        token.list_id
+        "📤 Sync response for list {}: {} mutations, snapshot: {}, reset: {}, cursor {}",
+        token.list_id,
+        response.mutations.len(),
+        response.snapshot.is_some(),
+        response.reset,
+        response.cursor
     );
 
-    Ok(Json(SyncResponse { mutations, timestamp }))
+    Ok(Json(response))
 }
 
 pub async fn websocket_handler(ws: WebSocketUpgrade, State(state): State<AppState>) -> Response {
@@ -474,16 +496,14 @@ async fn handle_websocket(socket: WebSocket, state: AppState) {
             tokio::select! {
                 result = mutation_rx.recv() => {
                     match result {
-                        Ok((list_id, mutation)) => {
-                            // Filter: only forward mutations for authorized lists.
-                            if !bypass_auth && !authorized_send.contains(&list_id) {
+                        Ok(applied) => {
+                            if !bypass_auth && !authorized_send.contains(&applied.list_id) {
                                 continue;
                             }
-                            let msg = WsMessage::UnifiedMutation {
-                                mutation,
-                                timestamp: shared::current_timestamp_ms(),
-                                device_id: "server".to_string(),
-                                sequence_number: 0,
+                            let msg = WsMessage::Mutated {
+                                mutation: applied.mutation,
+                                seq: applied.seq,
+                                device_id: applied.device_id,
                             };
                             if let Ok(json) = serde_json::to_string(&msg)
                                 && sender.send(Message::Text(json.into())).await.is_err()
@@ -538,13 +558,8 @@ async fn handle_websocket(socket: WebSocket, state: AppState) {
                                     let _ = response_tx.send(Message::Text(json.into()));
                                 }
                             }
-                            WsMessage::UnifiedMutation {
-                                mutation,
-                                timestamp,
-                                device_id,
-                                sequence_number,
-                            } => {
-                                debug!("Received unified mutation: {}", mutation.mutation_type());
+                            WsMessage::Mutate { mutation, device_id } => {
+                                debug!("Received mutation: {}", mutation.mutation_type());
 
                                 let list_id = mutation.list_id();
 
@@ -566,20 +581,12 @@ async fn handle_websocket(socket: WebSocket, state: AppState) {
                                     continue;
                                 }
 
-                                match process_unified_mutation(
-                                    &recv_state,
-                                    &mutation,
-                                    timestamp,
-                                    &device_id,
-                                    sequence_number,
-                                )
-                                .await
-                                {
-                                    Ok(_) => {
-                                        recv_state.broadcast_to_list(list_id, mutation);
+                                match process_unified_mutation(&recv_state, &mutation, &device_id).await {
+                                    Ok(seq) => {
+                                        recv_state.broadcast_to_list(list_id, seq, &device_id, mutation);
                                     }
                                     Err(e) => {
-                                        warn!("Rejected unified mutation: {}", e);
+                                        warn!("Rejected mutation: {}", e);
                                     }
                                 }
                             }
@@ -606,43 +613,19 @@ async fn handle_websocket(socket: WebSocket, state: AppState) {
     info!(ws_clients, "WebSocket client disconnected");
 }
 
-/// Process a unified mutation received from a WebSocket client
-/// Uses the unified mutation system with proper logging, tombstone checking, and cascade deletes
-async fn process_unified_mutation(
-    state: &AppState,
-    mutation: &Mutation,
-    timestamp: i64,
-    device_id: &str,
-    sequence_number: i64,
-) -> anyhow::Result<()> {
+/// Applies a WebSocket client's mutation; returns the per-list sequence number it received.
+async fn process_unified_mutation(state: &AppState, mutation: &Mutation, device_id: &str) -> anyhow::Result<i64> {
+    let timestamp = chrono::Utc::now().timestamp_millis();
+    let seq = state.db.apply_mutation(mutation, timestamp, device_id, 0).await?;
     tracing::info!(
         mutation_type = mutation.mutation_type(),
         target_id = %mutation.target_id(),
-        timestamp,
+        seq,
         device_id,
-        sequence_number,
         source = "websocket",
-        "Processing unified mutation"
+        "Applied mutation"
     );
-
-    // Use the unified apply_mutation method which handles:
-    // - Tombstone checking (prevents resurrection of deleted lists)
-    // - Cascade deletes (via ON DELETE CASCADE)
-    // - Idempotent application (INSERT OR IGNORE, duplicate checks)
-    // - Mutation logging (audit trail)
-    state
-        .db
-        .apply_mutation(mutation, timestamp, device_id, sequence_number)
-        .await?;
-
-    tracing::info!(
-        mutation_type = mutation.mutation_type(),
-        target_id = %mutation.target_id(),
-        source = "websocket",
-        "✅ Applied unified mutation"
-    );
-
-    Ok(())
+    Ok(seq)
 }
 
 // ============================================================================

@@ -7,6 +7,9 @@ use shared::{Item, List, Mutation};
 use uuid::Uuid;
 use web_sys::wasm_bindgen::JsValue;
 
+/// Schema version; bumping it discards items, lists and the pending queue (positions became order keys at 6).
+pub const DB_VERSION: u32 = 6;
+
 /// Stored capability token with metadata
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct StoredToken {
@@ -64,18 +67,16 @@ impl DbService {
 
             let factory = Factory::<()>::get().expect("IndexedDB not available in this browser context");
 
-            // Bump version to 5 to add tokens object store
             let db: Database<()> = factory
-                .open("database", 5, |evt| async move {
+                .open("database", DB_VERSION, |evt| async move {
                     log_debug!("🔨 Database upgrade triggered (old version: {})", evt.old_version());
                     let db = evt.database();
 
-                    // Delete old store if it exists
-                    if evt.old_version() > 0 && evt.old_version() < 3 {
-                        log_debug!("🗑️  Deleting old object store");
-                        if db.object_store_names().iter().any(|name| name == "store") {
-                            let _ = db.delete_object_store("store");
-                            log_debug!("✅ Old store deleted");
+                    if evt.old_version() > 0 && evt.old_version() < DB_VERSION {
+                        for name in ["store", "lists", "pending_mutations"] {
+                            if db.object_store_names().iter().any(|n| n == name) {
+                                let _ = db.delete_object_store(name);
+                            }
                         }
                     }
 
