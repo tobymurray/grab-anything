@@ -133,9 +133,13 @@ pub enum Mutation {
   next handshake covers it
 
 **Fallback: HTTP** (periodic polling)
-- POST `/api/sync?token=…` (or `Authorization: Bearer …`) with pending mutations + `last_sync_timestamp`
-- One request is scoped to exactly one list: the token's list. The server rejects
-  the whole batch with 403 if any mutation targets a different list
+- POST `/api/sync` with `Authorization: Bearer <that list's token>`, the list's pending
+  mutations and its `last_sync_timestamp`
+- One request is scoped to exactly one list: `ItemStore::sync_round` groups the pending
+  queue by `list_id()` and makes one request per list. The server rejects a batch with
+  403 if any mutation targets a different list
+- A local list with no token is first registered (`POST /api/lists`, unauthenticated,
+  idempotent) and given a bootstrap token (`ItemStore::ensure_token`) before its first sync
 - Server returns that list's mutations since the timestamp
 - Runs every 5 seconds via periodic task; also fired immediately on WS reconnect,
   on `online` events, and on `ResyncRequired`
@@ -143,11 +147,15 @@ pub enum Mutation {
 
 **Decision logic** (in `ItemStore::apply_unified_mutation`):
 ```
-if ws.is_connected():
-    send via WebSocket → instant broadcast to other clients
+queue to pending_mutations                      # always — the WS echo removes it
+if ws.is_subscribed(mutation.list_id()):        # AuthAck covered this list
+    also send via WebSocket → instant broadcast to other clients
 else:
-    queue to pending_mutations → HTTP sync picks up in ≤5 seconds
+    HTTP sync round flushes it in ≤5 seconds (or immediately on reconnect/online)
 ```
+Sync rounds are serialised (`sync_in_flight`) and do not start until IndexedDB has
+been read (`storage_ready`), so a page load never re-bootstraps lists whose tokens are
+still being loaded.
 
 ### State Management: ItemStore
 
@@ -184,9 +192,11 @@ pub fn apply_unified_mutation(&self, mutation: Mutation) {
 ```
 
 **Important**: `create_list()` and `delete_list()` route through `apply_unified_mutation()`.
-`create_list()` additionally has to register the list with the server (`POST /api/lists`,
-the one unauthenticated write) and mint its bootstrap token before any sync for that
-list can succeed — see AUDIT.md for the current state of that flow.
+`create_list()` then triggers a sync round, which registers the list with the server
+(`POST /api/lists`, the one unauthenticated write) and mints its bootstrap token via
+`ensure_token()` before the `ListAdd` is synced. Every user-entered string is passed
+through `sanitize_text()` and every mutation through `Mutation::validate()` before it is
+queued, mirroring the server's rules.
 
 ### Database Layers
 
@@ -231,7 +241,11 @@ list can succeed — see AUDIT.md for the current state of that flow.
   checks and logs a warning. Note that `deploy.sh` writes `BOOTSTRAP_AUTH=off` on a fresh
   deploy and preserves whatever is on the server on redeploy
 - Frontend stores tokens in the IndexedDB `tokens` store (keyed by `list_id`), presents
-  all of them in the WS handshake, and attaches the per-list token to HTTP sync
+  all of them in the WS handshake, and sends the per-list token as an `Authorization`
+  header on every HTTP call (never in the URL — the request span logs the path only)
+- Abuse limits: per-client rate limiting (`rate_limit.rs`; `RATE_LIMIT_PER_MINUTE`,
+  `RATE_LIMIT_UNAUTH_PER_MINUTE`, `TRUST_PROXY_HEADERS`), 16 KiB / 2 MiB body limits,
+  256 KiB WebSocket frames, `shared::validate_*` on every write
 
 Threat model and known gaps: [SECURITY.md](./SECURITY.md).
 
@@ -271,7 +285,7 @@ Items and lists use `position: f64` for conflict-free reordering:
 let new_position = (before.position + after.position) / 2.0;
 ```
 
-Drag-and-drop uses **SortableJS** (loaded from CDN in `index.html`), which handles mobile touch events. The `on_end` callback in `item_list_view.rs` calculates new fractional positions and emits `ItemUpdatePosition` mutations.
+Drag-and-drop uses **SortableJS 1.15.6**, vendored at `public/vendor/Sortable.min.js` (hash and upgrade steps in `public/vendor/README.md`) and precached by the service worker so it works offline. The `on_end` callback in `item_list_view.rs` calculates new fractional positions and emits `ItemUpdatePosition` mutations. The accessible path is **reorder mode** ("Reorder" button in the list header): per-row Move up/down buttons, an `aria-live` announcement per move, and an explicit re-focus after each move — Leptos's keyed `<For>` does not keep focus on a moved node. Both paths call `shared::calculate_reorder_position` on the same position-sorted visible slice.
 
 ## Configuration System
 
@@ -300,6 +314,9 @@ CORS_ORIGINS=http://localhost:8080  # Comma-separated allowlist (enforced). "*" 
 STATIC_FILES_PATH=../frontend/dist  # Path to frontend build
 RUST_LOG=backend=info               # Logging level
 BOOTSTRAP_AUTH=on                   # Default on. "off" bypasses all token checks (warned)
+RATE_LIMIT_PER_MINUTE=600           # Per-client cap on authenticated /api routes; 0 disables
+RATE_LIMIT_UNAUTH_PER_MINUTE=60     # Per-client cap on POST /api/lists, bootstrap mint, WS upgrade
+TRUST_PROXY_HEADERS=off             # "on" behind a reverse proxy so X-Forwarded-For identifies the client
 ```
 
 ## Key Component Interactions
@@ -438,14 +455,20 @@ cargo test -p backend
 Integration tests: `tests/sync_integration_test.rs` (FK ordering, idempotency, cascade
 deletes, tombstones, offline sync), `tests/auth_integration_test.rs` (403 without token,
 wrong-list token, read-only token on writes), `tests/ws_auth_test.rs` (auth timeout,
-per-list broadcast filtering).
+per-list broadcast filtering), `tests/hardening_test.rs` (rate limits, body limits,
+validation, bypass mode, header tokens). `router::build_router` is shared with `main.rs`
+so the tests run the real middleware stack.
 
 ### End-to-End Tests (Playwright)
 ```bash
 cargo build -p backend && cd e2e && npm ci && npx playwright install && npx playwright test
 ```
 `global-setup.ts` starts `target/debug/backend` on :17301 with a throw-away SQLite file
-and `trunk serve` on :17380. See `playwright.config.ts` for the browser projects.
+and `trunk serve` on :17380 (override with `E2E_BACKEND_PORT` / `E2E_FRONTEND_PORT`).
+Projects: `firefox`, `webkit`, `chromium`; run one with `--project=webkit`. Rate limits are
+disabled for the suite (it creates dozens of lists a minute from one IP). `a11y.spec.ts`
+runs axe-core WCAG 2.2 AA checks; `reorder-mode.spec.ts` and `list-bootstrap.spec.ts`
+cover the accessible reorder path and the list-registration flow.
 
 ### Manual Testing
 

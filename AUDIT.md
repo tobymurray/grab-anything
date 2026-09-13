@@ -15,11 +15,16 @@ is described so it can be repeated. Nothing here is inherited from earlier docum
 | `cargo fmt --all -- --check` | clean |
 | `cargo clippy --workspace --all-targets --all-features -- -D warnings` | clean |
 | `cargo test --workspace` | **138 passed** (backend 16 unit + 11 auth + 7 sync + 6 ws-auth; frontend 39; shared 59) |
-| `cargo check -p frontend --all-targets --target wasm32-unknown-unknown` | **fails** — two `E0063` errors, `store.rs:1979` and `store.rs:1984` (`ItemUpdateTitle` missing `list_id`, `updated_at`). Invisible to CI, which only tests the native target |
-| `cd e2e && npx playwright test` | 38 tests, Firefox only |
+| `cargo check -p frontend --all-targets --target wasm32-unknown-unknown` | **failed** at the start of the day (two `E0063` errors in `store.rs` test code, invisible to CI) — fixed in W5 |
+| `cd e2e && npx playwright test` | 38 tests, Firefox only at the start of the day; see the W5 row above for the current state |
 | Dependencies | all latest stable (sqlx 0.9, axum 0.8, leptos 0.8, tower-http 0.7, Playwright 1.63) |
 
 ## Executive summary
+
+> Update, later on 2026-09-12: W1, W3, W4 and W5 have landed since this audit was
+> written. Rows below are struck through where closed and say what closed them; the
+> original text is kept so the "before" is on record. W2 is a written plan
+> ([W2_PLAN.md](./W2_PLAN.md)) awaiting approval.
 
 The architecture is sound and the security model is real: capability tokens are enforced
 on every data endpoint and on the WebSocket, CORS is an allowlist, and auth is on by
@@ -52,15 +57,15 @@ Severity is about consequence to a real deployment, not about how hard the fix i
 
 | # | Risk | Evidence | Sev |
 |---|------|----------|-----|
-| R1a | **Unauthenticated, unthrottled list creation.** `POST /api/lists` takes no token by design (bootstrap) and there is no rate limit anywhere in the middleware stack, no cap on `name` length, and no cap on total lists. | Probe: 100 sequential `POST /api/lists` from one client → 100 × `200`. Body size *is* bounded: Axum's default `DefaultBodyLimit` (2 MiB) applies — a 20 MB body → `413`. So the earlier "no body limit anywhere" claim is wrong in letter, but 2 MiB per unauthenticated write is still far too generous. | High |
-| R1b | **`BOOTSTRAP_AUTH=off` mode is broken for HTTP.** The bypass makes `ExtractToken` return a `TokenInfo` with `list_id = nil`. `sync_mutations` then rejects *every* mutation ("targets list X but token grants access to 0000…"), and `GET /api/lists` / `GET /api/items` return `[]`. Only the WebSocket path honours the bypass. `deploy.sh` writes `BOOTSTRAP_AUTH=off` on a fresh deploy. | Probe with `BOOTSTRAP_AUTH=off`: `POST /api/lists` → 200; `GET /api/lists` → `[]`; `POST /api/sync` with an `ItemAdd` → `403`. | High |
-| R1c | **A list created in the UI never reaches the server when auth is on.** `ItemStore::new` fetches `GET /api/lists` *without* a token (403), so the "push local-only lists" branch (`sync_list_to_backend`) never runs. `create_list` queues a `ListAdd` and calls `POST /api/lists/{id}/tokens`; the token mint 404s because the list does not exist server-side, and the `ListAdd` sync 403s because there is no token. The 403 is classified non-retriable, so the batch is moved to `failed_mutations`. Net effect: UI-created lists (and their items) are local-only unless the instance runs with auth off — where R1b bites instead. | Code path: `store.rs` `fetch_lists` (no token), `create_list`, `sync_with_token`, `run_sync`. Endpoint behaviour confirmed by probe (`POST /api/lists/{unknown}/tokens` → 404). The e2e suite does not catch this: every test that asserts server state seeds its list through the API. | High |
-| R1d | **One pending queue, one token, many lists.** `run_sync` sends the whole pending queue in one `POST /api/sync` scoped to the *first* mutation's list. Any mutation for another list makes the server 403 the entire batch, and a non-retriable error moves the *entire* batch to `failed_mutations`. Offline edits across two lists strand both. | `store.rs::sync_with_token`, `handlers.rs::sync_mutations`. | High |
-| R1e | **Tokens travel in URLs and are logged.** The frontend sends the sync token as `?token=` (`sync_service.rs:322`) and the share-token mint as `?token=` (`store.rs:1273`). The request span in `main.rs:86` records `uri = %req.uri()`, so every raw write token lands in the backend log at `info`. Share links are `/join/<token>`, which browsers put in history and referrers. | Code reading. | High |
+| R1a | ~~**Unauthenticated, unthrottled list creation.**~~ **Fixed (W1).** Per-client rate limiter (`rate_limit.rs`): 60/min on `POST /api/lists`, bootstrap token minting and WS upgrades; 600/min on other `/api` routes; 16 KiB body limit (2 MiB on `/api/sync`); names/titles capped at 1,000 chars; positions must be finite. | Before: 100 sequential `POST /api/lists` → 100 × `200`. After: 60 × `200`, 40 × `429` with `Retry-After`. Body size was already bounded at Axum's 2 MiB default (20 MB → `413`), so the brief's "no body limit anywhere" was wrong in letter. `tests/hardening_test.rs`. | ~~High~~ Closed |
+| R1b | ~~**`BOOTSTRAP_AUTH=off` mode is broken for HTTP.**~~ **Fixed (W1).** Bypass mode now returns every list/item and accepts mutations for any list; `deploy.sh` defaults fresh deploys to `on`. | Before: with `BOOTSTRAP_AUTH=off`, `GET /api/lists` → `[]`, `POST /api/sync` → `403`. After: covered by `bypass_mode_sync_and_reads_work_without_tokens`. | ~~High~~ Closed |
+| R1c | ~~**A list created in the UI never reaches the server when auth is on.**~~ **Fixed (W1).** `ItemStore::ensure_token` registers a token-less local list (`POST /api/lists`, idempotent) and mints its bootstrap token before the first sync for that list; startup fetches state per stored token instead of one unauthenticated `GET /api/lists`. | Before (WebKit e2e trace): `403 GET /api/lists`, `403 POST /api/sync`, `404 POST /api/lists/{id}/tokens`. After: `e2e/tests/list-bootstrap.spec.ts` asserts the list and its items are readable through the minted token. | ~~High~~ Closed |
+| R1d | ~~**One pending queue, one token, many lists.**~~ **Fixed (W1).** `sync_round` groups the pending queue by `list_id()` and syncs each group with its own token and its own `last_sync`; only the failing group moves to `failed_mutations`. | `store.rs::sync_round`, `group_by_list`; e2e `offline edits across two lists sync per list when back online`. | ~~High~~ Closed |
+| R1e | **Tokens in URLs.** ~~Sync and share-mint tokens were sent as `?token=` and the request span logged the full URI, so every write token landed in the backend log.~~ **Fixed (W1):** the frontend sends `Authorization: Bearer` everywhere; the span logs the path only (`router::loggable_uri`). **Still open by design:** share links are `/join/<token>` and the join page reads the token from the URL, so it lands in browser history and referrers. | Probe: `GET /api/tokens/info?token=SECRET` → 0 log lines containing the secret. | Medium (share links only) |
 | R1f | **Revocation is self-only.** `DELETE /api/tokens/revoke?token=` revokes the token you present. There is no way to list a list's tokens or revoke a token you do not hold, so a leaked-but-unknown share token cannot be revoked short of deleting the list. `expires_at` exists but the frontend always mints with `null`. | `handlers.rs::revoke_list_token`, `store.rs::create_share_token`. | Medium |
 | R1g | **Bootstrap claim window.** Between `POST /api/lists` and the first `POST /api/lists/{id}/tokens`, anyone who knows the list id can mint a write token. Ids are UUIDv7 (74 random bits) so guessing is infeasible, but `/list/<id>` URLs are visible and any list that exists with zero tokens is claimable forever. | Code reading. | Medium |
-| R1h | **WebSocket resource limits are defaults.** No per-IP connection cap, no idle timeout, message/frame sizes are tungstenite defaults (64 MiB / 16 MiB). | `handlers.rs::websocket_handler`. | Medium |
-| R1i | **No input validation.** `title` and `name` are unbounded strings; `position` accepts NaN/±inf (which then breaks every `partial_cmp().unwrap()` sort in `shared`). | `models.rs`, `shared/src/lib.rs`. | Medium |
+| R1h | **WebSocket resource limits.** ~~Message/frame sizes were tungstenite defaults (64 MiB / 16 MiB).~~ **Partly fixed (W1):** 256 KiB message/frame cap; upgrades count against the unauthenticated rate limit. Still no per-IP connection cap or idle timeout. | `handlers.rs::websocket_handler`, `router::WS_MAX_MESSAGE_BYTES`. | Low |
+| R1i | ~~**No input validation.**~~ **Fixed (W1).** `shared::validate_text` / `validate_position` / `Mutation::validate`, enforced on every HTTP write, `/api/sync`, and inbound WS mutations; the frontend sanitises input before queueing. | `tests/hardening_test.rs`, shared unit tests. | ~~Medium~~ Closed |
 
 ### Sync correctness and scale
 
@@ -76,28 +81,28 @@ Severity is about consequence to a real deployment, not about how hard the fix i
 
 | # | Risk | Evidence | Sev |
 |---|------|----------|-----|
-| R7 | **Drag-to-reorder is offline-capable only by accident.** SortableJS loads from jsDelivr (`index.html:20`) and is the only dependency in no manifest or lockfile. The service worker's precache list omits it; the runtime cache-first handler catches it on the *second* online visit at best, and `activate` deletes every cache whose name differs from the current hash-derived one, so each deploy evicts it. `Sortable::new` has no `#[wasm_bindgen(catch)]`, so a missing `window.Sortable` throws across the WASM boundary. | `index.html`, `public/service-worker.js`, `item_list_view.rs:173`. | Medium |
-| R8 | Service worker derives cache identity by regex-parsing `index.html` for Trunk's hashed filenames and pins `VERSION = 'v1'`. Brittle against any Trunk output change. | `service-worker.js::discoverAssets`. | Low |
+| R7 | ~~**Drag-to-reorder is offline-capable only by accident.**~~ **Fixed (W3).** SortableJS 1.15.6 is vendored at `public/vendor/Sortable.min.js` (SHA-384 verified against the old SRI hash, recorded in `public/vendor/README.md`), precached by the service worker, and `Sortable::new` is `catch`-guarded so a missing script degrades to reorder mode. | `index.html`, `service-worker.js`, `item_list_view.rs`. | ~~Medium~~ Closed |
+| R8 | ~~Service worker regex-parsed one filename out of `index.html`.~~ **Fixed (W3).** It now unions a static list with every same-origin `<script src>`/`<link href>` in `index.html`, degrades to the static list instead of aborting install, and names the cache by a hash of the whole asset list. | `service-worker.js`. | ~~Low~~ Closed |
 
 ### Accessibility and touch
 
 | # | Risk | Evidence | Sev |
 |---|------|----------|-----|
-| R9 | **No accessibility affordances at all.** Zero `aria-*`, zero `role=`, no visually-hidden utility, no live region. Reordering exists only as a pointer drag. Item editing is `dblclick` only, which collides with iOS double-tap-to-zoom. `.drag-handle` lacks `-webkit-touch-callout: none` so iOS long-press raises the callout mid-drag. `min-height: 100vh` ×4 in `style.css` overflows on iOS (large viewport). | `grep -c aria- crates/frontend/src -r` → 0. | High (excludes users) |
+| R9 | **Accessibility.** ~~Zero `aria-*`, pointer-only reordering, iOS touch defects.~~ **Largely fixed (W4):** explicit reorder mode (per-row Move up/down, focus retained by an explicit re-focus — Leptos's keyed `<For>` was measured *not* to preserve focus on its own in Chromium or WebKit — and a polite live region), labelled controls, focus rings, `aria-current` filters, `-webkit-touch-callout: none`, `touch-action: manipulation`, `100dvh`, `overscroll-behavior`. axe (WCAG 2.2 AA) runs in e2e. **Still open:** item editing is still `dblclick`-only (no keyboard/touch path to edit a title), and axe has only been run on the dashboard and list view. | `e2e/tests/a11y.spec.ts`, `reorder-mode.spec.ts`. | Medium |
 
 ### Testing
 
 | # | Risk | Evidence | Sev |
 |---|------|----------|-----|
-| R10 | wasm test target does not compile (see health snapshot). | `E0063` ×2. | Medium |
-| R11 | Playwright runs Firefox only; no WebKit or Chromium project; no accessibility assertions; `global-setup.ts` calls `fuser`, which does not exist on macOS (wrapped in try/catch, so port cleanup silently does nothing there). | `playwright.config.ts`. | Medium |
-| R12 | CI never runs the e2e suite or the wasm test target. | `.github/workflows/ci.yml`. | Medium |
+| R10 | ~~wasm test target does not compile.~~ **Fixed (W5):** the two `ItemUpdateTitle` literals gained `list_id`/`updated_at`; CI's lint job now runs `cargo check -p frontend --all-targets --target wasm32-unknown-unknown`. | | ~~Medium~~ Closed |
+| R11 | ~~Playwright runs Firefox only; no a11y assertions; `fuser` on macOS.~~ **Fixed (W5):** `firefox`, `webkit`, `chromium` projects; axe-core WCAG 2.2 AA checks; portable port cleanup (`lsof` on macOS). WebKit immediately exposed R1c (it reports failed resource loads as console errors; Firefox does not). Playwright's WebKit is still not real iOS Safari. | `playwright.config.ts`, `a11y.spec.ts`. | ~~Medium~~ Closed |
+| R12 | ~~CI never runs the e2e suite or the wasm test target.~~ **Fixed (W5):** `e2e` job (backend build, Trunk, Node 22, Playwright with deps, artifacts on failure) and the wasm all-targets check in `lint`. | `.github/workflows/ci.yml`. | ~~Medium~~ Closed |
 
 ### Operational
 
 | # | Risk | Evidence | Sev |
 |---|------|----------|-----|
-| R13 | No rate limiting, metrics endpoint, readiness probe distinct from `/health`, database backup, or migration tooling (schema is `CREATE TABLE IF NOT EXISTS` in `run_migrations`). | `main.rs`, `db.rs`. | Low |
+| R13 | No metrics endpoint, readiness probe distinct from `/health`, database backup, or migration tooling (schema is `CREATE TABLE IF NOT EXISTS` in `run_migrations`). Rate limiting exists since W1. | `main.rs`, `db.rs`. | Low |
 | L1 | Deployment file drift between `deployment/` and what `deploy.sh` writes inline. | unchanged | Low |
 | L2 | `STATIC_FILES_PATH` default does not match the deploy layout; now warned at startup (`023dcfb`). | unchanged | Low |
 | L3 | WASM bundle size — see below. | | Low |
@@ -115,8 +120,13 @@ Measured on 2026-09-12 with `trunk build --release` (profile: `opt-level = 'z'`,
 | dev build `.wasm` (`trunk serve`, unoptimised) | 16.6 MB |
 
 The February audit's "6.5 MB" and the modernisation brief's "already multi-megabyte" both
-describe the *dev* build. The shipped release bundle is under 1 MB and under 300 KB on the
-wire. Any proposal to add a CRDT library must be costed against **722 KB**, not 6.5 MB.
+describe the *dev* build. The shipped release bundle is under 1 MB and about 300 KB on the
+wire. Any proposal to add a CRDT library must be costed against this, not 6.5 MB.
+
+After W1/W3/W4 (per-list sync, validation, reorder mode, a11y, vendored SortableJS) the
+release `.wasm` measures **781,944 B raw / 308,984 B gzip** (+59.5 KB / +24 KB over the
+morning baseline), plus 45 KB for the vendored `Sortable.min.js` that previously came
+from a CDN.
 
 ## What to protect
 

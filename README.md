@@ -75,7 +75,7 @@ See [AUDIT.md](./AUDIT.md) for the complete risk assessment and [PLAN.md](./PLAN
 ## Testing
 
 ```bash
-cargo test --workspace                # 138 tests across 3 crates
+cargo test --workspace                # 165 tests across 3 crates
 cargo check -p frontend --all-targets --target wasm32-unknown-unknown
 cd e2e && npx playwright test         # browser end-to-end tests
 cargo clippy --workspace --all-targets --all-features -- -D warnings
