@@ -65,8 +65,6 @@ is an enforced allowlist. Possession of a token *is* the authorization — see
 
 ## Known Limitations
 
-- The mutation log is never compacted, so a fresh client replays the list's full history
-- Item positions are `f64` midpoints and exhaust precision after ~50 inserts between the same two neighbours
 - LWW conflict resolution is whole-item (concurrent edits to different fields of the same item can lose one)
 - No logical clocks — wall-clock skew between devices can cause incorrect conflict resolution
 
@@ -75,7 +73,7 @@ See [AUDIT.md](./AUDIT.md) for the complete risk assessment and [PLAN.md](./PLAN
 ## Testing
 
 ```bash
-cargo test --workspace                # 165 tests across 3 crates
+cargo test --workspace                # 183 tests across 3 crates
 cargo check -p frontend --all-targets --target wasm32-unknown-unknown
 cd e2e && npx playwright test         # browser end-to-end tests
 cargo clippy --workspace --all-targets --all-features -- -D warnings

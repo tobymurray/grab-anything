@@ -21,10 +21,12 @@ is described so it can be repeated. Nothing here is inherited from earlier docum
 
 ## Executive summary
 
-> Update, later on 2026-09-12: W1, W3, W4 and W5 have landed since this audit was
-> written. Rows below are struck through where closed and say what closed them; the
-> original text is kept so the "before" is on record. W2 is a written plan
-> ([W2_PLAN.md](./W2_PLAN.md)) awaiting approval.
+> Update, 2026-09-13: W1 through W5 have landed since this audit was written. Rows
+> below are struck through where closed and say what closed them; the original text is
+> kept so the "before" is on record. W2 was implemented after approval against the
+> design in [W2_PLAN.md](./W2_PLAN.md) (server sequence cursors, snapshot-first bootstrap,
+> compaction, string positions); the server-side LWW guard proposed there is still
+> awaiting a separate decision.
 
 The architecture is sound and the security model is real: capability tokens are enforced
 on every data endpoint and on the WebSocket, CORS is an allowlist, and auth is on by
@@ -71,11 +73,11 @@ Severity is about consequence to a real deployment, not about how hard the fix i
 
 | # | Risk | Evidence | Sev |
 |---|------|----------|-----|
-| R2 | **Mutation log grows without bound; sync is O(lifetime).** Nothing in `db.rs` compacts, prunes, or snapshots `mutations`. `/api/sync` returns every row with `timestamp > last_sync_timestamp`, and a fresh client (or one whose `last_sync_timestamp` is `None`) starts at 0. | `db.rs::get_mutations_since_unified_for_list`. | High |
-| R3 | **`f64` positions exhaust.** `calculate_reorder_position` uses `(before + after) / 2.0`. Repeated insertion between the same two neighbours halves the gap each time; after ~52 halvings the midpoint equals a neighbour and ordering is undefined. | `shared/src/lib.rs`. | Medium (certain to happen, slow to happen) |
+| R2 | ~~**Mutation log grows without bound; sync is O(lifetime).**~~ **Fixed (W2, 2026-09-13).** Per-list server sequence cursors replace timestamps; a client with no cursor gets a snapshot, not history; `Database::compact` drops superseded updates and operations on deleted targets after 10 minutes and everything past `MUTATION_RETENTION_DAYS`, raising `lists.compaction_floor` so a stale cursor gets `reset: true` plus a snapshot. Cursors persist in `localStorage`. | `tests/sync_protocol_test.rs`; e2e `a reload resumes from the stored cursor`. | ~~High~~ Closed |
+| R3 | ~~**`f64` positions exhaust.**~~ **Fixed (W2, 2026-09-13).** Positions are string order keys (`shared::fractional`, rocicorp fractional-indexing ported, with property tests); `key_between` always succeeds. Existing numeric rows are converted on startup. Wire, SQLite and IndexedDB shapes changed under the no-users guarantee (IndexedDB v6 clears local stores). | `crates/shared/src/fractional.rs`. | ~~Medium~~ Closed |
 | R4 | **Whole-entity LWW on device wall clocks.** Two devices renaming the same item offline: one rename is lost. Clock skew decides conflicts. (Was M1 + M2.) | `shared` LWW helpers. | Medium |
 | R5 | **The server has no LWW guard.** `apply_mutation` applies `ItemUpdateTitle` / `ItemSetComplete` / `ItemUpdatePosition` / `ListUpdate*` unconditionally. A device that reconnects after a long offline period can overwrite a newer server value with an older one; clients with the newer value ignore the broadcast (their guard wins), but every *fresh* client then reads the stale server state. | `db.rs::apply_mutation` — plain `UPDATE … WHERE id = ?`. | Medium |
-| R6 | `sequence_number` restarts at 0 every page load; harmless today because nothing orders by it. | `store.rs`. | Low |
+| R6 | ~~Client `sequence_number` restarted every page load.~~ **Removed (W2):** ordering is now the server's per-list `list_seq`, carried in `WsMessage::Mutated` and used for gap detection. | | ~~Low~~ Closed |
 
 ### Offline
 
@@ -124,9 +126,9 @@ describe the *dev* build. The shipped release bundle is under 1 MB and about 300
 wire. Any proposal to add a CRDT library must be costed against this, not 6.5 MB.
 
 After W1/W3/W4 (per-list sync, validation, reorder mode, a11y, vendored SortableJS) the
-release `.wasm` measures **781,944 B raw / 308,984 B gzip** (+59.5 KB / +24 KB over the
-morning baseline), plus 45 KB for the vendored `Sortable.min.js` that previously came
-from a CDN.
+release `.wasm` measured **781,944 B raw / 308,984 B gzip**; after W2 (fractional keys,
+cursor protocol, snapshot merge) it is **790,993 B raw / 309,361 B gzip**. Plus 45 KB for
+the vendored `Sortable.min.js` that previously came from a CDN.
 
 ## What to protect
 

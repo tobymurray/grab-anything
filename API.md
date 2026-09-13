@@ -38,6 +38,19 @@ The server never returns `401`.
 
 `CORS_ORIGINS` (comma-separated) is honoured via `AllowOrigin::list`. If it contains `*` the server falls back to allowing any origin and logs a warning. Default: `http://localhost:8080`.
 
+### Server Configuration
+
+Backend behaviour that shows up in the API is controlled by environment variables (`crates/backend/src/config.rs`):
+
+| Variable | Default | Effect |
+|----------|---------|--------|
+| `BOOTSTRAP_AUTH` | `on` | `off` disables all token checks (see [Authentication](#authentication)) and removes list scoping from `/api/sync` (see [Mutation Sync](#mutation-sync)). |
+| `CORS_ORIGINS` | `http://localhost:8080` | Allowed origins (see [CORS](#cors)). |
+| `RATE_LIMIT_PER_MINUTE` / `RATE_LIMIT_UNAUTH_PER_MINUTE` | `600` / `60` | Per-client request budgets; `0` disables. |
+| `TRUST_PROXY_HEADERS` | `off` | Use `X-Forwarded-For` for rate-limit buckets. |
+| `MUTATION_RETENTION_DAYS` | `30` | Mutation-log rows older than this are pruned by compaction and the affected lists' `compaction_floor` raised, which is what makes a stale client receive `reset: true`. `0` keeps the whole log (no floor ever rises). |
+| `COMPACTION_INTERVAL_SECS` | `3600` | Seconds between mutation-log compaction passes (see [Log Compaction](#log-compaction)). `0` disables compaction entirely. |
+
 ### Request Tracing
 
 Every request receives an `X-Request-Id` header (UUID v4) for correlation. The ID is propagated to the response and included in structured log spans.
@@ -77,7 +90,9 @@ Content-Type: application/json
 }
 ```
 
-Creates a new item in the token's list (not a "default" list; the target list is determined entirely by the token). Requires `write`; a `read` token gets `403`. The server generates the item ID and sets `position = max(existing) + 1.0`. The resulting `ItemAdd` mutation is logged and broadcast to WebSocket clients subscribed to that list.
+Creates a new item in the token's list (not a "default" list; the target list is determined entirely by the token). Requires `write`; a `read` token gets `403`. The server generates the item ID and assigns as `position` the order key after the list's current last item (`fractional::key_between(last, None)`; `"a0"` for an empty list — see [Order Keys](#order-keys-positions)). The resulting `ItemAdd` mutation is logged with the list's next `list_seq` and broadcast as a `Mutated` frame (`device_id: "api"`) to WebSocket clients subscribed to that list.
+
+Returns `400` if `title` fails validation (over 1000 chars or control characters), or when the server runs with `BOOTSTRAP_AUTH=off` (no list-scoped token to pick the target list; use `/api/sync` with an `ItemAdd` instead).
 
 #### Update Item
 ```http
@@ -88,11 +103,11 @@ Content-Type: application/json
 {
   "title": "Buy organic milk",
   "completed": true,
-  "position": 1.5
+  "position": "a0V"
 }
 ```
 
-All fields are optional. Only provided fields whose value actually changes produce mutations (`ItemUpdateTitle`, `ItemSetComplete`, `ItemUpdatePosition`). Requires `write`. Returns `404` if the item does not exist, `403` if it exists but belongs to a list other than the token's.
+All fields are optional. A provided `title` always produces an `ItemUpdateTitle`; `completed` and `position` produce `ItemSetComplete` / `ItemUpdatePosition` only when the value actually changes. Each mutation is logged with the list's next `list_seq` and broadcast as a `Mutated` frame (`device_id: "api"`). Requires `write`. Returns `400` if `title` fails validation or `position` is not a valid [order key](#order-keys-positions) (`item position is not a valid order key: "1.5"`), `404` if the item does not exist, `403` if it exists but belongs to a list other than the token's.
 
 #### Delete Item
 ```http
@@ -122,7 +137,7 @@ Content-Type: application/json
 {
   "id": "660e8400-e29b-41d4-a716-446655440000",
   "name": "Work Tasks",
-  "position": 2.0,
+  "position": "a1",
   "is_default": false
 }
 ```
@@ -130,6 +145,10 @@ Content-Type: application/json
 **No token required.** This is the only unauthenticated write in the API and is the bootstrap step for a brand-new list: the client generates a UUID, creates the list here, then immediately mints its first token with [`POST /api/lists/{list_id}/tokens`](#create-bootstrap-token-unauthenticated). Until that token exists nobody (including the creator) can read or modify the list through the authenticated endpoints.
 
 Idempotent on `id`: if a list with the given ID already exists the existing list is returned unchanged. The server sets `created_at` / `updated_at`.
+
+`name` must be at most 1000 chars with no control characters and `position` must be a valid [order key](#order-keys-positions); either failing yields `400`. If the ID carries a deletion tombstone (the list was deleted earlier) the request is rejected with `400 List <id> was deleted` — deleted lists cannot be resurrected.
+
+Creating the list applies and logs a `ListAdd` mutation, which becomes **sequence number 1** of the new list, and broadcasts it as a `Mutated` frame (`device_id: "api"`) to any WebSocket client already subscribed to that list ID.
 
 ---
 
@@ -149,7 +168,7 @@ Content-Type: application/json
         "list_id": "660e8400-e29b-41d4-a716-446655440000",
         "title": "Buy milk",
         "completed": false,
-        "position": 1.0,
+        "position": "a1",
         "updated_at": 1703001600000
       }
     },
@@ -162,15 +181,35 @@ Content-Type: application/json
       }
     }
   ],
-  "last_sync_timestamp": 1703001500000,
+  "since": 41,
   "device_id": "frontend-abc123"
 }
 ```
 
-**Response:**
+Request body is `shared::SyncRequest { mutations, since: Option<i64>, device_id: Option<String> }`. `since` is the `cursor` from the previous response for this list; `null` (or absent) asks for a snapshot.
+
+**Response** (`shared::SyncResponse { mutations, cursor, snapshot, reset }`) — incremental case, continuing the example above (the two pushed mutations became `list_seq` 42 and 43; another device's `ItemSetComplete` became 44):
 ```json
 {
   "mutations": [
+    {
+      "ItemAdd": {
+        "id": "550e8400-e29b-41d4-a716-446655440000",
+        "list_id": "660e8400-e29b-41d4-a716-446655440000",
+        "title": "Buy milk",
+        "completed": false,
+        "position": "a1",
+        "updated_at": 1703001600000
+      }
+    },
+    {
+      "ItemUpdateTitle": {
+        "id": "550e8400-e29b-41d4-a716-446655440000",
+        "list_id": "660e8400-e29b-41d4-a716-446655440000",
+        "title": "Buy organic milk",
+        "updated_at": 1703001601000
+      }
+    },
     {
       "ItemSetComplete": {
         "id": "550e8400-e29b-41d4-a716-446655440000",
@@ -178,29 +217,73 @@ Content-Type: application/json
         "completed": true,
         "updated_at": 1703001700000
       }
-    },
-    {
-      "ListUpdateName": {
-        "id": "660e8400-e29b-41d4-a716-446655440000",
-        "name": "Groceries (shared)",
-        "updated_at": 1703001650000
-      }
     }
   ],
-  "timestamp": 1703001700000
+  "cursor": 44,
+  "snapshot": null,
+  "reset": false
+}
+```
+
+Snapshot case (`since` was `null`, or below the list's compaction floor — then `reset` is `true`):
+```json
+{
+  "mutations": [],
+  "cursor": 44,
+  "snapshot": {
+    "list": {
+      "id": "660e8400-e29b-41d4-a716-446655440000",
+      "name": "Groceries",
+      "created_at": 1703001500000,
+      "updated_at": 1703001650000,
+      "position": "a0",
+      "is_default": false
+    },
+    "items": [
+      {
+        "id": "550e8400-e29b-41d4-a716-446655440000",
+        "list_id": "660e8400-e29b-41d4-a716-446655440000",
+        "title": "Buy organic milk",
+        "completed": true,
+        "position": "a1",
+        "updated_at": 1703001700000
+      }
+    ]
+  },
+  "reset": false
 }
 ```
 
 **Requires a `write` token, even for a pull-only sync with `"mutations": []`.** A `read` token gets `403`.
 
-**Flow:**
-1. **Client** dependency-orders its pending mutations with `Mutation::sort_by_dependency` (ListAdd, ListUpdate\*, ItemAdd, ItemUpdate\*, then deletes) and sends them with `last_sync_timestamp` and `device_id`.
-2. Server verifies that **every** mutation's `list_id()` equals the token's list. A mutation that targets another list is rejected with `403 Mutation targets list <X> but token grants access to <Y>`. The check and the apply happen per mutation in a single pass, so mutations earlier in the array than the rejected one have already been applied and logged.
-3. Server applies the mutations **in the order received**. The server does not reorder them. Each one is logged to the `mutations` table (with the request's `device_id` and its index as `sequence_number`) and broadcast to WebSocket subscribers of the list. If a mutation fails to apply (foreign-key violation, resurrecting a tombstoned list, etc.) the request stops and returns `400` with the error text; mutations applied before the failure stay applied.
-4. Server returns every logged mutation for the token's list with `timestamp > last_sync_timestamp` (all of them when `last_sync_timestamp` is `null`), ordered by timestamp. **The caller's own mutations are not filtered out** by `device_id`; `device_id` is recorded for audit only. Because every mutation is idempotent, re-applying your own mutations is harmless.
-5. Client applies the returned mutations with last-write-wins on `updated_at`, then stores the response `timestamp` as its next `last_sync_timestamp`.
+**Push (the request's `mutations`):**
+1. **Client** dependency-orders its pending mutations with `Mutation::sort_by_dependency` (ListAdd, ListUpdate\*, ItemAdd, ItemUpdate\*, then deletes) and sends them with `since` and `device_id`.
+2. For each mutation, **in the order received** (the server never reorders): the server validates it with `Mutation::validate` (text at most 1000 chars with no control characters other than tab; `position` a valid [order key](#order-keys-positions)) — failure is `400` with the message; checks that `list_id()` equals the token's list — mismatch is `403 Mutation targets list <X> but token grants access to <Y>`; applies it; appends it to the `mutations` table with the list's next per-list sequence number **`list_seq`** (plus the request's `device_id` and the array index as `sequence_number`); and broadcasts it as a WebSocket `Mutated` frame carrying that `seq`. If a mutation fails to apply (foreign-key violation, resurrecting a tombstoned list, etc.) the request stops and returns `400` with the error text; mutations earlier in the array stay applied and logged.
+3. Pushed mutations are applied **before** the pull, so they are included in the returned range and in `cursor`. **The caller's own mutations are not filtered out** by `device_id`; `device_id` is recorded for audit only (defaulting to `unknown` when absent). Mutations are idempotent, so re-applying them is harmless.
 
-The `device_id` is a stable per-browser identifier stored in `localStorage`. It appears in the mutation audit log and in WebSocket `UnifiedMutation` frames.
+**Pull (the response):** every applied mutation carries a per-list sequence number `list_seq` (1, 2, 3, … per list, never reused). `cursor` is the highest `list_seq` the response covers and is what the client stores and sends back as `since` next time. With `floor` = the list's `compaction_floor`:
+
+| `since` | `mutations` | `cursor` | `snapshot` | `reset` |
+|---------|-------------|----------|------------|---------|
+| `null` | `[]` | the list's current highest `list_seq` | `{ list, items }` (items sorted by `position`) | `false` |
+| `>= floor` | log entries with `list_seq > since`, oldest first | last returned `list_seq`, or `since` if nothing new | `null` | `false` |
+| `< floor` | `[]` | the list's current highest `list_seq` | `{ list, items }` | `true` |
+
+On `reset: true` the client must **replace** its local state for the list with the snapshot rather than merge; on an initial snapshot (`since: null`) merging with LWW is fine. On an incremental response the client applies the mutations with last-write-wins on `updated_at`. If the list no longer exists when a snapshot is needed, the response is `404`.
+
+**`BOOTSTRAP_AUTH=off`:** there is no list scope. `since` / `cursor` are global mutation-log **row ids** (`null` is treated as `0`), `mutations` contains every list's log entries with row id `> since`, and no snapshot is ever produced (`snapshot: null`, `reset: false`).
+
+The `device_id` is a stable per-browser identifier stored in `localStorage`. It appears in the mutation audit log and as `device_id` in the WebSocket `Mutated` frames broadcast for the request's mutations.
+
+#### Log Compaction
+
+The server compacts the `mutations` table in a background task (`db::compact`) every `COMPACTION_INTERVAL_SECS` (default `3600`; `0` disables compaction). Each pass applies three rules:
+
+1. **Superseded updates.** `ItemUpdateTitle`, `ItemSetComplete`, `ItemUpdatePosition`, `ListUpdateName` and `ListUpdatePosition` rows older than **10 minutes** are dropped when a newer row of the same type exists for the same target; the newest is kept.
+2. **Deleted targets.** Rows older than 10 minutes that operate on an item or list which has since been deleted are dropped; the `ItemDelete` / `ListDelete` tombstone row itself is kept.
+3. **Retention.** Rows older than `MUTATION_RETENTION_DAYS` (default `30`; `0` keeps everything) are dropped, and each affected list's `compaction_floor` is raised to the highest `list_seq` removed. A client whose `since` is below that floor gets a snapshot with `reset: true` on its next sync.
+
+Rules 1 and 2 leave holes in `list_seq` within the retained history; that is expected and does not affect `cursor` semantics (sequence numbers are never reused). Only rule 3 raises the floor and therefore only rule 3 can trigger a `reset`.
 
 ---
 
@@ -280,7 +363,7 @@ The HTTP upgrade carries no credentials. Authentication happens **in-band** imme
    `subscribed_lists` may be empty if no token verified; the connection stays open but receives and accepts nothing.
 5. If no `Auth` frame arrives within 5 s, or the client closes first, the server closes the socket.
 
-After the handshake the server **only forwards broadcasts** whose `list_id` is in the subscription set, and **only accepts inbound `UnifiedMutation` frames** whose mutation `list_id()` is in the set. Mutations for other lists are dropped with a server-side warning; no error frame is sent. Applying failures (e.g. tombstoned list) are likewise logged, not reported. Both `read` and `write` tokens subscribe to broadcasts; the WebSocket path does not currently distinguish read from write for inbound mutations.
+After the handshake the server **only forwards `Mutated` broadcasts** whose `list_id` is in the subscription set, and **only accepts inbound `Mutate` frames** whose mutation `list_id()` is in the set. Mutations for other lists are dropped with a server-side warning; no error frame is sent. Mutations that fail `Mutation::validate` (text too long, control characters, invalid order key) and applying failures (e.g. tombstoned list) are likewise logged, not reported. Both `read` and `write` tokens subscribe to broadcasts; the WebSocket path does not currently distinguish read from write for inbound mutations.
 
 ### Message Types
 
@@ -296,27 +379,48 @@ All WebSocket messages are **internally tagged** with a `type` property (`#[serd
 {"type": "AuthAck", "subscribed_lists": ["<list uuid>", "<list uuid>"]}
 ```
 
-#### UnifiedMutation (bidirectional)
+#### Mutate (client → server)
 ```json
 {
-  "type": "UnifiedMutation",
+  "type": "Mutate",
   "mutation": {
     "ItemAdd": {
       "id": "550e8400-e29b-41d4-a716-446655440000",
       "list_id": "660e8400-e29b-41d4-a716-446655440000",
       "title": "Buy milk",
       "completed": false,
-      "position": 1.0,
+      "position": "a0",
       "updated_at": 1703001600000
     }
   },
-  "timestamp": 1703001600000,
-  "device_id": "frontend-abc123",
-  "sequence_number": 42
+  "device_id": "frontend-abc123"
 }
 ```
 
-Server-originated broadcasts use `"device_id": "server"` and `"sequence_number": 0`.
+Asks the server to apply `mutation`. The server validates it, checks the list is in the connection's subscription set, applies and logs it with the list's next `list_seq`, and broadcasts a `Mutated` frame to every subscriber of the list — **including the sender**. Nothing is sent back on failure. (`UnifiedMutation` no longer exists.)
+
+#### Mutated (server → clients)
+```json
+{
+  "type": "Mutated",
+  "mutation": {
+    "ItemAdd": {
+      "id": "550e8400-e29b-41d4-a716-446655440000",
+      "list_id": "660e8400-e29b-41d4-a716-446655440000",
+      "title": "Buy milk",
+      "completed": false,
+      "position": "a0",
+      "updated_at": 1703001600000
+    }
+  },
+  "seq": 42,
+  "device_id": "frontend-abc123"
+}
+```
+
+Sent for every applied mutation regardless of origin (WebSocket `Mutate`, `POST /api/sync`, or the REST endpoints). `seq` is the mutation's per-list `list_seq` — the same numbering as `POST /api/sync`'s `cursor`. `device_id` is the originator's: the `Mutate` frame's value, the sync request's `device_id` (`unknown` if it sent none), or `"api"` for mutations made through `POST /api/lists`, `POST /api/items`, `POST /api/items/{id}` and `DELETE /api/items/{id}`.
+
+**Cursor handling on the client** (`store.rs`): for a list it holds a cursor for, the client advances the cursor when `seq == cursor + 1`, treats `seq <= cursor` as already covered, and treats any other `seq` as a **gap** — it then falls back to `POST /api/sync` with its current cursor as `since`. For a list with no cursor yet the mutation is applied and the first sync establishes the cursor.
 
 #### ResyncRequired (server → client)
 ```json
@@ -347,18 +451,33 @@ All 9 mutations are **idempotent** (safe to apply multiple times).
 `Mutation` has no `#[serde(tag = ...)]`, so serde uses **external tagging**: each mutation is a JSON object with exactly one key, named after the variant, whose value is the payload. There is no `type` field.
 
 ```json
-{"ListAdd": {"id": "<uuid>", "name": "Groceries", "created_at": 1703001600000, "updated_at": 1703001600000, "position": 1.0, "is_default": false}}
+{"ListAdd": {"id": "<uuid>", "name": "Groceries", "created_at": 1703001600000, "updated_at": 1703001600000, "position": "a0", "is_default": false}}
 {"ListUpdateName": {"id": "<uuid>", "name": "New", "updated_at": 1703001700000}}
-{"ListUpdatePosition": {"id": "<uuid>", "position": 1.5, "updated_at": 1703001700000}}
+{"ListUpdatePosition": {"id": "<uuid>", "position": "a0V", "updated_at": 1703001700000}}
 {"ListDelete": "<uuid>"}
-{"ItemAdd": {"id": "<uuid>", "list_id": "<uuid>", "title": "Milk", "completed": false, "position": 1.0, "updated_at": 1703001600000}}
+{"ItemAdd": {"id": "<uuid>", "list_id": "<uuid>", "title": "Milk", "completed": false, "position": "a0", "updated_at": 1703001600000}}
 {"ItemUpdateTitle": {"id": "<uuid>", "list_id": "<uuid>", "title": "Oat milk", "updated_at": 1703001700000}}
 {"ItemSetComplete": {"id": "<uuid>", "list_id": "<uuid>", "completed": true, "updated_at": 1703001700000}}
-{"ItemUpdatePosition": {"id": "<uuid>", "list_id": "<uuid>", "position": 2.5, "updated_at": 1703001700000}}
+{"ItemUpdatePosition": {"id": "<uuid>", "list_id": "<uuid>", "position": "a1V", "updated_at": 1703001700000}}
 {"ItemDelete": {"id": "<uuid>", "list_id": "<uuid>"}}
 ```
 
 Note `ListDelete` is a newtype variant: its payload is a bare UUID string, not an object.
+
+### Validation
+
+`Mutation::validate` (shared crate) is applied to every inbound mutation: text fields (`name`, `title`) are at most 1000 chars and may contain no control characters other than tab; `position` fields must be valid order keys. `POST /api/sync` rejects a failing mutation with `400` and the message (e.g. `item position is not a valid order key: "1.0"`); the WebSocket path silently ignores the frame. The REST endpoints apply the same checks to their request bodies (`400`).
+
+### Order Keys (Positions)
+
+Every `position` — `Item.position`, `List.position`, `ItemUpdatePosition.position`, `ListUpdatePosition.position`, `CreateListRequest.position`, `UpdateItemRequest.position` — is a **string**, not a number. It is a fractional-index order key produced by `shared::fractional::key_between(a, b)` (the rocicorp fractional-indexing algorithm):
+
+- Keys are ASCII strings over the base-62 digit set `0-9A-Za-z` and are compared **bytewise** (`a.position.cmp(&b.position)`); the leading letter fixes the length of the integer part, the rest is the fractional part, which may not end in `0`.
+- `key_between(a, b)` always yields a key strictly between `a` and `b` (`None` = unbounded end), so an item can be inserted between any two neighbours without renumbering anything. Reordering emits a single `ItemUpdatePosition` / `ListUpdatePosition` with the new key.
+- Examples: `key_between(None, None)` = `"a0"` (first key of an empty list); `key_between("a0", None)` = `"a1"`; `key_between("a0", "a1")` = `"a0V"`; `key_between(None, "a0")` = `"Zz"`; `key_between("a0V", "a1")` = `"a0l"`.
+- Invalid keys (`""`, `"1.0"`, `"a00"`, non-ASCII, …) fail `shared::validate_position` and are rejected with `400` (`<field> is not a valid order key: "1.0"`).
+
+Numbers are never accepted: `"position": 1.0` is a deserialization error, `"position": "1.0"` fails validation.
 
 ### List Mutations
 
@@ -416,9 +535,9 @@ Items and lists are individually persisted on every mutation (add, update, delet
 |--------|---------|
 | `200` | Success |
 | `204` | Success (no content, e.g. DELETE, token revoke) |
-| `400` | Bad request (invalid input, FK violation or tombstone during `/api/sync`, bootstrap token when tokens already exist) |
+| `400` | Bad request (invalid text or order key, FK violation or tombstone during `/api/sync`, `POST /api/lists` for a tombstoned list ID, `POST /api/items` with `BOOTSTRAP_AUTH=off`, bootstrap token when tokens already exist) |
 | `403` | Token missing/invalid/expired/revoked, insufficient permission (`read` on a write op), or token scoped to a different list |
-| `404` | Not found (item or list) |
+| `404` | Not found (item or list; `/api/sync` when a snapshot is needed but the list is gone) |
 | `500` | Internal server error (database error; also an invalid `permission` string on `/tokens/authorized`) |
 
 The server never returns `401`. Errors are returned as plain text.

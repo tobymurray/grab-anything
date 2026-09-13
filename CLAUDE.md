@@ -134,13 +134,21 @@ pub enum Mutation {
 
 **Fallback: HTTP** (periodic polling)
 - POST `/api/sync` with `Authorization: Bearer <that list's token>`, the list's pending
-  mutations and its `last_sync_timestamp`
+  mutations and its cursor (`since`)
 - One request is scoped to exactly one list: `ItemStore::sync_round` groups the pending
   queue by `list_id()` and makes one request per list. The server rejects a batch with
   403 if any mutation targets a different list
 - A local list with no token is first registered (`POST /api/lists`, unauthenticated,
   idempotent) and given a bootstrap token (`ItemStore::ensure_token`) before its first sync
-- Server returns that list's mutations since the timestamp
+- **Cursors, not timestamps.** Every applied mutation gets a per-list sequence number
+  (`mutations.list_seq`). The response carries `cursor` (the highest seq covered) and the
+  client stores it per list (`localStorage` key `sync_cursors:v1`) and sends it back as
+  `since`. `since: null` (first contact with a list) returns a **snapshot** of the list's
+  current state instead of history, so bootstrap cost is O(state). A `since` below the
+  list's `compaction_floor` also returns a snapshot with `reset: true`
+- WebSocket frames (`WsMessage::Mutated`) carry the same `seq`; the client advances its
+  cursor on `seq == cursor + 1` and treats anything else as a gap that triggers an HTTP
+  catch-up round
 - Runs every 5 seconds via periodic task; also fired immediately on WS reconnect,
   on `online` events, and on `ResyncRequired`
 - Also used for initial full sync on startup
@@ -208,7 +216,11 @@ queued, mirroring the server's rules.
   - `lists`: List objects with `id` as key path
   - `pending_mutations`: Queued mutations for offline support
   - `tokens`: Capability tokens for list access
-- Schema version 5
+- Schema version 6 (bumping it clears items, lists and the pending queue; v6 introduced
+  string positions)
+- Sync cursors live in `localStorage` (`sync_cursors:v1`), as does a synchronous journal of
+  the pending queue (`pending_mutations_journal:v1`) that survives a reload racing an
+  IndexedDB write
 
 **Backend: SQLite** (`backend/src/db.rs`)
 - Five tables:
@@ -218,7 +230,13 @@ queued, mirroring the server's rules.
   - `deleted_lists`: Tombstones to prevent resurrection
   - `share_tokens`: Capability token storage (hashed)
 - FK enforcement: `Database::new()` sets `.foreign_keys(true)` via `SqliteConnectOptions` (explicit since Phase 1.5)
-- Mutation logs enable sync: client sends `last_sync_timestamp`, gets all mutations since then
+- Mutation log rows carry `list_seq` (per-list, contiguous); `lists.compaction_floor` is the
+  oldest seq a client may resume from
+- **Compaction** (`Database::compact`, every `COMPACTION_INTERVAL_SECS`, default hourly):
+  superseded updates for the same target older than 10 minutes are dropped keeping the
+  newest; operations on deleted items/lists older than 10 minutes are dropped keeping the
+  tombstone; rows older than `MUTATION_RETENTION_DAYS` (default 30) are dropped and the
+  floor raised. Only the last step can force a client reset
 
 ### Capability Token System
 
@@ -279,11 +297,17 @@ Mutation::ItemAdd(item) => {
 
 ### Position-Based Ordering
 
-Items and lists use `position: f64` for conflict-free reordering:
+Items and lists use `position: String`, an **order key** from `shared::fractional`
+(a port of rocicorp's fractional-indexing: base-62 digits, bytewise comparison, a key
+always exists between any two keys, so the gap never exhausts):
 
 ```rust
-let new_position = (before.position + after.position) / 2.0;
+let new_position = shared::fractional::key_between(before, after)?;   // e.g. "a0" < "a0V" < "a1"
 ```
+`next_item_position` appends after the last key; `calculate_reorder_position` takes the
+neighbours in the *resulting* order. `validate_position` rejects anything that is not a
+well-formed key. Databases from before this change are converted on startup
+(`Database::convert_numeric_positions_to_keys`).
 
 Drag-and-drop uses **SortableJS 1.15.6**, vendored at `public/vendor/Sortable.min.js` (hash and upgrade steps in `public/vendor/README.md`) and precached by the service worker so it works offline. The `on_end` callback in `item_list_view.rs` calculates new fractional positions and emits `ItemUpdatePosition` mutations. The accessible path is **reorder mode** ("Reorder" button in the list header): per-row Move up/down buttons, an `aria-live` announcement per move, and an explicit re-focus after each move — Leptos's keyed `<For>` does not keep focus on a moved node. Both paths call `shared::calculate_reorder_position` on the same position-sorted visible slice.
 
@@ -317,6 +341,8 @@ BOOTSTRAP_AUTH=on                   # Default on. "off" bypasses all token check
 RATE_LIMIT_PER_MINUTE=600           # Per-client cap on authenticated /api routes; 0 disables
 RATE_LIMIT_UNAUTH_PER_MINUTE=60     # Per-client cap on POST /api/lists, bootstrap mint, WS upgrade
 TRUST_PROXY_HEADERS=off             # "on" behind a reverse proxy so X-Forwarded-For identifies the client
+MUTATION_RETENTION_DAYS=30          # Log rows older than this are pruned (0 keeps everything)
+COMPACTION_INTERVAL_SECS=3600       # Seconds between compaction passes (0 disables)
 ```
 
 ## Key Component Interactions
@@ -491,14 +517,14 @@ The `#[wasm_bindgen_test]` tests only compile for the wasm32 target; CI must che
 See [AUDIT.md](./AUDIT.md) for the complete, dated risk assessment and
 [SECURITY.md](./SECURITY.md) for the threat model. Headline open items as of 2026-09-12:
 
-- The `mutations` table is never compacted; `/api/sync` replays O(lifetime) history to a
-  fresh or long-offline client (AUDIT R2)
-- `position: f64` midpoint insertion exhausts precision after ~50 inserts between the
-  same neighbours (AUDIT R3)
 - Conflict resolution is whole-entity last-write-wins on device wall clocks; the server
   applies updates without its own LWW guard (AUDIT R4, R5)
+- A list deleted on the server is not detected by a device that was offline once its
+  token has been cascade-deleted (the sync 403s instead of saying "gone")
 
 Resolved and no longer issues (kept here so nobody re-fixes them): CORS allowlist is
 enforced; WebSocket reconnect has exponential backoff; HTTP sync fires on WS reconnect;
 broadcast buffer is 1000 with `ResyncRequired` on overflow; capability tokens are
-enforced on all data endpoints and the WebSocket.
+enforced on all data endpoints and the WebSocket; the mutation log is compacted and
+clients resume from server sequence cursors (snapshot-first bootstrap); positions are
+string order keys.

@@ -39,7 +39,24 @@ info:
     JSON object with a single key named after the variant, e.g.
     `{"ItemAdd": {...}}`, `{"ListDelete": "<uuid>"}`.
     `WsMessage` is serialized with **internal tagging** via a `type` property, e.g.
-    `{"type": "Ping"}`.
+    `{"type": "Ping"}`, `{"type": "Mutate", "mutation": {...}, "device_id": "..."}`.
+
+    ## Positions (order keys)
+    Every `position` field (items, lists, `ItemUpdatePosition`, `ListUpdatePosition`,
+    `CreateListRequest`, `UpdateItemRequest`) is a **string**, not a number: a
+    fractional-index order key produced by `shared::fractional::key_between` (the rocicorp
+    fractional-indexing algorithm). Keys use the base-62 digit set `0-9A-Za-z` and compare
+    **bytewise**; a key can always be generated strictly between any two existing keys, so
+    reordering never renumbers neighbours. Examples: `"a0"` (first key of an empty
+    sequence), `"a1"` (after `"a0"`), `"a0V"` (between `"a0"` and `"a1"`), `"Zz"` (before
+    `"a0"`). Invalid keys are rejected with HTTP 400 (`shared::validate_position`). See the
+    `OrderKey` schema.
+
+    ## Sync cursors
+    Every applied mutation is assigned a per-list sequence number `list_seq` (1, 2, 3, ...
+    per list). `POST /api/sync` returns a `cursor` (the highest `list_seq` the response
+    covers) that the client sends back as `since`; WebSocket `Mutated` frames carry the
+    same number as `seq`. The log is compacted periodically (see `POST /api/sync`).
 
   contact:
     name: API Support
@@ -115,8 +132,14 @@ paths:
       description: |
         Creates a new item in the list the capability token grants access to. Requires a
         `write` token; a `read` token yields 403. The server generates the item ID and
-        assigns `position = max(existing positions) + 1.0`. The resulting `ItemAdd`
-        mutation is logged and broadcast to WebSocket clients subscribed to that list.
+        assigns as `position` the order key immediately after the list's current last item
+        (`key_between(last, null)`; `"a0"` for an empty list). The resulting `ItemAdd`
+        mutation is logged with the list's next `list_seq` and broadcast as a `Mutated`
+        frame (`device_id: "api"`) to WebSocket clients subscribed to that list.
+
+        Returns 400 if `title` fails validation (over 1000 chars or contains control
+        characters), or when the server runs with `BOOTSTRAP_AUTH=off` (there is then no
+        list-scoped token to pick the target list; use `/api/sync` with an `ItemAdd`).
 
         For full control over item properties (client-generated ID, explicit position),
         use `/api/sync` with an `ItemAdd` mutation instead.
@@ -135,6 +158,17 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/DbItem'
+        '400':
+          description: Invalid title, or `BOOTSTRAP_AUTH=off`
+          content:
+            text/plain:
+              schema:
+                type: string
+              examples:
+                invalidTitle:
+                  value: "item title is too long (1200 chars, max 1000)"
+                authBypassed:
+                  value: "POST /api/items needs a list-scoped token; use /api/sync with an ItemAdd mutation"
         '403':
           $ref: '#/components/responses/Forbidden'
         '500':
@@ -144,14 +178,16 @@ paths:
     post:
       summary: Update an item
       description: |
-        Updates one or more fields of an existing item. All fields are optional; only
-        provided fields (that actually change the value) produce mutations.
+        Updates one or more fields of an existing item. All fields are optional. A
+        provided `title` always produces an `ItemUpdateTitle`; `completed` and `position`
+        produce `ItemSetComplete` / `ItemUpdatePosition` only when the value actually
+        changes. Each mutation is logged with the list's next `list_seq` and broadcast as a
+        `Mutated` frame (`device_id: "api"`) to WebSocket clients subscribed to the item's
+        list.
 
-        Requires a `write` token. Returns 404 if the item does not exist, and 403 if the
-        item belongs to a list other than the one the token grants access to.
-        Each changed field becomes a mutation (`ItemUpdateTitle`, `ItemSetComplete`,
-        `ItemUpdatePosition`) that is logged and broadcast to WebSocket clients
-        subscribed to the item's list.
+        Requires a `write` token. Returns 400 if `title` fails validation or `position` is
+        not a valid order key (see `OrderKey`), 404 if the item does not exist, and 403 if
+        the item belongs to a list other than the one the token grants access to.
       tags:
         - items
       parameters:
@@ -175,6 +211,13 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/DbItem'
+        '400':
+          description: Invalid title or `position` is not a valid order key
+          content:
+            text/plain:
+              schema:
+                type: string
+                example: 'item position is not a valid order key: "1.5"'
         '403':
           $ref: '#/components/responses/Forbidden'
         '404':
@@ -243,6 +286,15 @@ paths:
 
         Idempotent on `id`: if a list with the given ID already exists, the existing list
         is returned unchanged. The server sets `created_at` and `updated_at`.
+
+        `name` must be at most 1000 chars with no control characters and `position` must be
+        a valid order key (see `OrderKey`); either failing yields 400. If the ID carries a
+        deletion tombstone (the list was deleted earlier) the request is rejected with 400
+        `List <id> was deleted`; deleted lists cannot be resurrected.
+
+        Creating the list applies and logs a `ListAdd` mutation, which becomes sequence
+        number 1 of the new list, and broadcasts it as a `Mutated` frame
+        (`device_id: "api"`) to any WebSocket client already subscribed to that list ID.
       tags:
         - lists
       security: []
@@ -259,6 +311,17 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/DbList'
+        '400':
+          description: Invalid name or position, or the list ID has a deletion tombstone
+          content:
+            text/plain:
+              schema:
+                type: string
+              examples:
+                invalidPosition:
+                  value: 'list position is not a valid order key: "2.0"'
+                tombstoned:
+                  value: "List 660e8400-e29b-41d4-a716-446655440000 was deleted"
         '500':
           $ref: '#/components/responses/DatabaseError'
 
@@ -266,33 +329,64 @@ paths:
     post:
       summary: Sync mutations
       description: |
-        Bidirectional mutation sync endpoint. Clients send their pending mutations and
-        receive the server's mutation log for their list since the last sync timestamp.
+        Bidirectional sync endpoint for the token's list. The client pushes its pending
+        mutations and pulls either the list's mutation log after its cursor or, when it has
+        no usable cursor, a snapshot of the list's current state.
 
         **Requires a `write` token, even for a pull-only sync with an empty `mutations`
         array.** A `read` token yields 403.
 
-        **Flow:**
+        **Push (the request's `mutations`):**
         1. Client dependency-orders its pending mutations (`Mutation::sort_by_dependency`:
            ListAdd, ListUpdate*, ItemAdd, ItemUpdate*, deletes) and sends them together with
-           `last_sync_timestamp` and `device_id`.
-        2. Server checks that **every** mutation's `list_id()` equals the token's list. If
-           a mutation targets another list the request is rejected with 403
-           `Mutation targets list <X> but token grants access to <Y>`.
-        3. Server applies the mutations **in the order received** (no server-side
-           reordering). The list check and the apply happen per mutation in one pass, so
-           mutations earlier in the array than a rejected one have already been applied and
-           logged. Each applied mutation is logged to the mutation table with the request's
-           `device_id` and broadcast to WebSocket clients subscribed to the list. If a
-           mutation fails to apply (e.g. foreign-key violation, resurrecting a tombstoned
-           list) the request stops and returns 400 with the error text; mutations applied
-           before the failure remain applied.
-        4. Server returns every logged mutation for the token's list with
-           `timestamp > last_sync_timestamp` (or all of them when `last_sync_timestamp` is
-           null), ordered by timestamp. **The caller's own mutations are not excluded**;
-           `device_id` is recorded for audit only. Because mutations are idempotent,
+           `since` (the `cursor` from the previous response, or null) and `device_id`.
+        2. For each mutation, **in the order received** (no server-side reordering), the
+           server validates it (text length / control characters, valid order key; failure
+           yields 400), checks that its `list_id()` equals the token's list (mismatch yields
+           403 `Mutation targets list <X> but token grants access to <Y>`), applies it,
+           appends it to the mutation log with the list's next sequence number `list_seq`,
+           and broadcasts it as a WebSocket `Mutated` frame. If a mutation fails to apply
+           (foreign-key violation, resurrecting a tombstoned list, ...) the request stops
+           with 400 and the error text; mutations earlier in the array remain applied and
+           logged.
+        3. Mutations pushed in this request are applied **before** the pull below, so they
+           are included in the returned range and in the returned `cursor`. The caller's
+           own mutations are not filtered out by `device_id`; mutations are idempotent, so
            re-applying them is harmless.
-        5. Client applies the returned mutations with last-write-wins on `updated_at`.
+
+        **Pull (the response):** every applied mutation carries a per-list sequence number
+        `list_seq` (1, 2, 3, ... per list, never reused). `cursor` is the highest
+        `list_seq` the response covers and is what the client sends back as `since` next
+        time. With `floor` = the list's `compaction_floor` (see below):
+        - `since` is null: `snapshot` is the list's current state (`{list, items}`),
+          `cursor` is the list's current highest `list_seq`, `mutations` is `[]`, `reset`
+          is false. No history is returned.
+        - `since` >= `floor`: `mutations` are the list's log entries with
+          `list_seq > since`, oldest first; `cursor` is the last returned `list_seq`, or
+          `since` if nothing is new; `snapshot` is null; `reset` is false.
+        - `since` < `floor` (the history the client would need has been compacted away): a
+          snapshot exactly as in the null case, but with `reset` true. The client must
+          replace its local state for the list with the snapshot rather than merge.
+
+        If the list no longer exists when a snapshot is needed, the response is 404.
+
+        **Log compaction.** A background task runs `compact` every
+        `COMPACTION_INTERVAL_SECS` (default 3600; 0 disables it):
+        - Superseded updates (`ItemUpdateTitle`, `ItemSetComplete`, `ItemUpdatePosition`,
+          `ListUpdateName`, `ListUpdatePosition`) older than 10 minutes are dropped when a
+          newer mutation of the same type exists for the same target; the newest is kept.
+        - Operations on deleted items/lists older than 10 minutes are dropped; the
+          `ItemDelete` / `ListDelete` tombstone is kept.
+        - Rows older than `MUTATION_RETENTION_DAYS` (default 30; 0 keeps everything) are
+          dropped and each affected list's `compaction_floor` is raised to the highest
+          `list_seq` removed. This is what makes a later sync return `reset: true`.
+        The first two rules leave holes in `list_seq` within the retained history; that is
+        expected and does not affect `cursor` semantics.
+
+        **`BOOTSTRAP_AUTH=off`:** there is no list scope. `since` / `cursor` are global
+        mutation-log row ids (null is treated as 0), `mutations` contains every list's log
+        entries with row id > `since`, and no snapshot is ever produced (`snapshot` null,
+        `reset` false).
       tags:
         - sync
       requestBody:
@@ -303,13 +397,13 @@ paths:
               $ref: '#/components/schemas/SyncRequest'
             examples:
               initialSync:
-                summary: Initial sync (no pending mutations)
+                summary: Initial sync (no cursor yet; asks for a snapshot)
                 value:
                   mutations: []
-                  last_sync_timestamp: null
+                  since: null
                   device_id: "frontend-abc123"
               offlineSync:
-                summary: Offline sync (with pending mutations, externally tagged)
+                summary: Offline sync (pending mutations plus the previous cursor)
                 value:
                   mutations:
                     - ItemAdd:
@@ -317,14 +411,14 @@ paths:
                         list_id: "660e8400-e29b-41d4-a716-446655440000"
                         title: "Buy milk"
                         completed: false
-                        position: 1.0
+                        position: "a1"
                         updated_at: 1703001600000
                     - ItemUpdateTitle:
                         id: "550e8400-e29b-41d4-a716-446655440000"
                         list_id: "660e8400-e29b-41d4-a716-446655440000"
                         title: "Buy organic milk"
                         updated_at: 1703001601000
-                  last_sync_timestamp: 1703001500000
+                  since: 41
                   device_id: "frontend-abc123"
       responses:
         '200':
@@ -334,27 +428,86 @@ paths:
               schema:
                 $ref: '#/components/schemas/SyncResponse'
               examples:
-                syncResponse:
-                  summary: Sync response with server mutations
+                incremental:
+                  summary: Mutations after the cursor (since = 41; the two pushed mutations became seq 42 and 43, another device's became 44)
                   value:
                     mutations:
+                      - ItemAdd:
+                          id: "550e8400-e29b-41d4-a716-446655440000"
+                          list_id: "660e8400-e29b-41d4-a716-446655440000"
+                          title: "Buy milk"
+                          completed: false
+                          position: "a1"
+                          updated_at: 1703001600000
+                      - ItemUpdateTitle:
+                          id: "550e8400-e29b-41d4-a716-446655440000"
+                          list_id: "660e8400-e29b-41d4-a716-446655440000"
+                          title: "Buy organic milk"
+                          updated_at: 1703001601000
                       - ItemSetComplete:
                           id: "550e8400-e29b-41d4-a716-446655440000"
                           list_id: "660e8400-e29b-41d4-a716-446655440000"
                           completed: true
                           updated_at: 1703001700000
-                      - ListUpdateName:
-                          id: "660e8400-e29b-41d4-a716-446655440000"
-                          name: "Groceries (shared)"
-                          updated_at: 1703001650000
-                    timestamp: 1703001700000
+                    cursor: 44
+                    snapshot: null
+                    reset: false
+                nothingNew:
+                  summary: Nothing after the cursor (cursor echoes since)
+                  value:
+                    mutations: []
+                    cursor: 44
+                    snapshot: null
+                    reset: false
+                snapshot:
+                  summary: Snapshot (since was null)
+                  value:
+                    mutations: []
+                    cursor: 44
+                    snapshot:
+                      list:
+                        id: "660e8400-e29b-41d4-a716-446655440000"
+                        name: "Groceries"
+                        created_at: 1703001500000
+                        updated_at: 1703001650000
+                        position: "a0"
+                        is_default: false
+                      items:
+                        - id: "550e8400-e29b-41d4-a716-446655440000"
+                          list_id: "660e8400-e29b-41d4-a716-446655440000"
+                          title: "Buy organic milk"
+                          completed: true
+                          position: "a1"
+                          updated_at: 1703001700000
+                    reset: false
+                reset:
+                  summary: Cursor older than the compaction floor (client must replace local state)
+                  value:
+                    mutations: []
+                    cursor: 44
+                    snapshot:
+                      list:
+                        id: "660e8400-e29b-41d4-a716-446655440000"
+                        name: "Groceries"
+                        created_at: 1703001500000
+                        updated_at: 1703001650000
+                        position: "a0"
+                        is_default: false
+                      items: []
+                    reset: true
         '400':
-          description: A mutation failed to apply (e.g. foreign-key violation or tombstoned list)
+          description: |
+            A mutation failed validation (text too long, control characters, invalid order
+            key) or failed to apply (e.g. foreign-key violation or tombstoned list).
           content:
             text/plain:
               schema:
                 type: string
-                example: "FOREIGN KEY constraint failed"
+              examples:
+                foreignKey:
+                  value: "FOREIGN KEY constraint failed"
+                invalidPosition:
+                  value: 'item position is not a valid order key: "1.0"'
         '403':
           description: |
             Missing/invalid token, a `read` token, or a mutation targeting a list other
@@ -370,6 +523,13 @@ paths:
                   value: "Insufficient permissions for this operation"
                 listMismatch:
                   value: "Mutation targets list 770e8400-e29b-41d4-a716-446655440000 but token grants access to 660e8400-e29b-41d4-a716-446655440000"
+        '404':
+          description: The token's list no longer exists (only when a snapshot would be returned)
+          content:
+            text/plain:
+              schema:
+                type: string
+                example: Not found
         '500':
           $ref: '#/components/responses/DatabaseError'
 
@@ -545,8 +705,8 @@ paths:
         4. The server replies `{"type":"AuthAck","subscribed_lists":["<uuid>", ...]}`. The
            array may be empty if no token was valid; the connection stays open but will
            receive and accept nothing.
-        5. From then on the server forwards only broadcasts whose `list_id` is in the
-           subscription set, and accepts only inbound `UnifiedMutation` frames whose
+        5. From then on the server forwards only `Mutated` broadcasts whose `list_id` is
+           in the subscription set, and accepts only inbound `Mutate` frames whose
            mutation `list_id()` is in the set. Mutations for other lists are ignored with a
            server-side warning (no error is sent to the client). Both `read` and `write`
            tokens subscribe to broadcasts; the WebSocket path does not currently
@@ -555,15 +715,28 @@ paths:
         **Message Types** (internally tagged via `type`):
         - `Auth` (client -> server): raw capability tokens
         - `AuthAck` (server -> client): list IDs this connection is subscribed to
-        - `UnifiedMutation` (bidirectional): mutation with metadata (timestamp, device_id, sequence)
+        - `Mutate` (client -> server): `{"type":"Mutate","mutation":{...},"device_id":"..."}`
+        - `Mutated` (server -> clients): `{"type":"Mutated","mutation":{...},"seq":<list_seq>,"device_id":"..."}`
         - `ResyncRequired` (server -> client): broadcast buffer overflowed; client must HTTP sync
         - `Ping` (client -> server) / `Pong` (server -> client): connection health
 
         **Inbound mutation handling:**
-        An accepted `UnifiedMutation` is applied to the database (idempotently, with
-        tombstone checks and cascade deletes), logged, and broadcast to all other
-        subscribers of that list. Failures are logged server-side and not reported to the
-        sending client.
+        An accepted `Mutate` is validated (`Mutation::validate`: text length, control
+        characters, valid order key; invalid mutations are ignored with a server-side
+        warning), applied to the database (idempotently, with tombstone checks and cascade
+        deletes), logged with the list's next per-list sequence number, and broadcast as a
+        `Mutated` frame to every subscriber of that list, **including the sender**.
+        Failures are logged server-side and not reported to the sending client.
+
+        **Sequence numbers and cursors:**
+        Every `Mutated` frame carries `seq`, the mutation's per-list `list_seq` (the same
+        numbering as `POST /api/sync`'s `cursor`), and the `device_id` of the originator
+        (`"api"` for mutations made through the REST endpoints, the request's `device_id`
+        for `POST /api/sync`, or the `Mutate` frame's `device_id`). A client that holds a
+        cursor for the list advances it when `seq == cursor + 1`, ignores frames with
+        `seq <= cursor` (already covered), and on any other `seq` (a gap) falls back to
+        `POST /api/sync` with its current cursor as `since`. A client with no cursor for
+        the list applies the mutation and waits for its first sync to establish one.
 
         **Overflow handling:**
         If the server's broadcast buffer (1000 messages) overflows for a slow client, that
@@ -627,10 +800,7 @@ components:
           description: Completion status
           default: false
         position:
-          type: number
-          format: double
-          description: Sort position (fractional for conflict-free reordering)
-          example: 1.5
+          $ref: '#/components/schemas/OrderKey'
         created_at:
           type: integer
           format: int64
@@ -672,10 +842,7 @@ components:
           description: Last update timestamp
           example: 1703001700000
         position:
-          type: number
-          format: double
-          description: Sort position (fractional for conflict-free reordering)
-          example: 1.0
+          $ref: '#/components/schemas/OrderKey'
         is_default:
           type: boolean
           description: Whether this is the default list
@@ -705,10 +872,7 @@ components:
           type: boolean
           description: New completion status
         position:
-          type: number
-          format: double
-          description: New position
-          example: 2.5
+          $ref: '#/components/schemas/OrderKey'
 
     CreateListRequest:
       type: object
@@ -729,10 +893,7 @@ components:
           example: Work Tasks
           minLength: 1
         position:
-          type: number
-          format: double
-          description: Sort position
-          example: 2.0
+          $ref: '#/components/schemas/OrderKey'
         is_default:
           type: boolean
           description: Whether this should be the default list
@@ -740,7 +901,7 @@ components:
 
     SyncRequest:
       type: object
-      description: Request to sync mutations from client
+      description: '`POST /api/sync` body: pending mutations plus the list''s last seen cursor.'
       required:
         - mutations
       properties:
@@ -748,45 +909,104 @@ components:
           type: array
           description: |
             Pending mutations from the client, already dependency-ordered by the client.
-            Every mutation must target the token's list.
+            Every mutation must target the token's list. Applied before the pull, so they
+            are included in the response's range and `cursor`.
           items:
             $ref: '#/components/schemas/Mutation'
-        last_sync_timestamp:
+        since:
           type: integer
           format: int64
           nullable: true
           description: |
-            Timestamp of last successful sync (milliseconds since Unix epoch). The server
-            returns mutations with `timestamp > last_sync_timestamp`. Null or absent means
-            "return everything" (initial sync).
-          example: 1703001600000
+            The `cursor` from the previous response for this list (a per-list `list_seq`).
+            Null or absent asks for a snapshot of the list (initial sync). A value below the
+            list's `compaction_floor` also yields a snapshot, with `reset: true`. With
+            `BOOTSTRAP_AUTH=off` this is a global mutation-log row id instead (null is
+            treated as 0).
+          example: 41
         device_id:
           type: string
           nullable: true
           description: |
-            Client device identifier, recorded in the mutation audit log. It does **not**
-            suppress echo: the caller's own mutations are included in the response.
+            Client device identifier, recorded in the mutation audit log and echoed as
+            `device_id` in the `Mutated` frames broadcast for these mutations (`unknown`
+            if absent). It does **not** suppress echo: the caller's own mutations are
+            included in the response.
           example: frontend-abc123
 
     SyncResponse:
       type: object
-      description: Response with mutations from server
+      description: |
+        `POST /api/sync` response: either the mutations after `since`, or a snapshot when the
+        client had no cursor or one older than the retained history (`reset`).
       required:
         - mutations
-        - timestamp
+        - cursor
+        - snapshot
+        - reset
       properties:
         mutations:
           type: array
           description: |
-            All logged mutations for the token's list with `timestamp > last_sync_timestamp`,
-            in timestamp order (including any the caller just sent).
+            The list's log entries with `list_seq > since`, oldest first (including any the
+            caller just pushed). Empty when a snapshot is returned.
           items:
             $ref: '#/components/schemas/Mutation'
-        timestamp:
+        cursor:
           type: integer
           format: int64
-          description: Server timestamp to use as `last_sync_timestamp` on the next sync
-          example: 1703001700000
+          description: |
+            Highest `list_seq` this response covers; pass back as `since` next time. Equals
+            the last returned mutation's `list_seq`, `since` itself when nothing is new, or
+            the list's current highest `list_seq` when a snapshot is returned.
+          example: 44
+        snapshot:
+          nullable: true
+          description: |
+            The list's current state, present only when `since` was null or below the
+            list's `compaction_floor`; null otherwise.
+          allOf:
+            - $ref: '#/components/schemas/Snapshot'
+        reset:
+          type: boolean
+          description: |
+            True when a snapshot was returned because `since` was older than the retained
+            history (compacted away). The client must replace its local state for the list
+            with the snapshot rather than merge. False for an initial (`since: null`)
+            snapshot and for incremental responses.
+          example: false
+
+    Snapshot:
+      type: object
+      description: The current state of one list, consistent with the accompanying `cursor`.
+      required:
+        - list
+        - items
+      properties:
+        list:
+          $ref: '#/components/schemas/List'
+        items:
+          type: array
+          description: All items in the list, sorted by `position` ascending
+          items:
+            $ref: '#/components/schemas/Item'
+
+    OrderKey:
+      type: string
+      description: |
+        Fractional-index order key (`shared::fractional`, the rocicorp fractional-indexing
+        algorithm). Keys are ASCII strings over the base-62 digit set `0-9A-Za-z` and
+        compare **bytewise**; `key_between(a, b)` always yields a key strictly between any
+        two keys (`null` = unbounded end), so reordering never renumbers neighbours.
+        The first key of an empty sequence is `"a0"`; `key_between("a0", null)` is `"a1"`;
+        `key_between("a0", "a1")` is `"a0V"`; `key_between(null, "a0")` is `"Zz"`.
+        Full validation is `shared::fractional::is_valid_key` (the pattern below is only a
+        necessary condition: the leading letter fixes the length of the integer part, and
+        the fractional part may not end in `0`). Invalid keys are rejected with HTTP 400,
+        e.g. `item position is not a valid order key: "1.5"`.
+      pattern: '^[A-Za-z][0-9A-Za-z]*$'
+      minLength: 2
+      example: "a0V"
 
     Mutation:
       description: |
@@ -796,18 +1016,23 @@ components:
         one key, named after the variant, whose value is the variant's payload. There is no
         `type` property. Examples:
 
-        - `{"ListAdd": {"id": "...", "name": "Groceries", "created_at": 1703001600000, "updated_at": 1703001600000, "position": 1.0, "is_default": false}}`
+        - `{"ListAdd": {"id": "...", "name": "Groceries", "created_at": 1703001600000, "updated_at": 1703001600000, "position": "a0", "is_default": false}}`
         - `{"ListUpdateName": {"id": "...", "name": "New", "updated_at": 1703001700000}}`
-        - `{"ListUpdatePosition": {"id": "...", "position": 1.5, "updated_at": 1703001700000}}`
+        - `{"ListUpdatePosition": {"id": "...", "position": "a0V", "updated_at": 1703001700000}}`
         - `{"ListDelete": "..."}` (payload is a bare UUID string)
-        - `{"ItemAdd": {"id": "...", "list_id": "...", "title": "Milk", "completed": false, "position": 1.0, "updated_at": 1703001600000}}`
+        - `{"ItemAdd": {"id": "...", "list_id": "...", "title": "Milk", "completed": false, "position": "a0", "updated_at": 1703001600000}}`
         - `{"ItemUpdateTitle": {"id": "...", "list_id": "...", "title": "Oat milk", "updated_at": 1703001700000}}`
         - `{"ItemSetComplete": {"id": "...", "list_id": "...", "completed": true, "updated_at": 1703001700000}}`
-        - `{"ItemUpdatePosition": {"id": "...", "list_id": "...", "position": 2.5, "updated_at": 1703001700000}}`
+        - `{"ItemUpdatePosition": {"id": "...", "list_id": "...", "position": "a1V", "updated_at": 1703001700000}}`
         - `{"ItemDelete": {"id": "...", "list_id": "..."}}`
 
         Every item mutation carries `list_id` so the server can authorize and route it
         without a database lookup. For list mutations, `list_id()` is the list's own `id`.
+        `position` values are order-key strings (see `OrderKey`), never numbers.
+
+        **Validation** (`Mutation::validate`, applied by `POST /api/sync` with 400 and by the
+        WebSocket path by ignoring the frame): text fields at most 1000 chars with no
+        control characters other than tab; `position` fields must be valid order keys.
 
         **Idempotency:**
         - `Add` mutations check if the entity exists before adding
@@ -847,7 +1072,7 @@ components:
           name: "Groceries"
           created_at: 1703001600000
           updated_at: 1703001600000
-          position: 1.0
+          position: "a0"
           is_default: false
 
     ListUpdateName:
@@ -899,9 +1124,7 @@ components:
               type: string
               format: uuid
             position:
-              type: number
-              format: double
-              example: 1.5
+              $ref: '#/components/schemas/OrderKey'
             updated_at:
               type: integer
               format: int64
@@ -910,7 +1133,7 @@ components:
       example:
         ListUpdatePosition:
           id: "660e8400-e29b-41d4-a716-446655440000"
-          position: 1.5
+          position: "a0V"
           updated_at: 1703001700000
 
     ListDelete:
@@ -945,7 +1168,7 @@ components:
           list_id: "660e8400-e29b-41d4-a716-446655440000"
           title: "Milk"
           completed: false
-          position: 1.0
+          position: "a0"
           updated_at: 1703001600000
 
     ItemUpdateTitle:
@@ -1044,9 +1267,7 @@ components:
               format: uuid
               description: Parent list ID (used for authorization and broadcast routing)
             position:
-              type: number
-              format: double
-              example: 2.5
+              $ref: '#/components/schemas/OrderKey'
             updated_at:
               type: integer
               format: int64
@@ -1056,7 +1277,7 @@ components:
         ItemUpdatePosition:
           id: "550e8400-e29b-41d4-a716-446655440000"
           list_id: "660e8400-e29b-41d4-a716-446655440000"
-          position: 2.5
+          position: "a1V"
           updated_at: 1703001700000
 
     ItemDelete:
@@ -1110,9 +1331,7 @@ components:
           format: int64
           example: 1703001600000
         position:
-          type: number
-          format: double
-          example: 1.0
+          $ref: '#/components/schemas/OrderKey'
         is_default:
           type: boolean
           default: false
@@ -1142,9 +1361,7 @@ components:
           type: boolean
           default: false
         position:
-          type: number
-          format: double
-          example: 1.0
+          $ref: '#/components/schemas/OrderKey'
         updated_at:
           type: integer
           format: int64
@@ -1158,7 +1375,8 @@ components:
       oneOf:
         - $ref: '#/components/schemas/WsAuth'
         - $ref: '#/components/schemas/WsAuthAck'
-        - $ref: '#/components/schemas/WsUnifiedMutation'
+        - $ref: '#/components/schemas/WsMutate'
+        - $ref: '#/components/schemas/WsMutated'
         - $ref: '#/components/schemas/WsResyncRequired'
         - $ref: '#/components/schemas/WsPing'
         - $ref: '#/components/schemas/WsPong'
@@ -1167,7 +1385,8 @@ components:
         mapping:
           Auth: '#/components/schemas/WsAuth'
           AuthAck: '#/components/schemas/WsAuthAck'
-          UnifiedMutation: '#/components/schemas/WsUnifiedMutation'
+          Mutate: '#/components/schemas/WsMutate'
+          Mutated: '#/components/schemas/WsMutated'
           ResyncRequired: '#/components/schemas/WsResyncRequired'
           Ping: '#/components/schemas/WsPing'
           Pong: '#/components/schemas/WsPong'
@@ -1216,51 +1435,92 @@ components:
         type: AuthAck
         subscribed_lists: ["660e8400-e29b-41d4-a716-446655440000"]
 
-    WsUnifiedMutation:
+    WsMutate:
       type: object
       description: |
-        Mutation with metadata. Bidirectional: clients send it to apply a mutation; the
-        server sends it to broadcast mutations for subscribed lists. Inbound mutations whose
-        `list_id()` is not in the connection's subscribed set are ignored.
+        Client -> server: apply `mutation`. The server validates it (`Mutation::validate`;
+        an invalid mutation is ignored with a server-side warning), checks that its
+        `list_id()` is in the connection's subscribed set (otherwise ignored), applies and
+        logs it with the list's next `list_seq`, and broadcasts a `Mutated` frame carrying
+        that `seq` to every subscriber of the list, including the sender. Failures are
+        logged server-side and never reported to the sender.
       required:
         - type
         - mutation
-        - timestamp
         - device_id
-        - sequence_number
       properties:
         type:
           type: string
-          enum: [UnifiedMutation]
+          enum: [Mutate]
         mutation:
           $ref: '#/components/schemas/Mutation'
-        timestamp:
-          type: integer
-          format: int64
-          description: Timestamp (milliseconds since Unix epoch) when the mutation was created/applied
-          example: 1703001600000
         device_id:
           type: string
-          description: Device that originated the mutation (`server` on server-originated broadcasts)
+          description: |
+            Stable identifier of the sending device. Recorded in the mutation audit log and
+            echoed as `device_id` in the resulting `Mutated` frame.
           example: frontend-abc123
-        sequence_number:
-          type: integer
-          format: int64
-          description: Per-device sequence number for ordering within a batch
-          example: 42
       example:
-        type: UnifiedMutation
+        type: Mutate
         mutation:
           ItemAdd:
             id: "550e8400-e29b-41d4-a716-446655440000"
             list_id: "660e8400-e29b-41d4-a716-446655440000"
             title: "Milk"
             completed: false
-            position: 1.0
+            position: "a0"
             updated_at: 1703001600000
-        timestamp: 1703001600000
         device_id: frontend-abc123
-        sequence_number: 42
+
+    WsMutated:
+      type: object
+      description: |
+        Server -> clients: `mutation` was applied as sequence number `seq` of its list.
+        Sent for every applied mutation regardless of origin (WebSocket `Mutate`,
+        `POST /api/sync`, or the REST endpoints), to every connection subscribed to the
+        mutation's list.
+
+        A client holding a cursor for the list advances it when `seq == cursor + 1`,
+        ignores frames with `seq <= cursor` (already covered), and on any other value (a
+        gap) falls back to `POST /api/sync` with its current cursor as `since`.
+      required:
+        - type
+        - mutation
+        - seq
+        - device_id
+      properties:
+        type:
+          type: string
+          enum: [Mutated]
+        mutation:
+          $ref: '#/components/schemas/Mutation'
+        seq:
+          type: integer
+          format: int64
+          description: |
+            Per-list sequence number (`list_seq`) the server assigned to this mutation; the
+            same numbering as `POST /api/sync`'s `cursor`.
+          example: 42
+        device_id:
+          type: string
+          description: |
+            `device_id` of the originator: the `Mutate` frame's value, the sync request's
+            `device_id` (`unknown` if it sent none), or `api` for mutations made through the
+            REST endpoints (`POST /api/lists`, `POST /api/items`, `POST /api/items/{id}`,
+            `DELETE /api/items/{id}`).
+          example: frontend-abc123
+      example:
+        type: Mutated
+        mutation:
+          ItemAdd:
+            id: "550e8400-e29b-41d4-a716-446655440000"
+            list_id: "660e8400-e29b-41d4-a716-446655440000"
+            title: "Milk"
+            completed: false
+            position: "a0"
+            updated_at: 1703001600000
+        seq: 42
+        device_id: frontend-abc123
 
     WsResyncRequired:
       type: object

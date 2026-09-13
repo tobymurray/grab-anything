@@ -1,7 +1,15 @@
 # W2 — Sync correctness and scale: plan and recommendation
 
-Status: **proposal, awaiting approval.** Nothing in this document has been implemented
-except the measurements. Dated 2026-09-12.
+Status: **approved and implemented on 2026-09-13**, with one deliberate change from the
+plan below: because the owner guaranteed there are no users, the cursor went into the
+wire format directly (server per-list sequence numbers in `SyncRequest.since`,
+`SyncResponse.cursor` and `WsMessage::Mutated.seq`) instead of being bolted on, Defect B
+took the "proper" fix (B2, string order keys) instead of B1, and the IndexedDB schema was
+bumped to v6. The Matrix-style cursor model that motivated this is described in the
+discussion that approved it; the mechanics are documented in CLAUDE.md ("Sync Strategy",
+"Position-Based Ordering") and API.md. Item §3.1 (server-side LWW guard) was **not**
+implemented: it is a conflict-resolution change and still needs an explicit decision.
+The original plan follows unchanged, dated 2026-09-12.
 
 This covers the three items in the modernisation brief's W2: the unbounded mutation log
 (Defect A), `f64` position exhaustion (Defect B), and the LWW-vs-CRDT fork. Each section
