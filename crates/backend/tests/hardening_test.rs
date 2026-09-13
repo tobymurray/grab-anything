@@ -344,6 +344,45 @@ async fn bypass_mode_sync_and_reads_work_without_tokens() {
     assert_eq!(items.len(), 2);
 }
 
+// ─── bootstrap minting is one-shot ──────────────────────────────────────────
+
+#[tokio::test]
+async fn bootstrap_mint_is_atomic_and_one_shot() {
+    use backend::capability::create_bootstrap_token_if_none;
+    let (app, state) = build_app(true, RateLimits::disabled()).await;
+    let list_id = Uuid::new_v4();
+    create_list(&app, list_id).await;
+
+    // Ten racing mints: exactly one wins.
+    let mut handles = Vec::new();
+    for _ in 0..10 {
+        let pool = state.db.pool().clone();
+        handles.push(tokio::spawn(async move {
+            create_bootstrap_token_if_none(&pool, list_id, Permission::Write, None, None)
+                .await
+                .unwrap()
+        }));
+    }
+    let mut winners = 0;
+    for h in handles {
+        if h.await.unwrap().is_some() {
+            winners += 1;
+        }
+    }
+    assert_eq!(winners, 1, "exactly one concurrent bootstrap mint may succeed");
+
+    // The HTTP endpoint reports the taken list as 400.
+    let resp = app
+        .oneshot(json_req(
+            "POST",
+            &format!("/api/lists/{list_id}/tokens"),
+            serde_json::json!({ "permission": "write" }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+}
+
 // ─── header-based tokens on token-management endpoints ──────────────────────
 
 #[tokio::test]

@@ -230,6 +230,41 @@ pub async fn create_token(
     Ok(token)
 }
 
+/// Mint the first token for a list, atomically: the insert only happens if
+/// the list has no tokens yet, in a single SQL statement, so two concurrent
+/// bootstrap requests cannot both succeed. Returns `None` if tokens already
+/// existed.
+pub async fn create_bootstrap_token_if_none(
+    pool: &SqlitePool,
+    list_id: Uuid,
+    permission: Permission,
+    expires_at: Option<i64>,
+    device_id: Option<String>,
+) -> Result<Option<CapabilityToken>> {
+    let token = CapabilityToken::generate();
+    let now = chrono::Utc::now().timestamp_millis();
+
+    let result = sqlx::query(
+        r#"
+        INSERT INTO share_tokens (token_hash, list_id, permission, created_at, expires_at, created_by_device_id)
+        SELECT ?, ?, ?, ?, ?, ?
+        WHERE NOT EXISTS (SELECT 1 FROM share_tokens WHERE list_id = ?)
+        "#,
+    )
+    .bind(&token.token_hash)
+    .bind(list_id.to_string())
+    .bind(permission.as_str())
+    .bind(now)
+    .bind(expires_at)
+    .bind(device_id)
+    .bind(list_id.to_string())
+    .execute(pool)
+    .await
+    .context("Failed to create bootstrap token")?;
+
+    Ok((result.rows_affected() > 0).then_some(token))
+}
+
 /// Revoke a capability token by its hash
 /// Returns true if token was revoked, false if it didn't exist
 pub async fn revoke_token(pool: &SqlitePool, token: &str) -> Result<bool> {

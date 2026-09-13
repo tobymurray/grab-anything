@@ -1,10 +1,18 @@
+//! HTTP client for the backend.
+//!
+//! Every list-scoped call takes that list's capability token and sends it in
+//! the `Authorization: Bearer` header — never in the URL, which would put the
+//! token into server logs and browser history. The two unauthenticated calls
+//! (`register_list`, `mint_bootstrap_token`) are the bootstrap path for a list
+//! this device created.
+//!
+//! The service is stateless; the [`ItemStore`](crate::store::ItemStore) owns
+//! per-list `last_sync_timestamp`s and decides what to sync when.
+
 use crate::app_config::FrontendConfig;
 use crate::log_debug;
-use futures::{StreamExt, channel::mpsc};
-use leptos::prelude::*;
-use leptos::task::spawn_local;
 use serde::{Deserialize, Serialize};
-use shared::{Item, Mutation};
+use shared::{Item, List, Mutation};
 use uuid::Uuid;
 use web_sys::console;
 
@@ -126,6 +134,16 @@ impl SyncError {
             },
         }
     }
+
+    fn network(context: &str, e: impl std::fmt::Debug) -> Self {
+        let config = FrontendConfig::get();
+        let error = format!(
+            "{context}: {e:?}. Make sure the backend is running at: {}",
+            config.api_url
+        );
+        console::error_1(&error.clone().into());
+        SyncError::Network(error)
+    }
 }
 
 impl std::fmt::Display for SyncError {
@@ -147,215 +165,167 @@ struct SyncResponsePayload {
     timestamp: i64,
 }
 
-pub enum SyncRequest {
-    Sync {
-        mutations: Vec<Mutation>,
-        token: Option<String>,
-        device_id: String,
-    },
-    GetAll,
+#[derive(Debug, Serialize)]
+struct CreateListPayload<'a> {
+    id: Uuid,
+    name: &'a str,
+    position: f64,
+    is_default: bool,
 }
 
-pub enum SyncResponse {
-    Mutations(Result<Vec<Mutation>, SyncError>),
-    AllItems(Result<Vec<Item>, SyncError>),
+/// Response from the token-minting endpoints.
+#[derive(Debug, Clone, Deserialize)]
+pub struct TokenResponse {
+    pub token: String,
+    pub permission: String,
 }
 
-#[derive(Clone, Copy)]
-pub struct SyncService {
-    sender: StoredValue<mpsc::UnboundedSender<(SyncRequest, mpsc::UnboundedSender<SyncResponse>)>>,
-    /// Tracks the last successful sync with server to enable incremental sync
-    /// (only fetch mutations since this timestamp). Updated via RwSignal methods.
-    #[allow(dead_code)] // False positive: accessed via get_untracked() and set()
-    last_sync_timestamp: RwSignal<Option<i64>>,
-}
+/// Stateless HTTP client. `Copy` so it can be captured by Leptos closures.
+#[derive(Clone, Copy, Default)]
+pub struct SyncService;
 
 impl SyncService {
     pub fn new() -> Self {
-        let (tx, mut rx) = mpsc::unbounded::<(SyncRequest, mpsc::UnboundedSender<SyncResponse>)>();
-        let sender = StoredValue::new(tx);
-        let last_sync_timestamp = RwSignal::new(None);
-
-        spawn_local({
-            async move {
-                while let Some((req, resp_tx)) = rx.next().await {
-                    match req {
-                        SyncRequest::GetAll => {
-                            log_debug!("Fetching all items from server...");
-
-                            let result = fetch_all_items().await;
-
-                            match &result {
-                                Ok(_items) => {
-                                    log_debug!("✅ Successfully received {} items from server", _items.len());
-                                    // Update last_sync_timestamp to now so subsequent syncs
-                                    // only fetch new mutations
-                                    let now = shared::current_timestamp_ms();
-                                    last_sync_timestamp.set(Some(now));
-                                    log_debug!("Updated last_sync_timestamp to {}", now);
-                                }
-                                Err(_e) => {
-                                    log_debug!("❌ ERROR fetching items: {} (retriable: {})", _e, _e.is_retriable());
-                                }
-                            }
-
-                            let _ = resp_tx.unbounded_send(SyncResponse::AllItems(result));
-                        }
-                        SyncRequest::Sync {
-                            mutations,
-                            token,
-                            device_id,
-                        } => {
-                            log_debug!("Syncing {} mutations to server...", mutations.len());
-
-                            let last_sync = last_sync_timestamp.get_untracked();
-                            let result = sync_mutations(mutations, last_sync, token, device_id).await;
-
-                            match &result {
-                                Ok((_server_mutations, new_timestamp)) => {
-                                    log_debug!(
-                                        "✅ Sync successful: received {} mutations from server",
-                                        _server_mutations.len()
-                                    );
-                                    last_sync_timestamp.set(Some(*new_timestamp));
-                                }
-                                Err(_e) => {
-                                    log_debug!("❌ Sync failed: {} (retriable: {})", _e, _e.is_retriable());
-                                }
-                            }
-
-                            let _ =
-                                resp_tx.unbounded_send(SyncResponse::Mutations(result.map(|(mutations, _)| mutations)));
-                        }
-                    }
-                }
-            }
-        });
-
-        Self {
-            sender,
-            last_sync_timestamp,
-        }
+        Self
     }
 
-    pub fn fetch_all(&self, callback: impl FnOnce(Result<Vec<Item>, SyncError>) + 'static) {
-        self.sender.with_value(|tx| {
-            let tx = tx.clone();
-            spawn_local(async move {
-                let (resp_tx, mut resp_rx) = mpsc::unbounded();
-                let _ = tx.unbounded_send((SyncRequest::GetAll, resp_tx));
-
-                if let Some(SyncResponse::AllItems(result)) = resp_rx.next().await {
-                    callback(result);
-                }
-            });
-        });
-    }
-
-    pub fn sync(
+    /// `POST /api/sync` for one list: push `mutations`, pull that list's
+    /// mutations since `last_sync_timestamp`. Returns the pulled mutations and
+    /// the server timestamp to use as the next `last_sync_timestamp`.
+    pub async fn sync_list(
         &self,
+        token: &str,
         mutations: Vec<Mutation>,
-        token: Option<String>,
-        device_id: String,
-        callback: impl FnOnce(Result<Vec<Mutation>, SyncError>) + 'static,
-    ) {
-        self.sender.with_value(|tx| {
-            let tx = tx.clone();
-            spawn_local(async move {
-                let (resp_tx, mut resp_rx) = mpsc::unbounded();
-                let _ = tx.unbounded_send((
-                    SyncRequest::Sync {
-                        mutations,
-                        token,
-                        device_id,
-                    },
-                    resp_tx,
-                ));
+        last_sync_timestamp: Option<i64>,
+        device_id: &str,
+    ) -> Result<(Vec<Mutation>, i64), SyncError> {
+        let url = FrontendConfig::get().api_endpoint("sync");
+        let payload = SyncRequestPayload {
+            mutations,
+            last_sync_timestamp,
+            device_id: Some(device_id.to_string()),
+        };
+        let request = gloo_net::http::Request::post(&url)
+            .header("Authorization", &format!("Bearer {token}"))
+            .json(&payload)
+            .map_err(|e| SyncError::SerializationError(format!("JSON serialize error: {:?}", e)))?;
+        let response = ok_or_error(request.send().await, "Failed to sync").await?;
+        let body: SyncResponsePayload = response
+            .json()
+            .await
+            .map_err(|e| SyncError::SerializationError(format!("JSON parse error: {:?}", e)))?;
+        Ok((body.mutations, body.timestamp))
+    }
 
-                if let Some(SyncResponse::Mutations(result)) = resp_rx.next().await {
-                    callback(result);
-                }
-            });
+    /// `GET /api/items` for the token's list.
+    pub async fn fetch_items(&self, token: &str) -> Result<Vec<Item>, SyncError> {
+        let url = FrontendConfig::get().api_endpoint("items");
+        let response = ok_or_error(
+            gloo_net::http::Request::get(&url)
+                .header("Authorization", &format!("Bearer {token}"))
+                .send()
+                .await,
+            "Failed to fetch items",
+        )
+        .await?;
+        response
+            .json()
+            .await
+            .map_err(|e| SyncError::SerializationError(format!("JSON parse error: {:?}", e)))
+    }
+
+    /// `GET /api/lists` for the token's list (a one-element array).
+    pub async fn fetch_lists(&self, token: &str) -> Result<Vec<List>, SyncError> {
+        let url = FrontendConfig::get().api_endpoint("lists");
+        let response = ok_or_error(
+            gloo_net::http::Request::get(&url)
+                .header("Authorization", &format!("Bearer {token}"))
+                .send()
+                .await,
+            "Failed to fetch lists",
+        )
+        .await?;
+        response
+            .json()
+            .await
+            .map_err(|e| SyncError::SerializationError(format!("JSON parse error: {:?}", e)))
+    }
+
+    /// `POST /api/lists` — the one unauthenticated write. Idempotent on the id.
+    pub async fn register_list(&self, list: &List) -> Result<(), SyncError> {
+        let url = FrontendConfig::get().api_endpoint("lists");
+        let payload = CreateListPayload {
+            id: list.id,
+            name: &list.name,
+            position: list.position,
+            is_default: list.is_default,
+        };
+        let request = gloo_net::http::Request::post(&url)
+            .json(&payload)
+            .map_err(|e| SyncError::SerializationError(format!("JSON serialize error: {:?}", e)))?;
+        ok_or_error(request.send().await, "Failed to register list").await?;
+        Ok(())
+    }
+
+    /// `POST /api/lists/{id}/tokens` — mint the first (write) token for a list
+    /// that has none. 400 if the list already has tokens, 404 if it does not
+    /// exist on the server.
+    pub async fn mint_bootstrap_token(&self, list_id: Uuid) -> Result<TokenResponse, SyncError> {
+        let url = format!("{}/api/lists/{}/tokens", FrontendConfig::get().api_url, list_id);
+        let payload = serde_json::json!({
+            "permission": "write",
+            "expires_at": null,
+            "device_id": crate::device_id::get_or_create_device_id()
         });
+        let request = gloo_net::http::Request::post(&url)
+            .json(&payload)
+            .map_err(|e| SyncError::SerializationError(format!("JSON serialize error: {:?}", e)))?;
+        let response = ok_or_error(request.send().await, "Failed to mint bootstrap token").await?;
+        response
+            .json()
+            .await
+            .map_err(|e| SyncError::SerializationError(format!("JSON parse error: {:?}", e)))
     }
-}
 
-async fn fetch_all_items() -> Result<Vec<Item>, SyncError> {
-    let config = FrontendConfig::get();
-    let url = config.api_endpoint("items");
-
-    let response = gloo_net::http::Request::get(&url).send().await.map_err(|e| {
-        let error = format!(
-            "Failed to fetch items from {}: {:?}. Make sure the backend is running at: {}",
-            url, e, config.api_url
+    /// `POST /api/lists/{id}/tokens/authorized` — mint an additional write
+    /// token for sharing, authenticated with an existing write token.
+    pub async fn mint_share_token(&self, list_id: Uuid, token: &str) -> Result<TokenResponse, SyncError> {
+        let url = format!(
+            "{}/api/lists/{}/tokens/authorized",
+            FrontendConfig::get().api_url,
+            list_id
         );
-        console::error_1(&error.clone().into());
-        SyncError::Network(error)
-    })?;
-
-    if !response.ok() {
-        let status = response.status();
-        let body = response.text().await.unwrap_or_else(|_| format!("HTTP {}", status));
-        console::error_1(&format!("❌ HTTP error: {}", body).into());
-        return Err(SyncError::from_http_error(status, body));
+        let payload = serde_json::json!({
+            "permission": "write",
+            "expires_at": null,
+            "device_id": crate::device_id::get_or_create_device_id()
+        });
+        let request = gloo_net::http::Request::post(&url)
+            .header("Authorization", &format!("Bearer {token}"))
+            .json(&payload)
+            .map_err(|e| SyncError::SerializationError(format!("JSON serialize error: {:?}", e)))?;
+        let response = ok_or_error(request.send().await, "Failed to mint share token").await?;
+        response
+            .json()
+            .await
+            .map_err(|e| SyncError::SerializationError(format!("JSON parse error: {:?}", e)))
     }
-
-    let items: Vec<Item> = response
-        .json()
-        .await
-        .map_err(|e| SyncError::SerializationError(format!("JSON parse error: {:?}", e)))?;
-
-    Ok(items)
 }
 
-async fn sync_mutations(
-    mutations: Vec<Mutation>,
-    last_sync_timestamp: Option<i64>,
-    token: Option<String>,
-    device_id: String,
-) -> Result<(Vec<Mutation>, i64), SyncError> {
-    let config = FrontendConfig::get();
-    let mut url = config.api_endpoint("sync");
-
-    // Append token as query parameter if provided
-    if let Some(token) = token {
-        url = format!("{}?token={}", url, token);
-        log_debug!("🔑 Including token in sync request");
+/// Map a transport error to `SyncError::Network` and a non-2xx response to the
+/// matching `SyncError`, otherwise hand back the response.
+async fn ok_or_error(
+    result: Result<gloo_net::http::Response, gloo_net::Error>,
+    context: &str,
+) -> Result<gloo_net::http::Response, SyncError> {
+    let response = result.map_err(|e| SyncError::network(context, e))?;
+    if response.ok() {
+        return Ok(response);
     }
-
-    let request = SyncRequestPayload {
-        mutations,
-        last_sync_timestamp,
-        device_id: Some(device_id),
-    };
-
-    let response = gloo_net::http::Request::post(&url)
-        .json(&request)
-        .map_err(|e| SyncError::SerializationError(format!("JSON serialize error: {:?}", e)))?
-        .send()
-        .await
-        .map_err(|e| {
-            let error = format!(
-                "Failed to sync with {}: {:?}. Make sure the backend is running at: {}",
-                url, e, config.api_url
-            );
-            console::error_1(&error.clone().into());
-            SyncError::Network(error)
-        })?;
-
-    if !response.ok() {
-        let status = response.status();
-        let body = response.text().await.unwrap_or_default();
-        log_debug!("❌ HTTP {} error: {}", status, body);
-        return Err(SyncError::from_http_error(status, body));
-    }
-
-    let sync_response: SyncResponsePayload = response
-        .json()
-        .await
-        .map_err(|e| SyncError::SerializationError(format!("JSON parse error: {:?}", e)))?;
-
-    Ok((sync_response.mutations, sync_response.timestamp))
+    let status = response.status();
+    let body = response.text().await.unwrap_or_default();
+    log_debug!("❌ HTTP {} error: {}", status, body);
+    Err(SyncError::from_http_error(status, body))
 }
 
 #[cfg(test)]

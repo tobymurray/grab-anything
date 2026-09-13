@@ -18,7 +18,7 @@ use uuid::Uuid;
 
 use crate::{
     capability::{
-        AuthError, ExtractToken, TokenQuery, create_token, list_tokens_for_list, raw_token, require_write,
+        AuthError, ExtractToken, TokenQuery, create_bootstrap_token_if_none, create_token, raw_token, require_write,
         revoke_token, verify_token, verify_token_string,
     },
     models::{
@@ -679,32 +679,30 @@ pub async fn create_list_token(
         .parse::<shared::Permission>()
         .map_err(|_| ApiError::BadRequest("Invalid permission".to_string()))?;
 
-    // Check if any tokens exist for this list
-    let existing_tokens = list_tokens_for_list(state.db.pool(), list_id).await?;
-
-    if !existing_tokens.is_empty() {
-        // Tokens exist - require authentication with write permission
-        // This prevents unauthorized token creation after bootstrap
-        return Err(ApiError::BadRequest(
-            "Tokens already exist. Use authenticated endpoint with write permission.".to_string(),
-        ));
-    }
-
-    // Bootstrap case: create first token without authentication
-    tracing::info!(
-        list_id = %list_id,
-        permission = %permission.as_str(),
-        "Creating bootstrap token (first token for list)"
-    );
-
-    let token = create_token(
+    // Bootstrap case: create the first token without authentication. The
+    // check-and-insert is one SQL statement, so two racing requests cannot
+    // both mint a token.
+    let Some(token) = create_bootstrap_token_if_none(
         state.db.pool(),
         list_id,
         permission,
         req.expires_at,
         req.device_id.clone(),
     )
-    .await?;
+    .await?
+    else {
+        // Tokens exist - require authentication with write permission
+        // This prevents unauthorized token creation after bootstrap
+        return Err(ApiError::BadRequest(
+            "Tokens already exist. Use authenticated endpoint with write permission.".to_string(),
+        ));
+    };
+
+    tracing::info!(
+        list_id = %list_id,
+        permission = %permission.as_str(),
+        "Created bootstrap token (first token for list)"
+    );
 
     Ok(Json(CreateTokenResponse {
         token: token.token,

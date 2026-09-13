@@ -4,6 +4,7 @@ use futures::{FutureExt, SinkExt, StreamExt, channel::mpsc, select};
 use gloo_net::websocket::{Message, futures::WebSocket};
 use leptos::prelude::*;
 use shared::{Mutation, WsMessage};
+use uuid::Uuid;
 
 /// Mutation with metadata for sending over WebSocket
 #[derive(Debug, Clone)]
@@ -21,6 +22,11 @@ pub struct WebSocketService {
     /// True after the server sends AuthAck with at least one subscribed list.
     /// Cleared on disconnect. Useful for tests waiting on `[data-ws-state="authenticated"]`.
     authenticated: RwSignal<bool>,
+    /// Lists the server acknowledged in `AuthAck` for the current connection.
+    /// The server drops inbound mutations for any other list, so the store
+    /// only sends over the socket for lists in this set and lets HTTP sync
+    /// carry the rest. Cleared on disconnect.
+    subscribed: RwSignal<Vec<Uuid>>,
     /// Cumulative count of mutations missed due to broadcast channel overflow.
     /// Incremented each time the server sends ResyncRequired. Watched by the
     /// store to trigger an HTTP sync.
@@ -44,6 +50,7 @@ impl WebSocketService {
     ) -> Self {
         let connected = RwSignal::new(false);
         let authenticated = RwSignal::new(false);
+        let subscribed = RwSignal::new(Vec::new());
         let resync_trigger = RwSignal::new(0u64);
         let (tx, rx) = mpsc::unbounded::<MutationWithMetadata>();
         let sender = StoredValue::new(tx);
@@ -53,6 +60,7 @@ impl WebSocketService {
         let service = Self {
             connected,
             authenticated,
+            subscribed,
             resync_trigger,
             sender,
             reconnect_tx,
@@ -73,9 +81,10 @@ impl WebSocketService {
         });
     }
 
-    /// Check if WebSocket is connected
-    pub fn is_connected(&self) -> bool {
-        self.connected.get_untracked()
+    /// True if the current connection is authenticated for `list_id`, i.e. a
+    /// mutation for that list sent now will be applied rather than dropped.
+    pub fn is_subscribed(&self, list_id: Uuid) -> bool {
+        self.connected.get_untracked() && self.subscribed.with_untracked(|s| s.contains(&list_id))
     }
 
     /// Reactive signal tracking connection state (true = connected)
@@ -105,6 +114,7 @@ impl WebSocketService {
     ) {
         let connected = self.connected;
         let authenticated = self.authenticated;
+        let subscribed = self.subscribed;
         let resync_trigger = self.resync_trigger;
         let sender = self.sender;
 
@@ -119,6 +129,7 @@ impl WebSocketService {
                 let succeeded = match Self::connect_impl(
                     connected,
                     authenticated,
+                    subscribed,
                     resync_trigger,
                     on_unified_mutation.clone(),
                     tokens_provider.clone(),
@@ -136,6 +147,7 @@ impl WebSocketService {
                         log_debug!("❌ WebSocket error: {}", _e);
                         connected.set(false);
                         authenticated.set(false);
+                        subscribed.set(Vec::new());
                         false
                     }
                 };
@@ -160,6 +172,7 @@ impl WebSocketService {
     async fn connect_impl(
         connected: RwSignal<bool>,
         authenticated: RwSignal<bool>,
+        subscribed: RwSignal<Vec<Uuid>>,
         resync_trigger: RwSignal<u64>,
         on_unified_mutation: impl Fn(Mutation) + 'static,
         tokens_provider: impl Fn() -> Vec<String> + 'static,
@@ -252,6 +265,7 @@ impl WebSocketService {
                                         if !subscribed_lists.is_empty() {
                                             authenticated.set(true);
                                         }
+                                        subscribed.set(subscribed_lists);
                                     }
                                     _ => {
                                         log_debug!("📥 Other message: {:?}", ws_msg);
@@ -318,8 +332,17 @@ impl WebSocketService {
                 // saved): break out so the outer loop reconnects with the
                 // updated token set.
                 _ = reconnect_rx.next().fuse() => {
-                    log_debug!("🔄 Reconnect requested (token set changed); cycling WS");
-                    break;
+                    log_debug!("🔄 Reconnect requested (token set changed); closing WS cleanly");
+                    // Close with a normal-closure frame instead of dropping the
+                    // halves: the server sees an orderly close, and WebKit does
+                    // not report "the network connection was lost" on the console.
+                    if let Ok(ws) = write.reunite(read) {
+                        let _ = ws.close(Some(1000), Some("token set changed"));
+                    }
+                    connected.set(false);
+                    authenticated.set(false);
+                    subscribed.set(Vec::new());
+                    return Ok(());
                 }
                 complete => {
                     log_debug!("⚠️ Both streams completed");
@@ -330,6 +353,7 @@ impl WebSocketService {
 
         connected.set(false);
         authenticated.set(false);
+        subscribed.set(Vec::new());
         Ok(())
     }
 
