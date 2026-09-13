@@ -5,3 +5,10 @@ pub enum Mode {
     #[default]
     All,
 }
+
+/// Direction of a one-step keyboard/button move in reorder mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MoveDirection {
+    Up,
+    Down,
+}

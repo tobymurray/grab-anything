@@ -24,9 +24,10 @@ pub fn ErrorBanner(store: ItemStore) -> impl IntoView {
     view! {
         <div
             class="error-banner"
+            role="alert"
             class:visible=has_failures
         >
-            <span class="error-banner-icon">"⚠️"</span>
+            <span class="error-banner-icon" aria-hidden="true">"⚠️"</span>
             <span class="error-banner-body">
                 <strong>
                     {move || {
@@ -41,12 +42,14 @@ pub fn ErrorBanner(store: ItemStore) -> impl IntoView {
             </span>
             <div class="error-banner-actions">
                 <button
+                    type="button"
                     class="error-banner-btn error-banner-btn-retry"
                     on:click=move |_| store.retry_failed_mutations()
                 >
                     "Retry"
                 </button>
                 <button
+                    type="button"
                     class="error-banner-btn error-banner-btn-dismiss"
                     on:click=move |_| store.clear_failed_mutations()
                 >

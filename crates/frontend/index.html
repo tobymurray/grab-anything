@@ -16,10 +16,9 @@
     <link rel="manifest" href="/public/manifest.json" />
     <link rel="stylesheet" href="/public/style.css" />
 
-    <!-- SortableJS for mobile drag-and-drop -->
-    <script src="https://cdn.jsdelivr.net/npm/sortablejs@1.15.6/Sortable.min.js"
-            integrity="sha384-HZZ/fukV+9G8gwTNjN7zQDG0Sp7MsZy5DDN6VfY3Be7V9dvQpEpR2jF2HlyFUUjU"
-            crossorigin="anonymous"></script>
+    <!-- SortableJS for drag-and-drop reordering. Vendored (see public/vendor/README.md)
+         so the app has no runtime CDN dependency and works fully offline. -->
+    <script src="/public/vendor/Sortable.min.js"></script>
 
     <!-- Service Worker Registration -->
     <script>
@@ -66,7 +65,6 @@
     <link data-trunk rel="copy-dir" href="public" />
     <link data-trunk rel="copy-file" href="public/service-worker.js" />
     <link data-trunk rel="rust" data-wasm-opt="z" />
-    <!-- <link data-trunk rel="icon" type="image/ico" href="/public/favicon.ico" /> -->
 </head>
 
 <body></body>

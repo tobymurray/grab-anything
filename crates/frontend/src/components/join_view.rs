@@ -58,13 +58,13 @@ pub fn JoinView(store: ItemStore) -> impl IntoView {
                     let navigate = navigate.clone();
                     match state.get() {
                         JoinState::Loading => view! {
-                            <div class="join-loading"><p>"Loading..."</p></div>
+                            <div class="join-loading" role="status"><p>"Loading..."</p></div>
                         }.into_any(),
                         JoinState::Error(msg) => view! {
-                            <div class="join-error">
+                            <div class="join-error" role="alert">
                                 <h2>"Invalid Invite Link"</h2>
                                 <p>{msg}</p>
-                                <button on:click=move |_| { navigate("/", Default::default()); }>
+                                <button type="button" on:click=move |_| { navigate("/", Default::default()); }>
                                     "Go Home"
                                 </button>
                             </div>
@@ -85,6 +85,7 @@ pub fn JoinView(store: ItemStore) -> impl IntoView {
                                     </p>
                                     <div class="join-actions">
                                         <button
+                                            type="button"
                                             class="join-accept"
                                             on:click=move |_| {
                                                 store.import_token(list_id, tok.clone(), permission.clone());
@@ -94,6 +95,7 @@ pub fn JoinView(store: ItemStore) -> impl IntoView {
                                             "Accept"
                                         </button>
                                         <button
+                                            type="button"
                                             class="join-cancel"
                                             on:click=move |_| { navigate("/", Default::default()); }
                                         >

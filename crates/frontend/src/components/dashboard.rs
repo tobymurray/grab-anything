@@ -22,6 +22,7 @@ pub fn Dashboard(store: ItemStore) -> impl IntoView {
                     <input
                         type="text"
                         placeholder="New list name..."
+                        aria-label="New list name"
                         prop:value=move || new_list_name.get()
                         on:input=move |ev| {
                             new_list_name.set(event_target_value(&ev));
@@ -37,6 +38,7 @@ pub fn Dashboard(store: ItemStore) -> impl IntoView {
                         }
                     />
                     <button
+                        type="button"
                         on:click=move |_| {
                             let name = new_list_name.get();
                             if !name.trim().is_empty() {
@@ -77,6 +79,12 @@ fn ListCard(list: List, store: ItemStore, #[prop(into)] is_current: Signal<bool>
     let list_name = list.name.clone();
     let list_name2 = list.name.clone();
     let is_default = list.is_default;
+    // Accessible names for the card's action buttons, e.g. "Share Groceries".
+    let share_label = format!("Share {}", list.name);
+    let delete_label = format!("Delete {}", list.name);
+    let confirm_yes_label = format!("Yes, delete {}", list.name);
+    let confirm_no_label = format!("Cancel deleting {}", list.name);
+    let list_href = format!("/list/{}", list_id);
 
     // Count items in this list
     let item_count = move || {
@@ -88,6 +96,7 @@ fn ListCard(list: List, store: ItemStore, #[prop(into)] is_current: Signal<bool>
     let share_state = RwSignal::new(0u8); // 0=idle 1=working 2=copied 3=error
     let delete_confirmation = RwSignal::new(false);
     let navigate = use_navigate();
+    let navigate_link = navigate.clone();
 
     let card_class = move || {
         if is_current.get() {
@@ -108,7 +117,26 @@ fn ListCard(list: List, store: ItemStore, #[prop(into)] is_current: Signal<bool>
             }
         >
             <div class="list-card-content">
-                <h3>{list_name.clone()}</h3>
+                // The title is a real link so the card is reachable and
+                // operable from the keyboard; the surrounding div's click
+                // handler remains as a larger pointer target.
+                <h3>
+                    <a
+                        href=list_href
+                        on:click=move |ev| {
+                            // Handle the navigation ourselves so the card's
+                            // click handler and the router do not both fire.
+                            ev.prevent_default();
+                            ev.stop_propagation();
+                            if !delete_confirmation.get() {
+                                store.switch_list(list_id);
+                                navigate_link(&format!("/list/{}", list_id), Default::default());
+                            }
+                        }
+                    >
+                        {list_name.clone()}
+                    </a>
+                </h3>
                 <p class="item-count">
                     {move || {
                         let count = item_count();
@@ -123,7 +151,9 @@ fn ListCard(list: List, store: ItemStore, #[prop(into)] is_current: Signal<bool>
                     <span class="default-badge">"Default"</span>
                 })}
                 <button
+                    type="button"
                     class="share-button"
+                    aria-label=share_label
                     on:click=move |ev| {
                         ev.stop_propagation();
                         if share_state.get() == 1 { return; }
@@ -174,7 +204,9 @@ fn ListCard(list: List, store: ItemStore, #[prop(into)] is_current: Signal<bool>
                         when=move || delete_confirmation.get()
                         fallback=move || view! {
                             <button
+                                type="button"
                                 class="delete-button"
+                                aria-label=delete_label.clone()
                                 on:click=move |ev| {
                                     ev.stop_propagation();
                                     delete_confirmation.set(true);
@@ -184,10 +216,12 @@ fn ListCard(list: List, store: ItemStore, #[prop(into)] is_current: Signal<bool>
                             </button>
                         }
                     >
-                        <div class="confirm-delete">
+                        <div class="confirm-delete" role="group" aria-label="Confirm delete">
                             <span>"Delete " {list_name2.clone()} " and all items?"</span>
                             <button
+                                type="button"
                                 class="confirm-yes"
+                                aria-label=confirm_yes_label.clone()
                                 on:click=move |ev| {
                                     ev.stop_propagation();
                                     delete_list(store, list_id);
@@ -196,7 +230,9 @@ fn ListCard(list: List, store: ItemStore, #[prop(into)] is_current: Signal<bool>
                                 "Yes"
                             </button>
                             <button
+                                type="button"
                                 class="confirm-no"
+                                aria-label=confirm_no_label.clone()
                                 on:click=move |ev| {
                                     ev.stop_propagation();
                                     delete_confirmation.set(false);

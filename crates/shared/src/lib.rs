@@ -490,19 +490,33 @@ pub fn calculate_reorder_position(list_items: &[Item], old_idx: usize, new_idx: 
     if old_idx == new_idx {
         return None;
     }
+
     let moved_item = list_items.get(old_idx)?;
+
+    // `new_idx` is the moved item's index in the *resulting* order, so its
+    // neighbours are found in the list with the moved item taken out.
+    // Indexing the original slice instead is wrong for downward moves: for
+    // `[A, B, C]` moved 0 → 1 the neighbours must be B and C, not A and B.
+    let others: Vec<&Item> = list_items
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| *i != old_idx)
+        .map(|(_, item)| item)
+        .collect();
+
     let new_position = if new_idx == 0 {
-        // Moving to the start: one step before the current first item.
-        list_items.first().map_or(1.0, |first| first.position - 1.0)
-    } else if new_idx >= list_items.len().saturating_sub(1) {
-        // Moving to the end: one step after the current last item.
-        list_items.last().map_or(1.0, |last| last.position + 1.0)
+        // Moving to the start: one step before the new first item.
+        others.first().map_or(1.0, |first| first.position - 1.0)
+    } else if new_idx >= others.len() {
+        // Moving to the end: one step after the new last item.
+        others.last().map_or(1.0, |last| last.position + 1.0)
     } else {
-        // Moving between two existing items: midpoint of their positions.
-        let before = &list_items[new_idx - 1];
-        let after = &list_items[new_idx];
+        // Moving between two items: midpoint of their positions.
+        let before = others[new_idx - 1];
+        let after = others[new_idx];
         (before.position + after.position) / 2.0
     };
+
     Some((moved_item.id, new_position))
 }
 
@@ -1512,6 +1526,50 @@ mod tests {
         assert_eq!(pos, 2.0, "Position should be midpoint of neighbours");
     }
 
+    /// Regression: moving an item down by one step. The old implementation
+    /// indexed the original slice, so `[A1, B2, C3]` moved 0 → 1 got the
+    /// midpoint of A and B (1.5) and A never moved. It must land between B and C.
+    #[test]
+    fn test_reorder_move_down_one_step_lands_after_successor() {
+        let list_id = Uuid::now_v7();
+        let id_a = Uuid::now_v7();
+        let items = vec![
+            make_item(id_a, list_id, 1.0),
+            make_item(Uuid::now_v7(), list_id, 2.0),
+            make_item(Uuid::now_v7(), list_id, 3.0),
+        ];
+        let (moved_id, pos) = calculate_reorder_position(&items, 0, 1).expect("Should return a result");
+        assert_eq!(moved_id, id_a);
+        assert_eq!(pos, 2.5, "A must sit between B (2.0) and C (3.0)");
+
+        // And the mirror: moving the last item up by one lands between A and B.
+        let (moved_id, pos) = calculate_reorder_position(&items, 2, 1).expect("Should return a result");
+        assert_eq!(moved_id, items[2].id);
+        assert_eq!(pos, 1.5);
+
+        // Every (old, new) pair on a 4-item list must reproduce the DOM order
+        // SortableJS shows after the drag.
+        let items: Vec<Item> = (1..=4).map(|p| make_item(Uuid::now_v7(), list_id, p as f64)).collect();
+        for old in 0..4 {
+            for new in 0..4 {
+                if old == new {
+                    continue;
+                }
+                let (id, pos) = calculate_reorder_position(&items, old, new).unwrap();
+                let mut after: Vec<(f64, Uuid)> = items
+                    .iter()
+                    .map(|i| if i.id == id { (pos, i.id) } else { (i.position, i.id) })
+                    .collect();
+                after.sort_by(|a, b| a.0.total_cmp(&b.0));
+                let order: Vec<Uuid> = after.into_iter().map(|(_, id)| id).collect();
+                let mut expected: Vec<Uuid> = items.iter().map(|i| i.id).collect();
+                let moved = expected.remove(old);
+                expected.insert(new, moved);
+                assert_eq!(order, expected, "move {old} -> {new}");
+            }
+        }
+    }
+
     /// Reproduces the multi-list bug: when all items from all lists are passed
     /// (as the component currently does), old_idx 0 returns an item from a
     /// *different* list rather than the one being viewed.
@@ -2087,27 +2145,33 @@ mod tests {
         bad_pos.position = f64::NAN;
         assert!(Mutation::ItemAdd(bad_pos).validate().is_err());
 
-        assert!(Mutation::ItemUpdatePosition {
-            id: ok_item.id,
-            list_id,
-            position: f64::INFINITY,
-            updated_at: 2,
-        }
-        .validate()
-        .is_err());
-        assert!(Mutation::ListUpdateName {
-            id: list_id,
-            name: "a\u{0007}".to_string(),
-            updated_at: 2,
-        }
-        .validate()
-        .is_err());
+        assert!(
+            Mutation::ItemUpdatePosition {
+                id: ok_item.id,
+                list_id,
+                position: f64::INFINITY,
+                updated_at: 2,
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            Mutation::ListUpdateName {
+                id: list_id,
+                name: "a\u{0007}".to_string(),
+                updated_at: 2,
+            }
+            .validate()
+            .is_err()
+        );
         assert!(Mutation::ListDelete(list_id).validate().is_ok());
-        assert!(Mutation::ItemDelete {
-            id: ok_item.id,
-            list_id
-        }
-        .validate()
-        .is_ok());
+        assert!(
+            Mutation::ItemDelete {
+                id: ok_item.id,
+                list_id
+            }
+            .validate()
+            .is_ok()
+        );
     }
 }
