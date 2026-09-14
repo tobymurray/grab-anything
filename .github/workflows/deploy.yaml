@@ -20,7 +20,9 @@ jobs:
           targets: wasm32-unknown-unknown
 
       - name: Install Trunk
-        run: cargo install trunk
+        uses: jetli/trunk-action@v0.5.1
+        with:
+          version: 'v0.21.14'
 
       - name: Build frontend
         working-directory: crates/frontend
