@@ -57,6 +57,7 @@ pub fn build_router(state: AppState, opts: RouterOptions) -> Router {
         .route("/api/tokens/revoke", delete(handlers::revoke_list_token))
         .route("/api/tokens/info", get(handlers::get_token_info))
         .route("/health", get(|| async { "OK" }))
+        .route("/api/versions", get(handlers::versions))
         .layer(DefaultBodyLimit::max(DEFAULT_BODY_LIMIT))
         .layer(middleware::from_fn_with_state(
             opts.rate_limits,

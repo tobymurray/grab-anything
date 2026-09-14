@@ -22,6 +22,8 @@ pub struct WebSocketService {
     /// Cleared on disconnect. Useful for tests waiting on `[data-ws-state="authenticated"]`.
     authenticated: RwSignal<bool>,
     subscribed: RwSignal<Vec<Uuid>>,
+    /// The protocol version the server announced in its last `AuthAck`.
+    server_protocol: RwSignal<Option<u32>>,
     /// Cumulative count of mutations missed due to broadcast channel overflow.
     /// Incremented each time the server sends ResyncRequired. Watched by the
     /// store to trigger an HTTP sync.
@@ -46,6 +48,7 @@ impl WebSocketService {
         let connected = RwSignal::new(false);
         let authenticated = RwSignal::new(false);
         let subscribed = RwSignal::new(Vec::new());
+        let server_protocol = RwSignal::new(None);
         let resync_trigger = RwSignal::new(0u64);
         let (tx, rx) = mpsc::unbounded::<OutgoingMutation>();
         let sender = StoredValue::new(tx);
@@ -56,6 +59,7 @@ impl WebSocketService {
             connected,
             authenticated,
             subscribed,
+            server_protocol,
             resync_trigger,
             sender,
             reconnect_tx,
@@ -91,6 +95,10 @@ impl WebSocketService {
         self.authenticated.read_only()
     }
 
+    pub fn server_protocol_signal(&self) -> ReadSignal<Option<u32>> {
+        self.server_protocol.read_only()
+    }
+
     /// Reactive signal that increments whenever the server reports a broadcast overflow.
     /// Watch this to trigger an HTTP resync.
     pub fn resync_signal(&self) -> ReadSignal<u64> {
@@ -108,6 +116,7 @@ impl WebSocketService {
         let connected = self.connected;
         let authenticated = self.authenticated;
         let subscribed = self.subscribed;
+        let server_protocol = self.server_protocol;
         let resync_trigger = self.resync_trigger;
         let sender = self.sender;
 
@@ -123,6 +132,7 @@ impl WebSocketService {
                     connected,
                     authenticated,
                     subscribed,
+                    server_protocol,
                     resync_trigger,
                     on_mutated.clone(),
                     tokens_provider.clone(),
@@ -172,6 +182,7 @@ impl WebSocketService {
         connected: RwSignal<bool>,
         authenticated: RwSignal<bool>,
         subscribed: RwSignal<Vec<Uuid>>,
+        server_protocol: RwSignal<Option<u32>>,
         resync_trigger: RwSignal<u64>,
         on_mutated: impl Fn(Mutation, i64) + 'static,
         tokens_provider: impl Fn() -> Vec<String> + 'static,
@@ -218,7 +229,10 @@ impl WebSocketService {
         // connection otherwise. We send it before any mutation traffic.
         let tokens = tokens_provider();
         log_debug!("🔑 Sending WS Auth with {} token(s)", tokens.len());
-        let auth_msg = WsMessage::Auth { tokens };
+        let auth_msg = WsMessage::Auth {
+            tokens,
+            protocol: shared::PROTOCOL_VERSION,
+        };
         match serde_json::to_string(&auth_msg) {
             Ok(json) => {
                 if let Err(e) = write.send(Message::Text(json)).await {
@@ -257,15 +271,20 @@ impl WebSocketService {
                                     WsMessage::Pong => {
                                         log_debug!("💓 Pong received");
                                     }
-                                    WsMessage::AuthAck { subscribed_lists } => {
+                                    WsMessage::AuthAck {
+                                        subscribed_lists,
+                                        protocol,
+                                    } => {
                                         log_debug!(
-                                            "🔑 WS auth acknowledged: subscribed to {} list(s)",
-                                            subscribed_lists.len()
+                                            "🔑 WS auth acknowledged: subscribed to {} list(s), server protocol {}",
+                                            subscribed_lists.len(),
+                                            protocol
                                         );
                                         if !subscribed_lists.is_empty() {
                                             authenticated.set(true);
                                         }
                                         subscribed.set(subscribed_lists);
+                                        server_protocol.set(Some(protocol));
                                     }
                                     _ => {
                                         log_debug!("📥 Other message: {:?}", ws_msg);

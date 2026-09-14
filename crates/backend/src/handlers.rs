@@ -11,7 +11,7 @@ use futures::{
     sink::SinkExt,
     stream::{SplitSink, SplitStream, StreamExt},
 };
-use shared::{Mutation, SyncRequest, SyncResponse, WsMessage};
+use shared::{Mutation, PROTOCOL_VERSION, ProtocolCheck, SyncRequest, SyncResponse, WsMessage, check_protocol};
 use std::{collections::HashSet, sync::Arc};
 use tracing::{debug, error, info, warn};
 use uuid::Uuid;
@@ -36,6 +36,10 @@ pub enum ApiError {
     BadRequest(String),
     Forbidden(String),
     Auth(AuthError),
+    /// The client speaks a newer protocol than this server.
+    ProtocolUnsupported {
+        client: u32,
+    },
 }
 
 impl IntoResponse for ApiError {
@@ -49,8 +53,21 @@ impl IntoResponse for ApiError {
             ApiError::BadRequest(msg) => error_response(StatusCode::BAD_REQUEST, "BAD_REQUEST", &msg),
             ApiError::Forbidden(msg) => error_response(StatusCode::FORBIDDEN, "FORBIDDEN", &msg),
             ApiError::Auth(e) => e.into_response(),
+            ApiError::ProtocolUnsupported { client } => error_response(
+                StatusCode::BAD_REQUEST,
+                "PROTOCOL_UNSUPPORTED",
+                &format!("client protocol {client} is newer than server protocol {PROTOCOL_VERSION}"),
+            ),
         }
     }
+}
+
+/// GET /api/versions: the protocol and server versions, for clients deciding whether to update.
+pub async fn versions() -> Json<serde_json::Value> {
+    Json(serde_json::json!({
+        "protocol": PROTOCOL_VERSION,
+        "server": env!("CARGO_PKG_VERSION"),
+    }))
 }
 
 impl From<anyhow::Error> for ApiError {
@@ -278,6 +295,9 @@ pub async fn sync_mutations(
     Json(req): Json<SyncRequest>,
 ) -> Result<Json<SyncResponse>, ApiError> {
     require_write(&token).map_err(ApiError::from)?;
+    if check_protocol(req.protocol, PROTOCOL_VERSION) == ProtocolCheck::ServerOutdated {
+        return Err(ApiError::ProtocolUnsupported { client: req.protocol });
+    }
 
     tracing::info!(
         "📥 Sync request with {} mutations for list {} (since {:?})",
@@ -352,6 +372,7 @@ pub async fn sync_mutations(
             cursor,
             snapshot: None,
             reset: false,
+            protocol: PROTOCOL_VERSION,
         }));
     }
 
@@ -366,6 +387,7 @@ pub async fn sync_mutations(
                 cursor,
                 snapshot: None,
                 reset: false,
+                protocol: PROTOCOL_VERSION,
             }
         }
         None => {
@@ -375,6 +397,7 @@ pub async fn sync_mutations(
                 cursor,
                 snapshot: Some(snapshot),
                 reset: req.since.is_some(),
+                protocol: PROTOCOL_VERSION,
             }
         }
     };
@@ -409,7 +432,14 @@ async fn ws_auth_phase(
         while let Some(Ok(msg)) = receiver.next().await {
             match msg {
                 Message::Text(text) => {
-                    if let Ok(WsMessage::Auth { tokens }) = serde_json::from_str::<WsMessage>(&text) {
+                    if let Ok(WsMessage::Auth { tokens, protocol }) = serde_json::from_str::<WsMessage>(&text) {
+                        if check_protocol(protocol, PROTOCOL_VERSION) != ProtocolCheck::Compatible {
+                            warn!(
+                                client_protocol = protocol,
+                                server_protocol = PROTOCOL_VERSION,
+                                "WS client protocol differs"
+                            );
+                        }
                         return Some(tokens);
                     }
                     // Ignore other text frames during the auth window.
@@ -443,6 +473,7 @@ async fn ws_auth_phase(
     // Acknowledge — tell the client which lists it is subscribed to.
     let ack = WsMessage::AuthAck {
         subscribed_lists: authorized.iter().cloned().collect(),
+        protocol: PROTOCOL_VERSION,
     };
     if let Ok(json) = serde_json::to_string(&ack)
         && sender.send(Message::Text(json.into())).await.is_ok()

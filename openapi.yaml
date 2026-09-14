@@ -54,6 +54,8 @@ info:
     - `FORBIDDEN` (403): the token is valid but the target belongs to another list (an item
       in another list, a sync mutation whose `list_id` is not the token's)
     - `BAD_REQUEST` (400): validation failure, tombstoned list ID, mutation failed to apply
+    - `PROTOCOL_UNSUPPORTED` (400): the `POST /api/sync` request's `protocol` is newer than
+      the server's; retriable once the server has been updated (see Protocol versioning)
     - `NOT_FOUND` (404): item or list does not exist; or no token with the given id
       belongs to the list on `DELETE /api/lists/{list_id}/tokens/{token_id}`
     - `DATABASE_ERROR` (500): database failure
@@ -94,6 +96,27 @@ info:
     covers) that the client sends back as `since`; WebSocket `Mutated` frames carry the
     same number as `seq`. The log is compacted periodically (see `POST /api/sync`).
 
+    ## Protocol versioning
+    The sync and WebSocket message shapes are versioned by a single unsigned integer,
+    `shared::PROTOCOL_VERSION` (currently **1**), bumped on any change to them. The
+    server announces it in three places: `GET /api/versions` (unauthenticated, the
+    analogue of Matrix's `/_matrix/client/versions`), the `protocol` field of every
+    `POST /api/sync` response, and the `protocol` field of the WebSocket `AuthAck`.
+    Clients send their own version in `SyncRequest.protocol` and in the WebSocket `Auth`
+    frame; both are optional and default to `0` for clients that predate versioning.
+
+    - **Client older than server** (client `protocol` < server's): served normally. On
+      seeing the newer version in a sync response or `AuthAck` the client refreshes its
+      service worker and reloads once; if it is still outdated afterwards it shows a
+      persistent update banner.
+    - **Client newer than server** (client `protocol` > server's): `POST /api/sync`
+      answers 400 `PROTOCOL_UNSUPPORTED` and applies nothing. The client treats this as
+      retriable and keeps its mutations queued until the server has been updated. The
+      WebSocket `Auth` handshake only logs the mismatch and still replies `AuthAck`.
+
+    Because each side tolerates the other being behind, frontend and backend can be
+    deployed in either order.
+
   contact:
     name: API Support
     url: https://github.com/your-org/grab-anything
@@ -116,7 +139,7 @@ tags:
   - name: tokens
     description: Capability token management
   - name: health
-    description: Health check endpoints
+    description: Health check and version discovery endpoints
 
 # Default: every operation requires a capability token via bearer header OR ?token= query.
 # Operations that need no token override this with `security: []`.
@@ -140,6 +163,31 @@ paths:
               schema:
                 type: string
                 example: OK
+
+  /api/versions:
+    get:
+      summary: Protocol and server versions
+      description: |
+        Returns the wire-protocol version this server speaks (`protocol`, the value of
+        `shared::PROTOCOL_VERSION`, currently 1) and the backend crate's Cargo version
+        (`server`, informational). `protocol` is bumped on any change to the sync or
+        WebSocket message shapes; clients compare it with their own to decide whether they
+        must update (see "Protocol versioning" in the introduction). The same value is
+        carried in every `POST /api/sync` response and in the WebSocket `AuthAck`.
+        Analogous to Matrix's `GET /_matrix/client/versions`. No authentication required.
+      tags:
+        - health
+      security: []
+      responses:
+        '200':
+          description: Version information
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/VersionsResponse'
+              example:
+                protocol: 1
+                server: "0.1.0"
 
   /api/items:
     get:
@@ -395,6 +443,14 @@ paths:
         client should drop the list locally. On `TOKEN_REVOKED` / `TOKEN_UNKNOWN` /
         `TOKEN_EXPIRED` it should keep the local copy read-only instead.
 
+        **Protocol check (after the token check, before any mutation is examined):**
+        `protocol` is the client's `shared::PROTOCOL_VERSION` (absent = 0). If it is
+        **greater** than the server's, the request is rejected with 400
+        `PROTOCOL_UNSUPPORTED` and nothing is applied; the client should treat this as
+        retriable and try again once the server has been updated. A client whose
+        `protocol` is lower is served normally. The response always carries the server's
+        `protocol` so an outdated client can update itself (see "Protocol versioning").
+
         **Push (the request's `mutations`):**
         1. Client dependency-orders its pending mutations (`Mutation::sort_by_dependency`:
            ListAdd, ListUpdate*, ItemAdd, ItemUpdate*, deletes) and sends them together with
@@ -462,6 +518,7 @@ paths:
                   mutations: []
                   since: null
                   device_id: "frontend-abc123"
+                  protocol: 1
               offlineSync:
                 summary: Offline sync (pending mutations plus the previous cursor)
                 value:
@@ -480,6 +537,7 @@ paths:
                         updated_at: 1703001601000
                   since: 41
                   device_id: "frontend-abc123"
+                  protocol: 1
       responses:
         '200':
           description: Sync successful
@@ -512,6 +570,7 @@ paths:
                     cursor: 44
                     snapshot: null
                     reset: false
+                    protocol: 1
                 nothingNew:
                   summary: Nothing after the cursor (cursor echoes since)
                   value:
@@ -519,6 +578,7 @@ paths:
                     cursor: 44
                     snapshot: null
                     reset: false
+                    protocol: 1
                 snapshot:
                   summary: Snapshot (since was null)
                   value:
@@ -540,6 +600,7 @@ paths:
                           position: "a1"
                           updated_at: 1703001700000
                     reset: false
+                    protocol: 1
                 reset:
                   summary: Cursor older than the compaction floor (client must replace local state)
                   value:
@@ -555,11 +616,14 @@ paths:
                         is_default: false
                       items: []
                     reset: true
+                    protocol: 1
         '400':
           description: |
             A mutation failed validation (text too long, control characters, invalid order
-            key) or failed to apply (e.g. foreign-key violation or tombstoned list).
-            `errcode: BAD_REQUEST`.
+            key) or failed to apply (e.g. foreign-key violation or tombstoned list):
+            `errcode: BAD_REQUEST`. Or the request's `protocol` is newer than the
+            server's: `errcode: PROTOCOL_UNSUPPORTED` (nothing applied; retry after the
+            server has been updated).
           content:
             application/json:
               schema:
@@ -573,6 +637,10 @@ paths:
                   value:
                     errcode: BAD_REQUEST
                     error: 'item position is not a valid order key: "1.0"'
+                protocolUnsupported:
+                  value:
+                    errcode: PROTOCOL_UNSUPPORTED
+                    error: "client protocol 2 is newer than server protocol 1"
         '403':
           description: |
             Missing/invalid token (`TOKEN_UNKNOWN`, `TOKEN_REVOKED`, `TOKEN_EXPIRED`), a
@@ -918,16 +986,21 @@ paths:
         **Auth handshake (required unless `BOOTSTRAP_AUTH=off`):**
         1. Client performs the WebSocket upgrade.
         2. Within **5 seconds** the client must send a text frame
-           `{"type":"Auth","tokens":["<raw token>", ...]}` containing one or more raw
-           (un-hashed) capability tokens. Other frames received during this window are
-           ignored. If no `Auth` frame arrives in time, or the client closes, the server
-           closes the socket.
+           `{"type":"Auth","tokens":["<raw token>", ...],"protocol":1}` containing one or
+           more raw (un-hashed) capability tokens and, optionally, the client's
+           `shared::PROTOCOL_VERSION` (`protocol`, treated as 0 when absent). Other frames
+           received during this window are ignored. If no `Auth` frame arrives in time,
+           or the client closes, the server closes the socket.
         3. The server verifies each token. Invalid, expired, or revoked tokens are silently
            skipped (logged server-side). The set of `list_id`s from the valid tokens becomes
            the connection's subscription set.
-        4. The server replies `{"type":"AuthAck","subscribed_lists":["<uuid>", ...]}`. The
+        4. The server replies
+           `{"type":"AuthAck","subscribed_lists":["<uuid>", ...],"protocol":1}`. The
            array may be empty if no token was valid; the connection stays open but will
-           receive and accept nothing.
+           receive and accept nothing. `protocol` is the server's `PROTOCOL_VERSION`. If
+           the client's `protocol` differs the server logs a warning but still acks;
+           the client compares `AuthAck.protocol` with its own and, when the server is
+           newer, updates itself (see "Protocol versioning").
         5. From then on the server forwards only `Mutated` broadcasts whose `list_id` is
            in the subscription set, and accepts only inbound `Mutate` frames whose
            mutation `list_id()` is in the set. Mutations for other lists are ignored with a
@@ -936,8 +1009,9 @@ paths:
            distinguish read from write for inbound mutations.
 
         **Message Types** (internally tagged via `type`):
-        - `Auth` (client -> server): raw capability tokens
-        - `AuthAck` (server -> client): list IDs this connection is subscribed to
+        - `Auth` (client -> server): raw capability tokens plus the client's `protocol`
+        - `AuthAck` (server -> client): list IDs this connection is subscribed to plus the
+          server's `protocol`
         - `Mutate` (client -> server): `{"type":"Mutate","mutation":{...},"device_id":"..."}`
         - `Mutated` (server -> clients): `{"type":"Mutated","mutation":{...},"seq":<list_seq>,"device_id":"..."}`
         - `ResyncRequired` (server -> client): broadcast buffer overflowed; client must HTTP sync
@@ -1156,6 +1230,16 @@ components:
             if absent). It does **not** suppress echo: the caller's own mutations are
             included in the response.
           example: frontend-abc123
+        protocol:
+          type: integer
+          minimum: 0
+          default: 0
+          description: |
+            The client's wire-protocol version (`shared::PROTOCOL_VERSION`, unsigned
+            32-bit). Optional; clients from before versioning omit it and are treated as
+            `0`. A value **greater** than the server's version is rejected with 400
+            `PROTOCOL_UNSUPPORTED`; a lower value is served normally.
+          example: 1
 
     SyncResponse:
       type: object
@@ -1167,6 +1251,7 @@ components:
         - cursor
         - snapshot
         - reset
+        - protocol
       properties:
         mutations:
           type: array
@@ -1198,6 +1283,14 @@ components:
             with the snapshot rather than merge. False for an initial (`since: null`)
             snapshot and for incremental responses.
           example: false
+        protocol:
+          type: integer
+          minimum: 0
+          description: |
+            The server's wire-protocol version (`shared::PROTOCOL_VERSION`, unsigned
+            32-bit). A client that sees a value greater than its own is outdated and
+            should update itself (see "Protocol versioning").
+          example: 1
 
     Snapshot:
       type: object
@@ -1632,19 +1725,30 @@ components:
           description: Raw capability tokens (one per list the client wants to sync)
           items:
             type: string
+        protocol:
+          type: integer
+          minimum: 0
+          default: 0
+          description: |
+            The client's wire-protocol version (`shared::PROTOCOL_VERSION`, unsigned
+            32-bit). Optional; clients from before versioning omit it and are treated as
+            `0`. The server logs a mismatch but always replies `AuthAck`.
+          example: 1
       example:
         type: Auth
         tokens: ["Zm9vYmFyYmF6cXV4MTIzNDU2"]
+        protocol: 1
 
     WsAuthAck:
       type: object
       description: |
         Server -> client, in response to `Auth`. Lists the list IDs this connection is now
         subscribed to (the lists of the tokens that verified successfully). May be empty
-        if no token was valid.
+        if no token was valid. Also carries the server's wire-protocol version.
       required:
         - type
         - subscribed_lists
+        - protocol
       properties:
         type:
           type: string
@@ -1654,9 +1758,18 @@ components:
           items:
             type: string
             format: uuid
+        protocol:
+          type: integer
+          minimum: 0
+          description: |
+            The server's wire-protocol version (`shared::PROTOCOL_VERSION`, unsigned
+            32-bit). A client that sees a value greater than its own is outdated and
+            should update itself (see "Protocol versioning").
+          example: 1
       example:
         type: AuthAck
         subscribed_lists: ["660e8400-e29b-41d4-a716-446655440000"]
+        protocol: 1
 
     WsMutate:
       type: object
@@ -1910,6 +2023,31 @@ components:
           description: True on the row that corresponds to the token making the request
           example: true
 
+    VersionsResponse:
+      type: object
+      description: |
+        `GET /api/versions` response. `protocol` is the wire-protocol version
+        (`shared::PROTOCOL_VERSION`), bumped on any change to the sync or WebSocket message
+        shapes; `server` is the backend crate's Cargo version and is informational only.
+      required:
+        - protocol
+        - server
+      properties:
+        protocol:
+          type: integer
+          minimum: 0
+          description: Wire-protocol version this server speaks (unsigned 32-bit).
+          example: 1
+        server:
+          type: string
+          description: |
+            Backend crate version (`CARGO_PKG_VERSION`). Informational; clients compare
+            `protocol`, not `server`.
+          example: "0.1.0"
+      example:
+        protocol: 1
+        server: "0.1.0"
+
     ErrorBody:
       type: object
       description: |
@@ -1932,6 +2070,8 @@ components:
               `GET /tokens`, `DELETE /tokens/{token_id}`)
             - `FORBIDDEN` (403): the target (item, sync mutation) belongs to another list
             - `BAD_REQUEST` (400): validation failure, tombstoned list ID, mutation failed to apply
+            - `PROTOCOL_UNSUPPORTED` (400): `POST /api/sync` request `protocol` is newer than
+              the server's; nothing applied, retry after the server has been updated
             - `NOT_FOUND` (404): item or list does not exist; no token with the given id
               belongs to the list
             - `DATABASE_ERROR` (500): database failure
@@ -1944,6 +2084,7 @@ components:
             - INSUFFICIENT_PERMISSION
             - FORBIDDEN
             - BAD_REQUEST
+            - PROTOCOL_UNSUPPORTED
             - NOT_FOUND
             - DATABASE_ERROR
             - INTERNAL_ERROR

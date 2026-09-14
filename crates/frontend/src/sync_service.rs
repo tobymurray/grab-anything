@@ -42,6 +42,9 @@ pub enum SyncError {
 
     /// The list was deleted on the server; the local copy should be discarded.
     ListDeleted,
+
+    /// The server speaks an older protocol than this client; retry once it has been updated.
+    ServerOutdated,
 }
 
 impl SyncError {
@@ -58,6 +61,7 @@ impl SyncError {
             // Token auth failures are NOT retriable - user needs new token
             SyncError::TokenAuthenticationFailed { .. } => false,
             SyncError::ListDeleted => false,
+            SyncError::ServerOutdated => true,
         }
     }
 
@@ -82,6 +86,7 @@ impl SyncError {
                 )
             }
             SyncError::ListDeleted => "This list was deleted on another device.".to_string(),
+            SyncError::ServerOutdated => "The server is being updated; changes will sync shortly.".to_string(),
         }
     }
 
@@ -90,6 +95,9 @@ impl SyncError {
         let (errcode, message) = parse_error_body(&body);
         if status == 410 || errcode.as_deref() == Some("LIST_DELETED") {
             return SyncError::ListDeleted;
+        }
+        if errcode.as_deref() == Some("PROTOCOL_UNSUPPORTED") {
+            return SyncError::ServerOutdated;
         }
         if status == 403 {
             return SyncError::TokenAuthenticationFailed {
@@ -212,6 +220,7 @@ impl SyncService {
             mutations,
             since,
             device_id: Some(device_id.to_string()),
+            protocol: shared::PROTOCOL_VERSION,
         };
         let request = gloo_net::http::Request::post(&url)
             .header("Authorization", &format!("Bearer {token}"))
@@ -506,6 +515,7 @@ mod tests {
             mutations: vec![],
             since: None,
             device_id: Some(device_id.clone()),
+            protocol: shared::PROTOCOL_VERSION,
         };
 
         let json = serde_json::to_string(&payload).unwrap();
@@ -524,6 +534,7 @@ mod tests {
             mutations: vec![],
             since: None,
             device_id: None,
+            protocol: shared::PROTOCOL_VERSION,
         };
 
         let json = serde_json::to_string(&payload).unwrap();

@@ -41,7 +41,7 @@ The server never returns `401`. The full code list is in [Error Handling](#error
 
 As in Matrix, loss of membership is delivered as data (the tombstone) rather than as an opaque auth failure, and every error carries an `errcode`.
 
-**Unauthenticated endpoints.** `GET /health`, `POST /api/lists` (the only unauthenticated write; see [Create List](#create-list)), `POST /api/lists/{list_id}/tokens` (bootstrap, only while the list has zero tokens), and the token endpoints that take `?token=` explicitly (`/tokens/authorized`, `/api/tokens/revoke`, `/api/tokens/info`). `GET /api/lists/{list_id}/tokens` and `DELETE /api/lists/{list_id}/tokens/{token_id}` are ordinary protected endpoints (bearer header or `?token=`). The WebSocket upgrade itself is unauthenticated; auth happens in-band immediately afterwards (see [WebSocket API](#websocket-api)).
+**Unauthenticated endpoints.** `GET /health`, `GET /api/versions`, `POST /api/lists` (the only unauthenticated write; see [Create List](#create-list)), `POST /api/lists/{list_id}/tokens` (bootstrap, only while the list has zero tokens), and the token endpoints that take `?token=` explicitly (`/tokens/authorized`, `/api/tokens/revoke`, `/api/tokens/info`). `GET /api/lists/{list_id}/tokens` and `DELETE /api/lists/{list_id}/tokens/{token_id}` are ordinary protected endpoints (bearer header or `?token=`). The WebSocket upgrade itself is unauthenticated; auth happens in-band immediately afterwards (see [WebSocket API](#websocket-api)).
 
 **Opt-out (not recommended).** Setting the environment variable `BOOTSTRAP_AUTH=off` on the backend disables all token checks: every request is treated as a `write` token for the nil list, and WebSocket clients skip the Auth handshake and receive every broadcast. The server logs `BOOTSTRAP_AUTH=off — authentication bypassed` at startup. This exists only to bootstrap an already-deployed instance that predates tokens; set it back to `on` once every device holds a token. The default (`BOOTSTRAP_AUTH` unset or any value other than `off`) is enforced.
 
@@ -66,6 +66,27 @@ Backend behaviour that shows up in the API is controlled by environment variable
 
 Every request receives an `X-Request-Id` header (UUID v4) for correlation. The ID is propagated to the response and included in structured log spans.
 
+### Protocol Versioning
+
+The sync and WebSocket message shapes are versioned by one unsigned integer, `shared::PROTOCOL_VERSION` (`crates/shared/src/lib.rs`, currently **`1`**). It is bumped on any change to `SyncRequest`, `SyncResponse`, `Mutation` or `WsMessage`. The server announces its version in three places, and the client sends its own in two:
+
+| Where | Direction | Field |
+|-------|-----------|-------|
+| [`GET /api/versions`](#versions) | server → client | `protocol` (plus the informational `server` crate version) |
+| [`POST /api/sync`](#sync-mutations) | client → server | `SyncRequest.protocol` (optional; absent = `0`) |
+| [`POST /api/sync`](#sync-mutations) | server → client | `SyncResponse.protocol` |
+| WebSocket [`Auth`](#auth-client--server) | client → server | `protocol` (optional; absent = `0`) |
+| WebSocket [`AuthAck`](#authack-server--client) | server → client | `protocol` |
+
+`shared::check_protocol(client, server)` classifies a pair as `Compatible`, `ClientOutdated` (client < server) or `ServerOutdated` (client > server). The server serves an outdated client normally; a client newer than the server gets `400 PROTOCOL_UNSUPPORTED` from `/api/sync` (nothing is applied). The WebSocket handshake never rejects on version: a mismatch is logged (`WS client protocol differs`) and the `AuthAck` is sent anyway. Like Matrix's `GET /_matrix/client/versions`, `/api/versions` lets a client discover what it is talking to before it commits to a protocol.
+
+#### Rolling upgrades
+
+Frontend and backend can be deployed in either order, because each side tolerates the other being behind:
+
+- **Server is newer** (the client sees a `protocol` greater than its own in a sync response or an `AuthAck`; `ItemStore::observe_server_protocol`): the cached WebAssembly build is stale. The client refreshes its service worker (`refresh_service_worker`), records the attempt in `sessionStorage` (`protocol_reload_attempted`) and reloads the page **once**. If, after the reload, the server is still newer, it does not loop: it leaves a persistent update banner (`UpdateBanner`, "A newer version of Grab Anything is available. Reload to keep syncing.") with a manual Reload button, while continuing to work locally.
+- **Client is newer** (`/api/sync` answers `400 PROTOCOL_UNSUPPORTED`): the frontend maps this to `SyncError::ServerOutdated`, which is **retriable**. Pending mutations stay queued and the periodic sync keeps retrying until the server has been updated; the user sees "The server is being updated; changes will sync shortly."
+
 ---
 
 ## REST API Endpoints
@@ -77,6 +98,22 @@ GET /health
 ```
 
 Returns `"OK"` if server is running. No authentication.
+
+### Versions
+
+```http
+GET /api/versions
+```
+
+**Response:**
+```json
+{
+  "protocol": 1,
+  "server": "0.1.0"
+}
+```
+
+`protocol` is the wire-protocol version the server speaks (`shared::PROTOCOL_VERSION`); `server` is the backend crate's Cargo version (`CARGO_PKG_VERSION`) and is informational only. The same `protocol` value is returned in every `POST /api/sync` response and in the WebSocket `AuthAck`. No authentication. See [Protocol Versioning](#protocol-versioning).
 
 ---
 
@@ -193,13 +230,14 @@ Content-Type: application/json
     }
   ],
   "since": 41,
-  "device_id": "frontend-abc123"
+  "device_id": "frontend-abc123",
+  "protocol": 1
 }
 ```
 
-Request body is `shared::SyncRequest { mutations, since: Option<i64>, device_id: Option<String> }`. `since` is the `cursor` from the previous response for this list; `null` (or absent) asks for a snapshot.
+Request body is `shared::SyncRequest { mutations, since: Option<i64>, device_id: Option<String>, protocol: u32 }`. `since` is the `cursor` from the previous response for this list; `null` (or absent) asks for a snapshot. `protocol` is the client's `shared::PROTOCOL_VERSION`; it is optional and clients from before versioning, which omit it, are treated as `0`.
 
-**Response** (`shared::SyncResponse { mutations, cursor, snapshot, reset }`) — incremental case, continuing the example above (the two pushed mutations became `list_seq` 42 and 43; another device's `ItemSetComplete` became 44):
+**Response** (`shared::SyncResponse { mutations, cursor, snapshot, reset, protocol }`) — incremental case, continuing the example above (the two pushed mutations became `list_seq` 42 and 43; another device's `ItemSetComplete` became 44):
 ```json
 {
   "mutations": [
@@ -232,7 +270,8 @@ Request body is `shared::SyncRequest { mutations, since: Option<i64>, device_id:
   ],
   "cursor": 44,
   "snapshot": null,
-  "reset": false
+  "reset": false,
+  "protocol": 1
 }
 ```
 
@@ -261,11 +300,14 @@ Snapshot case (`since` was `null`, or below the list's compaction floor — then
       }
     ]
   },
-  "reset": false
+  "reset": false,
+  "protocol": 1
 }
 ```
 
 **Requires a `write` token, even for a pull-only sync with `"mutations": []`.** A `read` token gets `403 INSUFFICIENT_PERMISSION`.
+
+**Protocol check.** After the token check and before any mutation is examined, the server compares the request's `protocol` with its own `PROTOCOL_VERSION` (`check_protocol`). A client whose `protocol` is **greater** than the server's gets `400 PROTOCOL_UNSUPPORTED` (`client protocol 2 is newer than server protocol 1`) and nothing is applied; the frontend treats this as retriable (`SyncError::ServerOutdated`) and waits for the server to be updated. A client whose `protocol` is lower (including `0`) is served normally. The response always carries the server's `protocol`, which is how an outdated client learns it must update — see [Rolling upgrades](#rolling-upgrades).
 
 **Deleted lists.** If the token's list has a deletion tombstone, every sync for it — push or pull, with or without mutations — is `410 LIST_DELETED` (the token itself is still on file; see [Authentication](#authentication)). The client should drop the local list: the frontend maps `410` / `LIST_DELETED` to `SyncError::ListDeleted` and calls `forget_list`, discarding the list, its items, its pending mutations and its cursor. A `403` (`TOKEN_REVOKED`, `TOKEN_UNKNOWN`, `TOKEN_EXPIRED`) instead marks the list revoked and keeps it locally, read-only.
 
@@ -432,17 +474,17 @@ Real-time bidirectional mutation sync, scoped to the lists the client can prove 
 The HTTP upgrade carries no credentials. Authentication happens **in-band** immediately after the upgrade (unless `BOOTSTRAP_AUTH=off`, in which case the handshake is skipped and the client receives every broadcast):
 
 1. Client connects. The server starts a **5-second** auth timer.
-2. Client sends a text frame with one or more raw (un-hashed) capability tokens:
+2. Client sends a text frame with one or more raw (un-hashed) capability tokens and its `PROTOCOL_VERSION`:
    ```json
-   {"type": "Auth", "tokens": ["Zm9vYmFyYmF6cXV4MTIzNDU2", "..."]}
+   {"type": "Auth", "tokens": ["Zm9vYmFyYmF6cXV4MTIzNDU2", "..."], "protocol": 1}
    ```
-   Any other frames received during the window are ignored.
+   `protocol` is optional; a client from before versioning omits it and is treated as `0`. Any other frames received during the window are ignored.
 3. Server verifies each token. Invalid, expired, or revoked tokens are skipped (logged server-side); the `list_id` of each valid token is added to the connection's subscription set.
 4. Server replies:
    ```json
-   {"type": "AuthAck", "subscribed_lists": ["660e8400-e29b-41d4-a716-446655440000"]}
+   {"type": "AuthAck", "subscribed_lists": ["660e8400-e29b-41d4-a716-446655440000"], "protocol": 1}
    ```
-   `subscribed_lists` may be empty if no token verified; the connection stays open but receives and accepts nothing.
+   `subscribed_lists` may be empty if no token verified; the connection stays open but receives and accepts nothing. `protocol` is the server's `PROTOCOL_VERSION`. If it differs from the client's the server logs a warning (`WS client protocol differs`) but still acks; the WebSocket never rejects on version. The client compares `AuthAck.protocol` with its own and, when the server is newer, updates itself (see [Rolling upgrades](#rolling-upgrades)).
 5. If no `Auth` frame arrives within 5 s, or the client closes first, the server closes the socket.
 
 After the handshake the server **only forwards `Mutated` broadcasts** whose `list_id` is in the subscription set, and **only accepts inbound `Mutate` frames** whose mutation `list_id()` is in the set. Mutations for other lists are dropped with a server-side warning; no error frame is sent. Mutations that fail `Mutation::validate` (text too long, control characters, invalid order key) and applying failures (e.g. tombstoned list) are likewise logged, not reported. Both `read` and `write` tokens subscribe to broadcasts; the WebSocket path does not currently distinguish read from write for inbound mutations.
@@ -453,13 +495,15 @@ All WebSocket messages are **internally tagged** with a `type` property (`#[serd
 
 #### Auth (client → server)
 ```json
-{"type": "Auth", "tokens": ["<raw token>", "<raw token>"]}
+{"type": "Auth", "tokens": ["<raw token>", "<raw token>"], "protocol": 1}
 ```
+`protocol` (u32) is the client's `shared::PROTOCOL_VERSION`; optional, `0` when absent.
 
 #### AuthAck (server → client)
 ```json
-{"type": "AuthAck", "subscribed_lists": ["<list uuid>", "<list uuid>"]}
+{"type": "AuthAck", "subscribed_lists": ["<list uuid>", "<list uuid>"], "protocol": 1}
 ```
+`protocol` (u32) is the server's `shared::PROTOCOL_VERSION`; always present.
 
 #### Mutate (client → server)
 ```json
@@ -624,6 +668,7 @@ Success is `200` (JSON body) or `204` (no body: item delete, token revoke). Ever
 | `INSUFFICIENT_PERMISSION` | `403` | `read` token on a write operation; or a token for a different list on the token-management endpoints (`POST /api/lists/{list_id}/tokens/authorized`, `GET /api/lists/{list_id}/tokens`, `DELETE /api/lists/{list_id}/tokens/{token_id}`) |
 | `FORBIDDEN` | `403` | Token is valid but the target belongs to another list: an item in another list, or a `/api/sync` mutation whose `list_id` is not the token's |
 | `BAD_REQUEST` | `400` | Invalid text or order key; FK violation or tombstone during `/api/sync`; `POST /api/lists` for a tombstoned list ID; `POST /api/items` with `BOOTSTRAP_AUTH=off`; bootstrap token when tokens already exist; invalid `permission` on the bootstrap token endpoint |
+| `PROTOCOL_UNSUPPORTED` | `400` | `POST /api/sync` with a `protocol` newer than the server's `PROTOCOL_VERSION`; nothing is applied. Retriable: the client waits for the server to be updated (see [Rolling upgrades](#rolling-upgrades)) |
 | `NOT_FOUND` | `404` | Item or list does not exist (`/api/sync` when a snapshot is needed but the un-tombstoned list row is gone); `DELETE /api/lists/{list_id}/tokens/{token_id}` when no token with that id belongs to the list |
 | `DATABASE_ERROR` | `500` | Database error |
 | `INTERNAL_ERROR` | `500` | Other server-side failure, including an invalid `permission` string on `/tokens/authorized` |
@@ -641,7 +686,8 @@ The frontend classifies sync errors for retry logic:
 | `Network` | Yes | Connection refused, DNS failure |
 | `ServerError` | Yes | 500, 502, 503 |
 | `ClientError` (408, 429) | Yes | Timeout, rate limited |
-| `ClientError` (other) | No | 400 Bad Request |
+| `ServerOutdated` | Yes | 400 `errcode: PROTOCOL_UNSUPPORTED`; this client speaks a newer protocol than the server — mutations stay queued until the server is updated |
+| `ClientError` (other) | No | 400 Bad Request (any `errcode` other than `PROTOCOL_UNSUPPORTED`) |
 | `ForeignKeyViolation` | No | Item references nonexistent list |
 | `TokenAuthenticationFailed` | No | 403: `TOKEN_UNKNOWN`, `TOKEN_REVOKED`, `TOKEN_EXPIRED`, `INSUFFICIENT_PERMISSION`, `FORBIDDEN`; the list is kept locally, read-only |
 | `ListDeleted` | No | 410 or `errcode: LIST_DELETED`; the list is dropped locally (`forget_list`) |

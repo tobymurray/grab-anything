@@ -151,6 +151,13 @@ pub enum Mutation {
 - WebSocket frames (`WsMessage::Mutated`) carry the same `seq`; the client advances its
   cursor on `seq == cursor + 1` and treats anything else as a gap that triggers an HTTP
   catch-up round
+- **Protocol version.** `shared::PROTOCOL_VERSION` is sent by the client in `SyncRequest`
+  and `WsMessage::Auth` and returned by the server in `SyncResponse`, `AuthAck` and
+  `GET /api/versions`. Bump it on any wire-shape change. A client that sees a newer
+  server refreshes its service worker and reloads once, then shows the update banner
+  (`ItemStore::observe_server_protocol`, `UpdateBanner`); a server that sees a newer
+  client answers `PROTOCOL_UNSUPPORTED`, which the client treats as retriable. The
+  service worker is cache-first, so without this a deploy would strand every open tab
 - Runs every 5 seconds via periodic task; also fired immediately on WS reconnect,
   on `online` events, and on `ResyncRequired`
 - Also used for initial full sync on startup

@@ -76,7 +76,11 @@ async fn connect_and_auth(
     let (ws, _) = tokio_tungstenite::connect_async(ws_url).await.expect("connect");
     let (mut tx, mut rx) = ws.split();
 
-    let auth_json = serde_json::to_string(&WsMessage::Auth { tokens }).unwrap();
+    let auth_json = serde_json::to_string(&WsMessage::Auth {
+        tokens,
+        protocol: shared::PROTOCOL_VERSION,
+    })
+    .unwrap();
     tx.send(TMsg::Text(auth_json.into())).await.expect("send Auth");
 
     let ack_msg = tokio::time::timeout(Duration::from_millis(500), rx.next())
@@ -88,7 +92,7 @@ async fn connect_and_auth(
     let subscribed = if let TMsg::Text(text) = ack_msg {
         let ack: WsMessage = serde_json::from_str(&text).expect("parse AuthAck");
         match ack {
-            WsMessage::AuthAck { subscribed_lists } => subscribed_lists,
+            WsMessage::AuthAck { subscribed_lists, .. } => subscribed_lists,
             other => panic!("Expected AuthAck, got {other:?}"),
         }
     } else {

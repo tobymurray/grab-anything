@@ -1115,3 +1115,32 @@ input:focus-visible,
 .access-link-text {
     user-select: all;
 }
+
+/* ── Update banner ── */
+.update-banner {
+    display: none;
+    background: #1f2937;
+    color: white;
+    padding: 12px 16px;
+    font-size: 14px;
+    align-items: center;
+    justify-content: center;
+    gap: 12px;
+    position: sticky;
+    top: 0;
+    z-index: 101;
+}
+
+.update-banner.visible {
+    display: flex;
+}
+
+.update-banner-btn {
+    padding: 6px 14px;
+    border: none;
+    border-radius: 4px;
+    background: white;
+    color: #1f2937;
+    font-weight: 600;
+    cursor: pointer;
+}

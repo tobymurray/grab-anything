@@ -560,12 +560,39 @@ pub enum WsMessage {
     /// is authorised to access.  `tokens` are raw (un-hashed) capability tokens.
     Auth {
         tokens: Vec<String>,
+        /// The client's [`PROTOCOL_VERSION`]; absent from clients that predate it.
+        #[serde(default)]
+        protocol: u32,
     },
     /// Server acknowledgement of a successful `Auth` message.
     /// `subscribed_lists` is the subset of lists the server will stream mutations for.
     AuthAck {
         subscribed_lists: Vec<Uuid>,
+        /// The server's [`PROTOCOL_VERSION`].
+        protocol: u32,
     },
+}
+
+/// The wire-protocol version this build speaks. Bump it on any change to the sync or
+/// WebSocket message shapes; clients that see a newer server version reload themselves.
+pub const PROTOCOL_VERSION: u32 = 1;
+
+/// How a client at `client` relates to a server at `server`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProtocolCheck {
+    Compatible,
+    /// The server speaks a newer protocol; the client must update.
+    ClientOutdated,
+    /// The client speaks a newer protocol than the server; wait for the server to update.
+    ServerOutdated,
+}
+
+pub fn check_protocol(client: u32, server: u32) -> ProtocolCheck {
+    match client.cmp(&server) {
+        std::cmp::Ordering::Equal => ProtocolCheck::Compatible,
+        std::cmp::Ordering::Less => ProtocolCheck::ClientOutdated,
+        std::cmp::Ordering::Greater => ProtocolCheck::ServerOutdated,
+    }
 }
 
 /// `POST /api/sync` body: pending mutations plus the list's last seen cursor.
@@ -575,6 +602,9 @@ pub struct SyncRequest {
     /// The `cursor` from the previous response; `None` asks for a snapshot.
     pub since: Option<i64>,
     pub device_id: Option<String>,
+    /// The client's [`PROTOCOL_VERSION`]; absent from clients that predate it.
+    #[serde(default)]
+    pub protocol: u32,
 }
 
 /// The current state of one list.
@@ -593,6 +623,8 @@ pub struct SyncResponse {
     pub cursor: i64,
     pub snapshot: Option<Snapshot>,
     pub reset: bool,
+    /// The server's [`PROTOCOL_VERSION`].
+    pub protocol: u32,
 }
 
 /// Maximum length of a user-supplied text field, in chars.
@@ -2092,6 +2124,7 @@ mod tests {
                 items: vec![item.clone()],
             }),
             reset: true,
+            protocol: PROTOCOL_VERSION,
         };
         let json = serde_json::to_string(&response).unwrap();
         let decoded: SyncResponse = serde_json::from_str(&json).unwrap();
@@ -2102,6 +2135,17 @@ mod tests {
         let request: SyncRequest = serde_json::from_str(r#"{"mutations":[],"since":null}"#).unwrap();
         assert_eq!(request.since, None);
         assert_eq!(request.device_id, None);
+        assert_eq!(request.protocol, 0, "clients from before versioning report protocol 0");
+        assert_eq!(decoded.protocol, PROTOCOL_VERSION);
+        assert_eq!(
+            check_protocol(PROTOCOL_VERSION, PROTOCOL_VERSION),
+            ProtocolCheck::Compatible
+        );
+        assert_eq!(check_protocol(0, PROTOCOL_VERSION), ProtocolCheck::ClientOutdated);
+        assert_eq!(
+            check_protocol(PROTOCOL_VERSION + 1, PROTOCOL_VERSION),
+            ProtocolCheck::ServerOutdated
+        );
     }
 
     #[test]

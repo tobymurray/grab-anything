@@ -10,6 +10,7 @@ use leptos::prelude::*;
 use shared::{Item, List, Mutation};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use uuid::Uuid;
+use wasm_bindgen::JsCast;
 
 /// Centralized store for item management
 /// All mutations go through here - single source of truth
@@ -46,6 +47,11 @@ pub struct ItemStore {
     revoked_lists: StoredValue<HashSet<Uuid>>,
     /// Highest `updated_at` this device has stamped, so stamps never go backwards.
     last_stamp: StoredValue<i64>,
+    /// The server's protocol version when it is newer than this build's; drives the update banner.
+    newer_server_protocol: RwSignal<Option<u32>>,
+    /// Set when a full round was wanted but could not run, or a list failed with a
+    /// retriable error; the next periodic tick then syncs every known list.
+    full_round_owed: StoredValue<bool>,
     storage_ready: StoredValue<bool>,
 }
 
@@ -193,6 +199,8 @@ impl ItemStore {
             unclaimable_lists: StoredValue::new(HashSet::new()),
             revoked_lists: StoredValue::new(HashSet::new()),
             last_stamp: StoredValue::new(0),
+            newer_server_protocol: RwSignal::new(None),
+            full_round_owed: StoredValue::new(false),
             storage_ready: StoredValue::new(false),
         };
 
@@ -206,6 +214,7 @@ impl ItemStore {
 
         // Trigger HTTP sync when server reports broadcast channel overflow
         store.setup_ws_resync_handler();
+        store.setup_server_protocol_watch();
 
         // Start periodic sync every 5 seconds (only if enabled)
         store.start_periodic_sync();
@@ -531,7 +540,18 @@ impl ItemStore {
         }
         if self.sync_in_flight.get_value() {
             log_debug!("⏳ {} sync skipped: a round is already in flight", label);
+            if scope == SyncScope::AllKnownLists {
+                self.full_round_owed.set_value(true);
+            }
             return;
+        }
+        let scope = if self.full_round_owed.get_value() {
+            SyncScope::AllKnownLists
+        } else {
+            scope
+        };
+        if scope == SyncScope::AllKnownLists {
+            self.full_round_owed.set_value(false);
         }
         self.sync_in_flight.set_value(true);
         let store = *self;
@@ -571,6 +591,7 @@ impl ItemStore {
             let since = self.cursors.with_value(|c| c.get(&list_id).copied());
             match self.sync.sync_list(&token, group.clone(), since, &device_id).await {
                 Ok(response) => {
+                    self.observe_server_protocol(response.protocol);
                     if !group.is_empty() {
                         self.remove_from_pending(&group);
                         log_debug!(
@@ -624,6 +645,9 @@ impl ItemStore {
                         self.revoked_lists.update_value(|r| {
                             r.insert(list_id);
                         });
+                    }
+                    if e.is_retriable() {
+                        self.full_round_owed.set_value(true);
                     }
                     if !e.is_retriable() && !group.is_empty() {
                         self.failed_mutations.update(|failed| {
@@ -825,6 +849,50 @@ impl ItemStore {
 
     /// Watch the WebSocket resync signal and fire an HTTP sync whenever the server
     /// reports a broadcast channel overflow (ResyncRequired message).
+    /// Compare the server's protocol with this build's. A newer server means the cached
+    /// client is stale: refresh the service worker and reload once; if the reload did not
+    /// help (still stale), leave the update banner up for a manual reload.
+    fn observe_server_protocol(&self, server: u32) {
+        if shared::check_protocol(shared::PROTOCOL_VERSION, server) != shared::ProtocolCheck::ClientOutdated {
+            return;
+        }
+        if self.newer_server_protocol.get_untracked().is_some() {
+            return;
+        }
+        log_debug!(
+            "⬆️  Server protocol {} is newer than this client's {}",
+            server,
+            shared::PROTOCOL_VERSION
+        );
+        self.newer_server_protocol.set(Some(server));
+        if reload_already_attempted_for(server) {
+            return;
+        }
+        remember_reload_attempt(server);
+        leptos::task::spawn_local(async move {
+            refresh_service_worker().await;
+            gloo_timers::future::TimeoutFuture::new(1_000).await;
+            if let Some(window) = web_sys::window() {
+                let _ = window.location().reload();
+            }
+        });
+    }
+
+    fn setup_server_protocol_watch(&self) {
+        let ws_protocol = self.ws.server_protocol_signal();
+        let store = *self;
+        Effect::new(move || {
+            if let Some(server) = ws_protocol.get() {
+                store.observe_server_protocol(server);
+            }
+        });
+    }
+
+    /// `Some(server_protocol)` while the server speaks a newer protocol than this build.
+    pub fn newer_server_protocol(&self) -> ReadSignal<Option<u32>> {
+        self.newer_server_protocol.read_only()
+    }
+
     fn setup_ws_resync_handler(&self) {
         let resync_signal = self.ws.resync_signal();
         let gap_detected = self.gap_detected;
@@ -1249,6 +1317,38 @@ fn reconnect_ws_when_tokens_change(known_tokens: RwSignal<Vec<String>>, ws: WebS
             ws.request_reconnect();
         }
     });
+}
+
+const RELOAD_ATTEMPT_KEY: &str = "protocol_reload_attempted";
+
+fn reload_already_attempted_for(server: u32) -> bool {
+    web_sys::window()
+        .and_then(|w| w.session_storage().ok().flatten())
+        .and_then(|s| s.get_item(RELOAD_ATTEMPT_KEY).ok().flatten())
+        .is_some_and(|v| v == server.to_string())
+}
+
+fn remember_reload_attempt(server: u32) {
+    if let Some(storage) = web_sys::window().and_then(|w| w.session_storage().ok().flatten()) {
+        let _ = storage.set_item(RELOAD_ATTEMPT_KEY, &server.to_string());
+    }
+}
+
+/// Ask the service worker to check for a new version and give it a moment to install it.
+async fn refresh_service_worker() {
+    let Some(window) = web_sys::window() else {
+        return;
+    };
+    let container = window.navigator().service_worker();
+    let Ok(registration) = wasm_bindgen_futures::JsFuture::from(container.get_registration()).await else {
+        return;
+    };
+    let Ok(registration) = registration.dyn_into::<web_sys::ServiceWorkerRegistration>() else {
+        return;
+    };
+    if let Ok(promise) = registration.update() {
+        let _ = wasm_bindgen_futures::JsFuture::from(promise).await;
+    }
 }
 
 const CURSORS_KEY: &str = "sync_cursors:v1";
