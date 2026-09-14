@@ -112,7 +112,9 @@ pub enum Mutation {
 
 **Key properties:**
 - **Unified system**: Single mutation type for both lists and items
-- **Idempotent**: Safe to apply multiple times
+- **Idempotent**: Safe to apply multiple times. Updates carry `updated_at` and are applied
+  by both client (`item_mutation_wins_lww`) and server (`apply_mutation`'s
+  `WHERE updated_at < ?`) only when strictly newer than the current row
 - **Dependency-aware**: `Mutation::sort_by_dependency()` ensures lists sync before items
 - **Offline-capable**: Queue mutations locally, sync when online
 - **Shared helpers**: `equals_for_dedup()`, `target_id()`, `list_id()`, `mutation_type()` in shared crate
@@ -522,8 +524,9 @@ The `#[wasm_bindgen_test]` tests only compile for the wasm32 target; CI must che
 See [AUDIT.md](./AUDIT.md) for the complete, dated risk assessment and
 [SECURITY.md](./SECURITY.md) for the threat model. Headline open items as of 2026-09-12:
 
-- Conflict resolution is whole-entity last-write-wins on device wall clocks; the server
-  applies updates without its own LWW guard (AUDIT R4, R5)
+- Conflict resolution is whole-entity last-write-wins on device wall clocks (AUDIT R4).
+  Client and server apply the same rule: an update takes effect only if its `updated_at`
+  is strictly newer than the entity's; ties keep what is there
 
 Resolved and no longer issues (kept here so nobody re-fixes them): CORS allowlist is
 enforced; WebSocket reconnect has exponential backoff; HTTP sync fires on WS reconnect;

@@ -151,7 +151,13 @@ impl WebSocketService {
                 }
 
                 log_debug!("🔄 Reconnecting in {}ms...", backoff_ms);
-                gloo_timers::future::TimeoutFuture::new(backoff_ms).await;
+                select! {
+                    _ = gloo_timers::future::TimeoutFuture::new(backoff_ms).fuse() => {}
+                    _ = reconnect_rx.next().fuse() => {
+                        log_debug!("🔄 Reconnect requested during backoff; connecting now");
+                        backoff_ms = 1_000;
+                    }
+                }
 
                 if !succeeded {
                     // Double the backoff for the next failure, cap at 30s

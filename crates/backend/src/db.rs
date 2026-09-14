@@ -519,6 +519,9 @@ impl Database {
 
     /// Apply a unified mutation with proper logging, cascade deletes, and tombstone checking
     /// Applies `mutation` and appends it to the log; returns its per-list sequence number.
+    /// Updates only take effect when their `updated_at` is newer than the row's (last write
+    /// wins, ties keep the row), matching the client-side rule, so a late-arriving stale
+    /// update can never regress the state that snapshots are built from.
     pub async fn apply_mutation(
         &self,
         mutation: &Mutation,
@@ -556,12 +559,13 @@ impl Database {
                     r#"
                     UPDATE lists
                     SET name = ?, updated_at = ?
-                    WHERE id = ?
+                    WHERE id = ? AND updated_at < ?
                     "#,
                 )
                 .bind(name)
                 .bind(updated_at)
                 .bind(id.to_string())
+                .bind(updated_at)
                 .execute(&mut *tx)
                 .await?;
             }
@@ -575,12 +579,13 @@ impl Database {
                     r#"
                     UPDATE lists
                     SET position = ?, updated_at = ?
-                    WHERE id = ?
+                    WHERE id = ? AND updated_at < ?
                     "#,
                 )
                 .bind(position)
                 .bind(updated_at)
                 .bind(id.to_string())
+                .bind(updated_at)
                 .execute(&mut *tx)
                 .await?;
             }
@@ -677,12 +682,13 @@ impl Database {
                     r#"
                     UPDATE items
                     SET title = ?, updated_at = ?
-                    WHERE id = ?
+                    WHERE id = ? AND updated_at < ?
                     "#,
                 )
                 .bind(title)
                 .bind(updated_at)
                 .bind(id.to_string())
+                .bind(updated_at)
                 .execute(&mut *tx)
                 .await?;
             }
@@ -697,12 +703,13 @@ impl Database {
                     r#"
                     UPDATE items
                     SET completed = ?, updated_at = ?
-                    WHERE id = ?
+                    WHERE id = ? AND updated_at < ?
                     "#,
                 )
                 .bind(*completed as i64)
                 .bind(updated_at)
                 .bind(id.to_string())
+                .bind(updated_at)
                 .execute(&mut *tx)
                 .await?;
             }
@@ -717,12 +724,13 @@ impl Database {
                     r#"
                     UPDATE items
                     SET position = ?, updated_at = ?
-                    WHERE id = ?
+                    WHERE id = ? AND updated_at < ?
                     "#,
                 )
                 .bind(position)
                 .bind(updated_at)
                 .bind(id.to_string())
+                .bind(updated_at)
                 .execute(&mut *tx)
                 .await?;
             }

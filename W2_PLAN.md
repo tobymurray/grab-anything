@@ -7,8 +7,8 @@ wire format directly (server per-list sequence numbers in `SyncRequest.since`,
 took the "proper" fix (B2, string order keys) instead of B1, and the IndexedDB schema was
 bumped to v6. The Matrix-style cursor model that motivated this is described in the
 discussion that approved it; the mechanics are documented in CLAUDE.md ("Sync Strategy",
-"Position-Based Ordering") and API.md. Item §3.1 (server-side LWW guard) was **not**
-implemented: it is a conflict-resolution change and still needs an explicit decision.
+"Position-Based Ordering") and API.md. Item §3.1 (server-side LWW guard) was implemented
+after its own approval later the same day.
 The original plan follows unchanged, dated 2026-09-12.
 
 This covers the three items in the modernisation brief's W2: the unbounded mutation log

@@ -363,3 +363,192 @@ async fn numeric_positions_in_an_old_database_become_ordered_keys() {
         &converted.get_list(list_id).await.unwrap().unwrap().position
     ));
 }
+
+#[tokio::test]
+async fn server_applies_an_update_only_when_it_is_newer_than_the_row() {
+    let (_, state) = build_app().await;
+    let db = &state.db;
+    let list_id = Uuid::new_v4();
+    db.apply_mutation(&Mutation::ListAdd(list(list_id)), 1, "d", 0)
+        .await
+        .unwrap();
+    let milk = item(list_id, "Milk", "a0", 100);
+    db.apply_mutation(&Mutation::ItemAdd(milk.clone()), 1, "d", 0)
+        .await
+        .unwrap();
+
+    let rename = |title: &str, updated_at: i64| Mutation::ItemUpdateTitle {
+        id: milk.id,
+        list_id,
+        title: title.to_string(),
+        updated_at,
+    };
+    db.apply_mutation(&rename("Oat milk", 300), 2, "fast-device", 0)
+        .await
+        .unwrap();
+    let stale_seq = db
+        .apply_mutation(&rename("Soy milk", 200), 3, "slow-device", 0)
+        .await
+        .unwrap();
+    assert_eq!(stale_seq, 4, "the stale update is still logged so peers converge on it");
+    let tie_seq = db
+        .apply_mutation(&rename("Tie", 300), 4, "other-device", 0)
+        .await
+        .unwrap();
+    assert_eq!(tie_seq, 5);
+
+    let row = db.get_item(milk.id).await.unwrap().unwrap();
+    assert_eq!(row.title, "Oat milk", "older and equal timestamps must not overwrite");
+    assert_eq!(row.updated_at, 300);
+
+    db.apply_mutation(&rename("Almond milk", 301), 5, "d", 0).await.unwrap();
+    assert_eq!(db.get_item(milk.id).await.unwrap().unwrap().title, "Almond milk");
+
+    db.apply_mutation(
+        &Mutation::ItemSetComplete {
+            id: milk.id,
+            list_id,
+            completed: true,
+            updated_at: 250,
+        },
+        6,
+        "slow-device",
+        0,
+    )
+    .await
+    .unwrap();
+    assert!(
+        !db.get_item(milk.id).await.unwrap().unwrap().completed,
+        "stale completion ignored"
+    );
+    db.apply_mutation(
+        &Mutation::ItemUpdatePosition {
+            id: milk.id,
+            list_id,
+            position: "a1".to_string(),
+            updated_at: 250,
+        },
+        7,
+        "slow-device",
+        0,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        db.get_item(milk.id).await.unwrap().unwrap().position,
+        "a0",
+        "stale move ignored"
+    );
+
+    db.apply_mutation(
+        &Mutation::ListUpdateName {
+            id: list_id,
+            name: "Renamed".to_string(),
+            updated_at: 50,
+        },
+        8,
+        "d",
+        0,
+    )
+    .await
+    .unwrap();
+    db.apply_mutation(
+        &Mutation::ListUpdateName {
+            id: list_id,
+            name: "Stale".to_string(),
+            updated_at: 20,
+        },
+        9,
+        "d",
+        0,
+    )
+    .await
+    .unwrap();
+    assert_eq!(db.get_list(list_id).await.unwrap().unwrap().name, "Renamed");
+
+    let snapshot = db.snapshot(list_id).await.unwrap().unwrap().0;
+    assert_eq!(
+        snapshot.items[0].title, "Almond milk",
+        "snapshots see the LWW-protected state"
+    );
+}
+
+#[tokio::test]
+async fn replaying_the_log_with_the_client_rule_matches_the_server_state() {
+    let (_, state) = build_app().await;
+    let db = &state.db;
+    let list_id = Uuid::new_v4();
+    db.apply_mutation(&Mutation::ListAdd(list(list_id)), 1, "d", 0)
+        .await
+        .unwrap();
+    let a = item(list_id, "a", "a0", 10);
+    let b = item(list_id, "b", "a1", 10);
+    db.apply_mutation(&Mutation::ItemAdd(a.clone()), 1, "d", 0)
+        .await
+        .unwrap();
+    db.apply_mutation(&Mutation::ItemAdd(b.clone()), 1, "d", 0)
+        .await
+        .unwrap();
+    let ops = [
+        Mutation::ItemUpdateTitle {
+            id: a.id,
+            list_id,
+            title: "a3".into(),
+            updated_at: 30,
+        },
+        Mutation::ItemUpdateTitle {
+            id: a.id,
+            list_id,
+            title: "a1".into(),
+            updated_at: 11,
+        },
+        Mutation::ItemSetComplete {
+            id: b.id,
+            list_id,
+            completed: true,
+            updated_at: 40,
+        },
+        Mutation::ItemSetComplete {
+            id: b.id,
+            list_id,
+            completed: false,
+            updated_at: 35,
+        },
+        Mutation::ItemUpdatePosition {
+            id: b.id,
+            list_id,
+            position: "Zz".into(),
+            updated_at: 50,
+        },
+        Mutation::ItemUpdatePosition {
+            id: b.id,
+            list_id,
+            position: "a2".into(),
+            updated_at: 45,
+        },
+        Mutation::ItemUpdateTitle {
+            id: a.id,
+            list_id,
+            title: "a2".into(),
+            updated_at: 20,
+        },
+    ];
+    for (i, op) in ops.iter().enumerate() {
+        db.apply_mutation(op, 100 + i as i64, "d", 0).await.unwrap();
+    }
+
+    let mut replayed: Vec<Item> = Vec::new();
+    for (m, _) in db.mutations_after(list_id, 0).await.unwrap() {
+        let local = replayed.iter().find(|i| i.id == m.target_id()).map(|i| i.updated_at);
+        if shared::item_mutation_wins_lww(&m, local) {
+            m.apply_to_items(&mut replayed);
+        }
+    }
+    let server = db.snapshot(list_id).await.unwrap().unwrap().0.items;
+    assert_eq!(replayed, server);
+    assert_eq!(
+        server.iter().map(|i| i.title.as_str()).collect::<Vec<_>>(),
+        vec!["b", "a3"]
+    );
+    assert!(server[0].completed);
+}

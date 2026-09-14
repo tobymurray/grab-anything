@@ -5,7 +5,9 @@ info:
   description: |
     Local-first, real-time sync API for managing lists and items. State changes are
     expressed as an operation-based, idempotent mutation log; concurrent edits to the
-    same field are resolved last-write-wins on the mutation's `updated_at` timestamp.
+    same field are resolved last-write-wins on the mutation's `updated_at` timestamp; the
+    server applies an update only when it is strictly newer than the stored row, exactly as
+    clients do, so stale updates are logged but never regress state.
     This is not a CRDT.
 
     ## Features

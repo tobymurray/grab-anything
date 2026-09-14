@@ -511,7 +511,7 @@ Every item mutation carries `list_id` so the server can authorize and route it w
 | `ItemUpdatePosition` | `{ id, list_id, position, updated_at }` |
 | `ItemDelete` | `{ id, list_id }` |
 
-All update mutations carry an `updated_at` timestamp (milliseconds since Unix epoch) used for Last-Write-Wins conflict resolution. `Mutation::list_id()` returns the list's own `id` for list mutations and `list_id` for item mutations.
+All update mutations carry an `updated_at` timestamp (milliseconds since Unix epoch) used for Last-Write-Wins conflict resolution. The server and the client apply the same rule: an update takes effect only if its `updated_at` is strictly newer than the entity's current one (ties keep the current value). A stale update is still logged and broadcast so every peer resolves it the same way, but it never changes the state a snapshot is built from. `Mutation::list_id()` returns the list's own `id` for list mutations and `list_id` for item mutations.
 
 ### Dependency Ordering
 

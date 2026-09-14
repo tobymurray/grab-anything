@@ -86,7 +86,7 @@ export const test = base.extend<{
             const { backendPid } = JSON.parse(fs.readFileSync(pidsFile, "utf8"));
             if (backendPid) try { process.kill(backendPid, "SIGTERM"); } catch {}
           }
-          await new Promise((r) => setTimeout(r, 800));
+          await waitForPortClosed(state.backendPort, 5_000);
           stopped = true;
         },
         start: startBackend,
@@ -237,6 +237,19 @@ export async function apiCreateListWithToken(
 }
 
 // ── Internal ──────────────────────────────────────────────────────────────────
+
+async function waitForPortClosed(port: number, timeoutMs: number): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const open = await new Promise<boolean>((resolve) => {
+      const req = http.get(`http://localhost:${port}/health`, () => resolve(true));
+      req.on("error", () => resolve(false));
+      req.setTimeout(300, () => { req.destroy(); resolve(false); });
+    });
+    if (!open) return;
+    await new Promise((r) => setTimeout(r, 100));
+  }
+}
 
 function waitForHttp(url: string, timeoutMs: number): Promise<void> {
   const deadline = Date.now() + timeoutMs;

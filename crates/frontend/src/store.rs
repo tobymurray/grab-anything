@@ -500,7 +500,8 @@ impl ItemStore {
         let online_callback = Closure::<dyn FnMut(web_sys::Event)>::new(move |_event: web_sys::Event| {
             log_debug!("🌐 Network: ONLINE - triggering immediate sync");
             network_signal.set(true);
-            store_for_online.run_sync("network-online", SyncScope::PendingOnly);
+            store_for_online.ws.request_reconnect();
+            store_for_online.run_sync("network-online", SyncScope::AllKnownLists);
         });
 
         let _ = window.add_event_listener_with_callback("online", online_callback.as_ref().unchecked_ref());
