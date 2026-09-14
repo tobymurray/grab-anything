@@ -25,6 +25,12 @@ info:
     fallback, as the `?token=<token>` query parameter. A token grants `read` or `write`
     access to exactly one list.
 
+    Holding a **write** token for a list also lets you manage that list's access: list
+    every token minted for it (`GET /api/lists/{list_id}/tokens`, metadata only, never the
+    tokens themselves) and revoke any of them by id
+    (`DELETE /api/lists/{list_id}/tokens/{token_id}`), including the one you are presenting.
+    A token can also revoke itself with `DELETE /api/tokens/revoke`.
+
     Tokens outlive their list: deleting a list leaves its tokens in place and records a
     deletion tombstone. A valid token whose list carries a tombstone is answered with
     HTTP 410 `LIST_DELETED` on every endpoint, so a client that was offline while the list
@@ -42,11 +48,14 @@ info:
     - `TOKEN_EXPIRED` (403): the token's `expires_at` has passed
     - `LIST_DELETED` (410): the token is valid but its list has been deleted
     - `INSUFFICIENT_PERMISSION` (403): a `read` token on a write operation, or a token for
-      a different list on `POST /api/lists/{list_id}/tokens/authorized`
+      a different list on the token-management endpoints (`POST
+      /api/lists/{list_id}/tokens/authorized`, `GET /api/lists/{list_id}/tokens`,
+      `DELETE /api/lists/{list_id}/tokens/{token_id}`)
     - `FORBIDDEN` (403): the token is valid but the target belongs to another list (an item
       in another list, a sync mutation whose `list_id` is not the token's)
     - `BAD_REQUEST` (400): validation failure, tombstoned list ID, mutation failed to apply
-    - `NOT_FOUND` (404): item or list does not exist
+    - `NOT_FOUND` (404): item or list does not exist; or no token with the given id
+      belongs to the list on `DELETE /api/lists/{list_id}/tokens/{token_id}`
     - `DATABASE_ERROR` (500): database failure
     - `INTERNAL_ERROR` (500): other server-side failure (e.g. an invalid `permission`
       string on `/tokens/authorized`)
@@ -607,6 +616,69 @@ paths:
           $ref: '#/components/responses/DatabaseError'
 
   /api/lists/{list_id}/tokens:
+    get:
+      summary: List a list's capability tokens
+      description: |
+        Returns every capability token ever minted for the list, **metadata only**: the
+        raw token and its hash are never returned. Revoked and expired tokens are included
+        (see `revoked_at` / `expires_at`); rows are ordered newest first. `is_current` is
+        `true` on the row that corresponds to the token making this request, so a client
+        can tell its own token apart from the others.
+
+        Requires a **write** token **for this same list**, passed as `Authorization: Bearer`
+        or `?token=`. A `read` token, or a write token for a different list, yields 403
+        `INSUFFICIENT_PERMISSION`. An invalid token yields 403 `TOKEN_UNKNOWN` /
+        `TOKEN_REVOKED` / `TOKEN_EXPIRED`; a token whose list has been deleted yields 410
+        `LIST_DELETED`.
+
+        The frontend uses this for the "Access" panel in the list view.
+      tags:
+        - tokens
+      parameters:
+        - name: list_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+          description: List UUID (must match the presented token's list)
+      responses:
+        '200':
+          description: Token metadata for the list, newest first
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/TokenSummary'
+              example:
+                - id: 7
+                  permission: read
+                  created_at: 1703088000000
+                  expires_at: null
+                  revoked_at: null
+                  created_by_device_id: phone-9f2a
+                  is_current: false
+                - id: 3
+                  permission: write
+                  created_at: 1703001600000
+                  expires_at: null
+                  revoked_at: null
+                  created_by_device_id: frontend-abc123
+                  is_current: true
+                - id: 2
+                  permission: read
+                  created_at: 1702999000000
+                  expires_at: null
+                  revoked_at: 1703050000000
+                  created_by_device_id: null
+                  is_current: false
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '410':
+          $ref: '#/components/responses/Gone'
+        '500':
+          $ref: '#/components/responses/DatabaseError'
     post:
       summary: Create a capability token (bootstrap)
       description: |
@@ -658,6 +730,61 @@ paths:
                     error: "Invalid permission"
         '404':
           $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/DatabaseError'
+
+  /api/lists/{list_id}/tokens/{token_id}:
+    delete:
+      summary: Revoke one of a list's capability tokens by id
+      description: |
+        Revokes the token with id `token_id` (as reported by
+        `GET /api/lists/{list_id}/tokens`). Revocation is immediate and permanent: the
+        next request made with that token is answered 403 `TOKEN_REVOKED`, and a client
+        holding it should keep its local copy of the list read-only.
+
+        Requires a **write** token **for this same list**, passed as `Authorization: Bearer`
+        or `?token=`. A `read` token, or a write token for a different list, yields 403
+        `INSUFFICIENT_PERMISSION`. An invalid token yields 403 `TOKEN_UNKNOWN` /
+        `TOKEN_REVOKED` / `TOKEN_EXPIRED`; a token whose list has been deleted yields 410
+        `LIST_DELETED`.
+
+        Returns 204 on success and **also 204 if the token was already revoked**
+        (idempotent). Returns 404 `NOT_FOUND` if no token with that id belongs to the list
+        (including ids of tokens that belong to other lists). Revoking the token you are
+        presenting is allowed; the frontend then treats the list as revoked locally.
+      tags:
+        - tokens
+      parameters:
+        - name: list_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+          description: List UUID (must match the presented token's list)
+        - name: token_id
+          in: path
+          required: true
+          schema:
+            type: integer
+            format: int64
+          description: Token id from `GET /api/lists/{list_id}/tokens`
+      responses:
+        '204':
+          description: Token revoked (or was already revoked)
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          description: "No token with this id belongs to the list (`errcode: NOT_FOUND`)"
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+              example:
+                errcode: NOT_FOUND
+                error: Not found
+        '410':
+          $ref: '#/components/responses/Gone'
         '500':
           $ref: '#/components/responses/DatabaseError'
 
@@ -724,6 +851,9 @@ paths:
         valid **write** token; a read-only token cannot be revoked through this endpoint
         and yields 403 `INSUFFICIENT_PERMISSION`. A token whose list has been deleted yields
         410 `LIST_DELETED`. Revocation is immediate and permanent.
+
+        To revoke a token you do **not** hold (for example a shared read link), use
+        `DELETE /api/lists/{list_id}/tokens/{token_id}` with a write token for the list.
       tags:
         - tokens
       security: []
@@ -1734,6 +1864,52 @@ components:
           format: int64
           nullable: true
 
+    TokenSummary:
+      type: object
+      description: |
+        One row of `GET /api/lists/{list_id}/tokens`: metadata about a capability token of
+        the list. Never contains the raw token or its hash.
+      required:
+        - id
+        - permission
+        - created_at
+        - is_current
+      properties:
+        id:
+          type: integer
+          format: int64
+          description: Server-assigned token id; the `token_id` for `DELETE /api/lists/{list_id}/tokens/{token_id}`
+          example: 3
+        permission:
+          type: string
+          enum: [read, write]
+        created_at:
+          type: integer
+          format: int64
+          description: Creation timestamp (milliseconds since Unix epoch)
+          example: 1703001600000
+        expires_at:
+          type: integer
+          format: int64
+          nullable: true
+          description: Expiry timestamp (milliseconds since Unix epoch; null = never expires)
+          example: null
+        revoked_at:
+          type: integer
+          format: int64
+          nullable: true
+          description: When the token was revoked (milliseconds since Unix epoch); null while it is live
+          example: null
+        created_by_device_id:
+          type: string
+          nullable: true
+          description: The `device_id` supplied when the token was minted, if any
+          example: frontend-abc123
+        is_current:
+          type: boolean
+          description: True on the row that corresponds to the token making the request
+          example: true
+
     ErrorBody:
       type: object
       description: |
@@ -1752,10 +1928,12 @@ components:
             - `TOKEN_EXPIRED` (403): the token's `expires_at` has passed
             - `LIST_DELETED` (410): the token is valid but its list has been deleted
             - `INSUFFICIENT_PERMISSION` (403): `read` token on a write operation, or a token
-              for a different list on `/tokens/authorized`
+              for a different list on the token-management endpoints (`/tokens/authorized`,
+              `GET /tokens`, `DELETE /tokens/{token_id}`)
             - `FORBIDDEN` (403): the target (item, sync mutation) belongs to another list
             - `BAD_REQUEST` (400): validation failure, tombstoned list ID, mutation failed to apply
-            - `NOT_FOUND` (404): item or list does not exist
+            - `NOT_FOUND` (404): item or list does not exist; no token with the given id
+              belongs to the list
             - `DATABASE_ERROR` (500): database failure
             - `INTERNAL_ERROR` (500): other server-side failure
           enum:
@@ -1792,8 +1970,8 @@ components:
         The capability token is missing or unknown (`TOKEN_UNKNOWN`), revoked
         (`TOKEN_REVOKED`) or expired (`TOKEN_EXPIRED`); or it lacks the required permission
         (`INSUFFICIENT_PERMISSION`: a `read` token on a write operation, or a token for a
-        different list on `/tokens/authorized`); or it is valid but the target belongs to
-        another list (`FORBIDDEN`).
+        different list on the token-management endpoints); or it is valid but the target
+        belongs to another list (`FORBIDDEN`).
       content:
         application/json:
           schema:

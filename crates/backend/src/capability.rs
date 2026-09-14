@@ -256,6 +256,30 @@ pub async fn create_bootstrap_token_if_none(
     Ok((result.rows_affected() > 0).then_some(token))
 }
 
+/// Revokes token `token_id` of `list_id`; `Ok(false)` if no such live token exists for that list.
+pub async fn revoke_token_by_id(pool: &SqlitePool, list_id: Uuid, token_id: i64) -> Result<bool> {
+    let now = chrono::Utc::now().timestamp_millis();
+    let result = sqlx::query(
+        r#"
+        UPDATE share_tokens
+        SET revoked_at = ?
+        WHERE id = ? AND list_id = ? AND revoked_at IS NULL
+        "#,
+    )
+    .bind(now)
+    .bind(token_id)
+    .bind(list_id.to_string())
+    .execute(pool)
+    .await
+    .context("Failed to revoke token")?;
+    Ok(result.rows_affected() > 0)
+}
+
+/// Whether `token` is the raw token behind `record`.
+pub fn token_matches(record: &TokenRecord, token: &str) -> bool {
+    record.token_hash == hash_token(token)
+}
+
 /// Returns true if the token was revoked, false if it did not exist.
 pub async fn revoke_token(pool: &SqlitePool, token: &str) -> Result<bool> {
     let token_hash = hash_token(token);

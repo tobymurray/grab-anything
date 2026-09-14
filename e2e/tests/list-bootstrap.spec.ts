@@ -146,4 +146,33 @@ test.describe("List bootstrap under enforced auth", () => {
     await expect(page.locator(".list-card", { hasText: name })).toHaveCount(0, { timeout: 20_000 });
     expect(await getTokenForList(page, listId)).toBeNull();
   });
+
+  test("the access panel lists tokens and revokes a shared one", async ({ page }) => {
+    const listId = await navigateToList(page, `Access-${Date.now()}`);
+    const ownerToken = await waitForToken(page, listId);
+    const minted = await fetch(backendUrl(`lists/${listId}/tokens/authorized`), {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${ownerToken}` },
+      body: JSON.stringify({ permission: "read", expires_at: null }),
+    });
+    expect(minted.status).toBe(200);
+    const { token: sharedToken } = (await minted.json()) as { token: string };
+    expect((await fetch(backendUrl("items"), { headers: { Authorization: `Bearer ${sharedToken}` } })).status).toBe(200);
+
+    await page.locator("button.access-toggle").click();
+    await expect(page.locator("button.access-toggle")).toHaveAttribute("aria-expanded", "true");
+    const rows = page.locator(".access-row");
+    await expect(rows).toHaveCount(2, { timeout: 15_000 });
+    await expect(page.locator(".access-row", { hasText: "this device" })).toHaveCount(1);
+
+    const sharedRow = page.locator(".access-row", { hasText: "shared link" });
+    await sharedRow.locator("button.access-revoke").click();
+    await expect(sharedRow).toHaveClass(/revoked/, { timeout: 15_000 });
+    await expect(page.locator(".reorder-live")).toContainText("Revoked read access for shared link");
+
+    const afterwards = await fetch(backendUrl("items"), { headers: { Authorization: `Bearer ${sharedToken}` } });
+    expect(afterwards.status).toBe(403);
+    expect(((await afterwards.json()) as { errcode: string }).errcode).toBe("TOKEN_REVOKED");
+    expect((await fetch(backendUrl("items"), { headers: { Authorization: `Bearer ${ownerToken}` } })).status).toBe(200);
+  });
 });

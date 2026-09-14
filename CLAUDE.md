@@ -261,7 +261,10 @@ queued, mirroring the server's rules.
   and filters broadcasts per list in both directions (`tests/ws_auth_test.rs`)
 - Bootstrap: `POST /api/lists` needs no token; `POST /api/lists/{id}/tokens` mints the
   first token for a list with no auth **only while the list has zero tokens**. After that,
-  `POST /api/lists/{id}/tokens/authorized?token=<write token>` is required
+  `POST /api/lists/{id}/tokens/authorized` (write token) is required
+- Management: `GET /api/lists/{id}/tokens` lists a list's tokens (metadata, `is_current`)
+  and `DELETE /api/lists/{id}/tokens/{token_id}` revokes one; both need a write token for
+  that list. The list view's "Access" button (`access_panel.rs`) is the UI for it
 - `auth_required` defaults to **true** (`config.rs`). `BOOTSTRAP_AUTH=off` bypasses all
   checks and logs a warning. Note that `deploy.sh` writes `BOOTSTRAP_AUTH=off` on a fresh
   deploy and preserves whatever is on the server on redeploy

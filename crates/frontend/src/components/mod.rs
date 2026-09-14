@@ -1,3 +1,4 @@
+pub mod access_panel;
 pub mod app;
 pub mod dashboard;
 pub mod error_banner;

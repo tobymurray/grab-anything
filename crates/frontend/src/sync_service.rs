@@ -178,6 +178,18 @@ pub struct TokenResponse {
     pub permission: String,
 }
 
+/// One token of a list as reported by `GET /api/lists/{id}/tokens`; never the token itself.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct TokenSummary {
+    pub id: i64,
+    pub permission: String,
+    pub created_at: i64,
+    pub expires_at: Option<i64>,
+    pub revoked_at: Option<i64>,
+    pub created_by_device_id: Option<String>,
+    pub is_current: bool,
+}
+
 #[derive(Clone, Copy, Default)]
 pub struct SyncService;
 
@@ -264,6 +276,41 @@ impl SyncService {
             .json()
             .await
             .map_err(|e| SyncError::SerializationError(format!("JSON parse error: {:?}", e)))
+    }
+
+    /// Returns every token minted for the list, oldest last.
+    pub async fn list_tokens(&self, list_id: Uuid, token: &str) -> Result<Vec<TokenSummary>, SyncError> {
+        let url = format!("{}/api/lists/{}/tokens", FrontendConfig::get().api_url, list_id);
+        let response = ok_or_error(
+            gloo_net::http::Request::get(&url)
+                .header("Authorization", &format!("Bearer {token}"))
+                .send()
+                .await,
+            "Failed to list tokens",
+        )
+        .await?;
+        response
+            .json()
+            .await
+            .map_err(|e| SyncError::SerializationError(format!("JSON parse error: {:?}", e)))
+    }
+
+    pub async fn revoke_token_by_id(&self, list_id: Uuid, token_id: i64, token: &str) -> Result<(), SyncError> {
+        let url = format!(
+            "{}/api/lists/{}/tokens/{}",
+            FrontendConfig::get().api_url,
+            list_id,
+            token_id
+        );
+        ok_or_error(
+            gloo_net::http::Request::delete(&url)
+                .header("Authorization", &format!("Bearer {token}"))
+                .send()
+                .await,
+            "Failed to revoke token",
+        )
+        .await?;
+        Ok(())
     }
 }
 

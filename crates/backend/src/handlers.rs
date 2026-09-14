@@ -18,12 +18,12 @@ use uuid::Uuid;
 
 use crate::{
     capability::{
-        AuthError, ExtractToken, TokenQuery, create_bootstrap_token_if_none, create_token, error_response, raw_token,
-        require_write, revoke_token, verify_token,
+        AuthError, ExtractToken, TokenQuery, create_bootstrap_token_if_none, create_token, error_response,
+        list_tokens_for_list, raw_token, require_write, revoke_token, revoke_token_by_id, token_matches, verify_token,
     },
     models::{
         CreateItemRequest, CreateListRequest, CreateTokenRequest, CreateTokenResponse, DbItem, DbList,
-        TokenInfoResponse, UpdateItemRequest,
+        TokenInfoResponse, TokenSummary, UpdateItemRequest,
     },
     state::AppState,
 };
@@ -725,6 +725,57 @@ pub async fn create_list_token_authenticated(
         created_at: shared::current_timestamp_ms(),
         expires_at: req.expires_at,
     }))
+}
+
+/// GET /api/lists/{list_id}/tokens: every token minted for the list, metadata only; needs a write token for it.
+pub async fn list_list_tokens(
+    ExtractToken(token): ExtractToken,
+    State(state): State<AppState>,
+    Path(list_id): Path<Uuid>,
+    headers: HeaderMap,
+    Query(token_query): Query<TokenQuery>,
+) -> Result<Json<Vec<TokenSummary>>, ApiError> {
+    require_write(&token).map_err(ApiError::from)?;
+    if state.auth_required && token.list_id != list_id {
+        return Err(ApiError::Auth(AuthError::InsufficientPermission));
+    }
+    let presented = raw_token(&headers, &token_query).unwrap_or_default();
+    let records = list_tokens_for_list(state.db.pool(), list_id).await?;
+    let summaries = records
+        .iter()
+        .map(|r| TokenSummary {
+            id: r.id,
+            permission: r.permission.as_str().to_string(),
+            created_at: r.created_at,
+            expires_at: r.expires_at,
+            revoked_at: r.revoked_at,
+            created_by_device_id: r.created_by_device_id.clone(),
+            is_current: token_matches(r, &presented),
+        })
+        .collect();
+    Ok(Json(summaries))
+}
+
+/// DELETE /api/lists/{list_id}/tokens/{token_id}: revoke one of the list's tokens; needs a write token for it.
+pub async fn revoke_list_token_by_id(
+    ExtractToken(token): ExtractToken,
+    State(state): State<AppState>,
+    Path((list_id, token_id)): Path<(Uuid, i64)>,
+) -> Result<StatusCode, ApiError> {
+    require_write(&token).map_err(ApiError::from)?;
+    if state.auth_required && token.list_id != list_id {
+        return Err(ApiError::Auth(AuthError::InsufficientPermission));
+    }
+    let existed = list_tokens_for_list(state.db.pool(), list_id)
+        .await?
+        .iter()
+        .any(|r| r.id == token_id);
+    if !existed {
+        return Err(ApiError::NotFound);
+    }
+    let revoked = revoke_token_by_id(state.db.pool(), list_id, token_id).await?;
+    tracing::info!(list_id = %list_id, token_id, newly_revoked = revoked, "Token revoked by id");
+    Ok(StatusCode::NO_CONTENT)
 }
 
 pub async fn revoke_list_token(

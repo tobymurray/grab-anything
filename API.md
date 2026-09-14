@@ -19,6 +19,8 @@ Authentication is **enforced by default** using capability tokens (`crates/backe
 
 **Scope.** A token grants access to **exactly one list** (`token.list_id`) with permission `read` or `write`. There is no token that spans multiple lists and no way to enumerate lists you do not hold a token for. A `write` token includes all `read` capabilities.
 
+**Managing access.** A `write` token is also the list's administrative credential: its holder can enumerate every token minted for the list ([`GET /api/lists/{list_id}/tokens`](#list-tokens), metadata only, never the tokens themselves) and revoke any of them by id ([`DELETE /api/lists/{list_id}/tokens/{token_id}`](#revoke-token-by-id)), including tokens they do not hold and including the token they are presenting. A token can additionally revoke itself with [`DELETE /api/tokens/revoke`](#revoke-token-self-revocation). `read` tokens cannot see or change the token set. The frontend exposes this as the **Access** panel in the list view (`crates/frontend/src/components/access_panel.rs`).
+
 **Error bodies.** Every non-2xx response is `Content-Type: application/json` with the body `{"errcode": "<CODE>", "error": "<human-readable message>"}` (`ErrorBody` in `openapi.yaml`; produced by `capability::error_response`). Branch on `errcode`; `error` is informational and may change. The auth-related codes are:
 
 | `errcode` | Status | Situation |
@@ -27,7 +29,7 @@ Authentication is **enforced by default** using capability tokens (`crates/backe
 | `TOKEN_REVOKED` | `403` | The token has been revoked |
 | `TOKEN_EXPIRED` | `403` | The token's `expires_at` has passed |
 | `LIST_DELETED` | `410` | The token is valid but its list has a deletion tombstone (see below) |
-| `INSUFFICIENT_PERMISSION` | `403` | `read` token used on a write operation; or, on `POST /api/lists/{list_id}/tokens/authorized`, the token is for a different list |
+| `INSUFFICIENT_PERMISSION` | `403` | `read` token used on a write operation; or, on the token-management endpoints (`POST /api/lists/{list_id}/tokens/authorized`, `GET /api/lists/{list_id}/tokens`, `DELETE /api/lists/{list_id}/tokens/{token_id}`), the token is for a different list |
 | `FORBIDDEN` | `403` | Token is valid but the target belongs to another list: an item in another list (`This token does not grant access to this item`) or a `/api/sync` mutation for another list (`Mutation targets list <X> but token grants access to <Y>`) |
 
 The server never returns `401`. The full code list is in [Error Handling](#error-handling).
@@ -39,7 +41,7 @@ The server never returns `401`. The full code list is in [Error Handling](#error
 
 As in Matrix, loss of membership is delivered as data (the tombstone) rather than as an opaque auth failure, and every error carries an `errcode`.
 
-**Unauthenticated endpoints.** `GET /health`, `POST /api/lists` (the only unauthenticated write; see [Create List](#create-list)), `POST /api/lists/{list_id}/tokens` (bootstrap, only while the list has zero tokens), and the token-management endpoints that take `?token=` explicitly. The WebSocket upgrade itself is unauthenticated; auth happens in-band immediately afterwards (see [WebSocket API](#websocket-api)).
+**Unauthenticated endpoints.** `GET /health`, `POST /api/lists` (the only unauthenticated write; see [Create List](#create-list)), `POST /api/lists/{list_id}/tokens` (bootstrap, only while the list has zero tokens), and the token endpoints that take `?token=` explicitly (`/tokens/authorized`, `/api/tokens/revoke`, `/api/tokens/info`). `GET /api/lists/{list_id}/tokens` and `DELETE /api/lists/{list_id}/tokens/{token_id}` are ordinary protected endpoints (bearer header or `?token=`). The WebSocket upgrade itself is unauthenticated; auth happens in-band immediately afterwards (see [WebSocket API](#websocket-api)).
 
 **Opt-out (not recommended).** Setting the environment variable `BOOTSTRAP_AUTH=off` on the backend disables all token checks: every request is treated as a `write` token for the nil list, and WebSocket clients skip the Auth handshake and receive every broadcast. The server logs `BOOTSTRAP_AUTH=off — authentication bypassed` at startup. This exists only to bootstrap an already-deployed instance that predates tokens; set it back to `on` once every device holds a token. The default (`BOOTSTRAP_AUTH` unset or any value other than `off`) is enforced.
 
@@ -337,12 +339,79 @@ GET /api/tokens/info?token={token}
 
 Returns `list_id`, `list_name`, `permission`, `created_at`, `expires_at` for the given token. Works with `read` or `write` tokens. `403` (`TOKEN_UNKNOWN`, `TOKEN_REVOKED`, `TOKEN_EXPIRED`) if the token is not valid; `410 LIST_DELETED` if the list has been deleted or its row is otherwise gone.
 
-#### Revoke Token
+#### List Tokens
+```http
+GET /api/lists/{list_id}/tokens
+Authorization: Bearer {write_token_for_this_list}
+```
+
+Returns every token ever minted for the list, **newest first**, as an array of `TokenSummary` (`crates/backend/src/models.rs`):
+
+```json
+[
+  {
+    "id": 7,
+    "permission": "read",
+    "created_at": 1703088000000,
+    "expires_at": null,
+    "revoked_at": null,
+    "created_by_device_id": "phone-9f2a",
+    "is_current": false
+  },
+  {
+    "id": 3,
+    "permission": "write",
+    "created_at": 1703001600000,
+    "expires_at": null,
+    "revoked_at": null,
+    "created_by_device_id": "frontend-abc123",
+    "is_current": true
+  },
+  {
+    "id": 2,
+    "permission": "read",
+    "created_at": 1702999000000,
+    "expires_at": null,
+    "revoked_at": 1703050000000,
+    "created_by_device_id": null,
+    "is_current": false
+  }
+]
+```
+
+| Field | Type | Meaning |
+|-------|------|---------|
+| `id` | integer | Server-assigned token id; use it as `{token_id}` in [Revoke Token by ID](#revoke-token-by-id) |
+| `permission` | `"read"` \| `"write"` | Access level the token grants |
+| `created_at` | int64 ms | When the token was minted |
+| `expires_at` | int64 ms or `null` | Expiry; `null` = never |
+| `revoked_at` | int64 ms or `null` | When it was revoked; `null` while live. Revoked tokens **are** included |
+| `created_by_device_id` | string or `null` | The `device_id` supplied at mint time |
+| `is_current` | boolean | `true` on the row matching the token making this request (`capability::token_matches`) |
+
+The response is **metadata only**: the raw token and its SHA-256 hash are never returned, so listing tokens does not let you impersonate them.
+
+Requires a **write** token **for `{list_id}`**, passed as the bearer header or `?token=`. `403 INSUFFICIENT_PERMISSION` for a `read` token or for a write token of a different list; `403 TOKEN_UNKNOWN` / `TOKEN_REVOKED` / `TOKEN_EXPIRED` if the token is not valid; `410 LIST_DELETED` if the list has been deleted.
+
+#### Revoke Token by ID
+```http
+DELETE /api/lists/{list_id}/tokens/{token_id}
+Authorization: Bearer {write_token_for_this_list}
+```
+
+Revokes the token with id `{token_id}` (from [List Tokens](#list-tokens)). Requires a **write** token **for `{list_id}`** (bearer header or `?token=`); `403 INSUFFICIENT_PERMISSION` for a `read` token or a write token of another list; `403 TOKEN_UNKNOWN` / `TOKEN_REVOKED` / `TOKEN_EXPIRED` if the presenting token is not valid; `410 LIST_DELETED` if the list has been deleted.
+
+- `204` on success, and **also `204` if the token was already revoked** (idempotent; `capability::revoke_token_by_id` returns whether anything changed, which is only logged).
+- `404 NOT_FOUND` if no token with that id belongs to `{list_id}` (ids of other lists' tokens are `404`, not `403`).
+
+Revoking the presenting token itself is allowed. The frontend then marks the list revoked locally (`ItemStore::revoke_token_by_id` with `is_current`) and keeps a read-only copy, exactly as if another device had revoked it. Revocation is immediate and permanent: the revoked token's next request is `403 TOKEN_REVOKED`, and its holder keeps a read-only local copy of the list (see [Authentication](#authentication)).
+
+#### Revoke Token (self-revocation)
 ```http
 DELETE /api/tokens/revoke?token={token_to_revoke}
 ```
 
-Revokes the token passed in the query parameter (self-revocation). The token must itself be a valid **write** token; a `read` token cannot be revoked through this endpoint and gets `403 INSUFFICIENT_PERMISSION`; a token whose list has been deleted gets `410 LIST_DELETED`. Returns `204` on success. Revocation is immediate and permanent.
+Revokes the token passed in the query parameter (self-revocation, e.g. "sign out" or key rotation). The token must itself be a valid **write** token; a `read` token cannot be revoked through this endpoint and gets `403 INSUFFICIENT_PERMISSION`; a token whose list has been deleted gets `410 LIST_DELETED`. Returns `204` on success. Revocation is immediate and permanent. To revoke a token you do not hold, use [Revoke Token by ID](#revoke-token-by-id).
 
 ---
 
@@ -550,10 +619,10 @@ Success is `200` (JSON body) or `204` (no body: item delete, token revoke). Ever
 | `TOKEN_REVOKED` | `403` | The token has been revoked |
 | `TOKEN_EXPIRED` | `403` | The token's `expires_at` has passed |
 | `LIST_DELETED` | `410` | The token is valid but its list has been deleted (tombstoned); also `GET /api/tokens/info` when the list row is gone. Clients should drop the list locally |
-| `INSUFFICIENT_PERMISSION` | `403` | `read` token on a write operation; or a token for a different list on `POST /api/lists/{list_id}/tokens/authorized` |
+| `INSUFFICIENT_PERMISSION` | `403` | `read` token on a write operation; or a token for a different list on the token-management endpoints (`POST /api/lists/{list_id}/tokens/authorized`, `GET /api/lists/{list_id}/tokens`, `DELETE /api/lists/{list_id}/tokens/{token_id}`) |
 | `FORBIDDEN` | `403` | Token is valid but the target belongs to another list: an item in another list, or a `/api/sync` mutation whose `list_id` is not the token's |
 | `BAD_REQUEST` | `400` | Invalid text or order key; FK violation or tombstone during `/api/sync`; `POST /api/lists` for a tombstoned list ID; `POST /api/items` with `BOOTSTRAP_AUTH=off`; bootstrap token when tokens already exist; invalid `permission` on the bootstrap token endpoint |
-| `NOT_FOUND` | `404` | Item or list does not exist (`/api/sync` when a snapshot is needed but the un-tombstoned list row is gone) |
+| `NOT_FOUND` | `404` | Item or list does not exist (`/api/sync` when a snapshot is needed but the un-tombstoned list row is gone); `DELETE /api/lists/{list_id}/tokens/{token_id}` when no token with that id belongs to the list |
 | `DATABASE_ERROR` | `500` | Database error |
 | `INTERNAL_ERROR` | `500` | Other server-side failure, including an invalid `permission` string on `/tokens/authorized` |
 

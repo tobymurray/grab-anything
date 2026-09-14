@@ -1030,6 +1030,47 @@ impl ItemStore {
         self.run_sync("create-list", SyncScope::PendingOnly);
     }
 
+    /// Fetch the list's tokens (metadata only) for the access panel.
+    pub fn list_tokens(
+        &self,
+        list_id: Uuid,
+        callback: impl FnOnce(Result<Vec<crate::sync_service::TokenSummary>, String>) + 'static,
+    ) {
+        let store = *self;
+        leptos::task::spawn_local(async move {
+            let Some(token) = store.ensure_token(list_id).await else {
+                callback(Err("Could not obtain a token for this list".to_string()));
+                return;
+            };
+            callback(store.sync.list_tokens(list_id, &token).await.map_err(|e| e.to_string()));
+        });
+    }
+
+    /// Revoke one of the list's tokens by id. Revoking this device's own token also marks the
+    /// list revoked locally so it stops syncing.
+    pub fn revoke_token_by_id(
+        &self,
+        list_id: Uuid,
+        token_id: i64,
+        is_current: bool,
+        callback: impl FnOnce(Result<(), String>) + 'static,
+    ) {
+        let store = *self;
+        leptos::task::spawn_local(async move {
+            let Some(token) = store.ensure_token(list_id).await else {
+                callback(Err("Could not obtain a token for this list".to_string()));
+                return;
+            };
+            let result = store.sync.revoke_token_by_id(list_id, token_id, &token).await;
+            if result.is_ok() && is_current {
+                store.revoked_lists.update_value(|r| {
+                    r.insert(list_id);
+                });
+            }
+            callback(result.map_err(|e| e.to_string()));
+        });
+    }
+
     pub fn mint_share_token(&self, list_id: Uuid, callback: impl FnOnce(Result<String, String>) + 'static) {
         let store = *self;
         leptos::task::spawn_local(async move {

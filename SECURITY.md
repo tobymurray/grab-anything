@@ -51,14 +51,14 @@ onboarding friction and no identity data on the server.
 | Scope | one list × {`read`, `write`} |
 | Expiry | supported server-side (`expires_at`), but the frontend always mints with `null`, so tokens never expire in practice |
 | Rotation | none |
-| Revocation | `DELETE /api/tokens/revoke?token=` revokes **the token presented**. There is no listing of a list's tokens and no way to revoke a token you do not hold. A leaked share token you no longer have cannot be revoked except by deleting the list. (AUDIT R1f) Deleting the list keeps its token rows (marked by the list tombstone) so holders receive `LIST_DELETED` rather than an indistinguishable 403. |
+| Revocation | Any holder of a **write** token can list the list's tokens (`GET /api/lists/{id}/tokens`, metadata only, with `is_current` marking their own) and revoke any of them by id (`DELETE /api/lists/{id}/tokens/{token_id}`); the "Access" panel in the list view does this. `DELETE /api/tokens/revoke?token=` still revokes the token presented. Revoked holders get `TOKEN_REVOKED` and keep a read-only local copy. Deleting the list keeps its token rows (marked by the list tombstone) so holders receive `LIST_DELETED` rather than an indistinguishable 403. |
 | Bootstrap | `POST /api/lists` (no token) creates the list; `POST /api/lists/{id}/tokens` mints the first token with no auth **only while the list has zero tokens**. After that a write token is required to mint more. |
 
 ## Threats and their status
 
 | Threat | Consequence | Status |
 |--------|-------------|--------|
-| **Link leakage** — share URLs (`/join/<token>`) end up in browser history, chat logs, referrer headers, screenshots, shoulder-surfing | Anyone who sees the link has the list | Inherent to the model. Mitigations: TLS only; the join page shows what you are accepting before storing the token; users should treat share links as passwords. Better mitigation would be expiring share links (server supports `expires_at`; frontend does not use it). |
+| **Link leakage** — share URLs (`/join/<token>`) end up in browser history, chat logs, referrer headers, screenshots, shoulder-surfing | Anyone who sees the link has the list | Inherent to the model. Mitigations: TLS only; the join page shows what you are accepting before storing the token; any write-token holder can see every token on the list and revoke a leaked one from the Access panel; users should treat share links as passwords. Expiring share links would help further (server supports `expires_at`; frontend does not use it yet). |
 | **Tokens in URLs are logged** — the frontend used to send its sync token as `?token=`, and the request tracing span recorded the full URI | Raw write tokens appeared in backend logs at `info` | **Fixed (W1).** The frontend sends `Authorization: Bearer` everywhere; the span records the path only. `?token=` is still accepted for compatibility but never logged. Share links (`/join/<token>`) are the remaining URL-borne tokens. |
 | **Unauthenticated list creation without limits** — `POST /api/lists` is the bootstrap write | Disk-fill / spam by anyone who can reach the API | **Bounded (W1).** Per-client limit of 60/min on list creation, bootstrap minting and WebSocket upgrades (600/min on everything else), 16 KiB request bodies (2 MiB for `/api/sync`), 1,000-character names/titles. Behind a proxy set `TRUST_PROXY_HEADERS=on` so the limit is per client, not per proxy. A distributed attacker can still create 60 lists per minute per IP; put a proxy-level limiter in front for public deployments. |
 | **Bypass mode** — `BOOTSTRAP_AUTH=off` disables all token checks | Anyone who can reach the API can read and write everything | Explicit opt-in, warned at startup. Since W1 the mode works over HTTP as well as WebSocket, `deploy.sh` defaults fresh deploys to `on`, and the client bootstraps a token for every list it holds, so the mode should never be needed. |
@@ -89,8 +89,8 @@ onboarding friction and no identity data on the server.
    Set `TRUST_PROXY_HEADERS=on` when a reverse proxy sets `X-Forwarded-For`, otherwise
    every client shares one rate-limit bucket.
 3. Treat share links as passwords. Prefer `read` tokens for people who only need to see the list.
-4. Rotate a compromised list by creating a new list and deleting the old one until
-   list-wide token management exists.
+4. If a share link leaks, open the list's Access panel and revoke that token; the other
+   holders are unaffected.
 5. Keep backend logs private anyway; they no longer contain tokens, but they do contain list ids and request ids.
 
 ## Reporting

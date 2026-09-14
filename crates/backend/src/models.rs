@@ -151,6 +151,19 @@ pub struct CreateTokenResponse {
     pub expires_at: Option<i64>,
 }
 
+/// One row of `GET /api/lists/{list_id}/tokens`: token metadata, never the token itself.
+#[derive(Debug, Serialize)]
+pub struct TokenSummary {
+    pub id: i64,
+    pub permission: String,
+    pub created_at: i64,
+    pub expires_at: Option<i64>,
+    pub revoked_at: Option<i64>,
+    pub created_by_device_id: Option<String>,
+    /// True for the token that made the request.
+    pub is_current: bool,
+}
+
 /// Response containing token information (for share link preview)
 #[derive(Debug, Serialize)]
 pub struct TokenInfoResponse {

@@ -1,7 +1,7 @@
 use crate::{
     ENTER_KEY,
     app_config::FrontendConfig,
-    components::item_view::ItemView,
+    components::{access_panel::AccessPanel, item_view::ItemView},
     models::{Mode, MoveDirection},
     store::ItemStore,
 };
@@ -81,6 +81,7 @@ pub fn ItemListView(store: ItemStore) -> impl IntoView {
     });
 
     let reordering = RwSignal::new(false);
+    let access_open = RwSignal::new(false);
     let announcement = RwSignal::new(String::new());
 
     let input_ref = NodeRef::<leptos::html::Input>::new();
@@ -346,6 +347,19 @@ pub fn ItemListView(store: ItemStore) -> impl IntoView {
                                     ().into_any()
                                 }
                             }}
+                            <button
+                                type="button"
+                                class="header-button access-toggle"
+                                aria-expanded=move || access_open.get().to_string()
+                                aria-controls="access-panel"
+                                on:click=move |_| {
+                                    let open = !access_open.get();
+                                    access_open.set(open);
+                                    announcement.set(if open { "Access panel opened." } else { "Access panel closed." }.to_string());
+                                }
+                            >
+                                "Access"
+                            </button>
                             <Show when=move || has_items() || reordering.get()>
                                 <button
                                     type="button"
@@ -357,6 +371,15 @@ pub fn ItemListView(store: ItemStore) -> impl IntoView {
                                 </button>
                             </Show>
                         </div>
+                    </div>
+                    <div id="access-panel" class:hidden=move || !access_open.get()>
+                        <Show when=move || access_open.get()>
+                            <AccessPanel
+                                store=store
+                                list_id=Signal::derive(list_id)
+                                announce=announcement.write_only()
+                            />
+                        </Show>
                     </div>
                     <form on:submit=on_submit class:hidden=move || reordering.get()>
                         <input
