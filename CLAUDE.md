@@ -527,9 +527,12 @@ The `#[wasm_bindgen_test]` tests only compile for the wasm32 target; CI must che
 See [AUDIT.md](./AUDIT.md) for the complete, dated risk assessment and
 [SECURITY.md](./SECURITY.md) for the threat model. Headline open items as of 2026-09-12:
 
-- Conflict resolution is whole-entity last-write-wins on device wall clocks (AUDIT R4).
-  Client and server apply the same rule: an update takes effect only if its `updated_at`
-  is strictly newer than the entity's; ties keep what is there
+- Conflict resolution is whole-entity last-write-wins on `updated_at` (AUDIT R4). Client
+  and server apply the same rule: an update takes effect only if its `updated_at` is
+  strictly newer than the entity's; ties keep what is there. A device stamps
+  `max(now, entity.updated_at + 1, its own last stamp + 1)` (`ItemStore::stamp`,
+  `shared::next_updated_at`), so a lagging clock never loses to a value it has already
+  seen; two devices editing the same field concurrently still resolve by clock
 
 Resolved and no longer issues (kept here so nobody re-fixes them): CORS allowlist is
 enforced; WebSocket reconnect has exponential backoff; HTTP sync fires on WS reconnect;

@@ -120,6 +120,14 @@ pub fn current_timestamp_ms() -> i64 {
         .as_millis() as i64
 }
 
+/// The `updated_at` to stamp on a new update of an entity last updated at `seen`: the
+/// current wall clock, or one millisecond past `seen` if the clock is behind it. This
+/// keeps a device whose clock lags behind from losing every conflict, since both the
+/// client and the server only apply an update whose `updated_at` is strictly newer.
+pub fn next_updated_at(seen: i64) -> i64 {
+    current_timestamp_ms().max(seen.saturating_add(1))
+}
+
 /// Unified mutation enum for both lists and items
 /// All mutations are idempotent - applying multiple times has the same effect as applying once
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -2193,5 +2201,27 @@ mod tests {
             .validate()
             .is_ok()
         );
+    }
+
+    #[test]
+    fn test_next_updated_at_is_strictly_after_what_was_seen_and_not_behind_the_clock() {
+        let now = current_timestamp_ms();
+        assert!(next_updated_at(0) >= now);
+        let future = now + 10 * 60 * 1_000;
+        assert_eq!(
+            next_updated_at(future),
+            future + 1,
+            "a lagging clock still produces a newer stamp"
+        );
+        assert!(item_mutation_wins_lww(
+            &Mutation::ItemSetComplete {
+                id: Uuid::now_v7(),
+                list_id: Uuid::now_v7(),
+                completed: true,
+                updated_at: next_updated_at(future),
+            },
+            Some(future)
+        ));
+        assert_eq!(next_updated_at(i64::MAX), i64::MAX);
     }
 }

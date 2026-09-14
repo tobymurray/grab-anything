@@ -201,4 +201,24 @@ test.describe("List bootstrap under enforced auth", () => {
     await expect(page.locator(".access-row")).toHaveCount(2);
     await expect(page.locator(".access-row", { hasText: "shared link (created here)" })).toContainText("expires");
   });
+
+  test("an edit from a device whose clock is behind still wins on the server", async ({ page }) => {
+    const listId = await navigateToList(page, `Skew-${Date.now()}`);
+    const token = await waitForToken(page, listId);
+    await addItem(page, "Old title");
+    await expect.poll(async () => (await apiItems(token)).map((i) => i.title), { timeout: 15_000 }).toContain(
+      "Old title"
+    );
+
+    await page.clock.install({ time: Date.now() - 10 * 60 * 1000 });
+    const item = page.locator("li.item", { hasText: "Old title" });
+    await item.locator("label").dblclick();
+    await item.locator("input.edit").fill("New title");
+    await item.locator("input.edit").press("Enter");
+    await expect(page.locator("li.item label", { hasText: "New title" })).toBeVisible();
+
+    await expect.poll(async () => (await apiItems(token)).map((i) => i.title), { timeout: 15_000 }).toContain(
+      "New title"
+    );
+  });
 });

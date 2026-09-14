@@ -44,6 +44,8 @@ pub struct ItemStore {
     unclaimable_lists: StoredValue<HashSet<Uuid>>,
     /// Lists whose token the server rejected; kept locally but no longer synced.
     revoked_lists: StoredValue<HashSet<Uuid>>,
+    /// Highest `updated_at` this device has stamped, so stamps never go backwards.
+    last_stamp: StoredValue<i64>,
     storage_ready: StoredValue<bool>,
 }
 
@@ -190,6 +192,7 @@ impl ItemStore {
             sync_in_flight: StoredValue::new(false),
             unclaimable_lists: StoredValue::new(HashSet::new()),
             revoked_lists: StoredValue::new(HashSet::new()),
+            last_stamp: StoredValue::new(0),
             storage_ready: StoredValue::new(false),
         };
 
@@ -906,6 +909,21 @@ impl ItemStore {
         self.run_sync("manual", SyncScope::AllKnownLists);
     }
 
+    /// An `updated_at` newer than both the entity's current one and anything this device
+    /// stamped before, even if the wall clock has gone backwards.
+    fn stamp(&self, entity_updated_at: i64) -> i64 {
+        let previous = self.last_stamp.get_value();
+        let next = shared::next_updated_at(entity_updated_at.max(previous));
+        self.last_stamp.set_value(next);
+        next
+    }
+
+    fn item_updated_at(&self, id: Uuid) -> i64 {
+        self.items
+            .with_untracked(|items| items.iter().find(|i| i.id == id).map(|i| i.updated_at))
+            .unwrap_or(0)
+    }
+
     pub fn add_item(&self, title: String) {
         self.add_item_to_list(self.current_list_id.get(), title);
     }
@@ -920,7 +938,7 @@ impl ItemStore {
             title,
             completed: false,
             position,
-            updated_at: shared::current_timestamp_ms(),
+            updated_at: self.stamp(0),
         };
         self.apply_unified_mutation(Mutation::ItemAdd(item));
     }
@@ -942,7 +960,7 @@ impl ItemStore {
             id,
             list_id,
             title,
-            updated_at: shared::current_timestamp_ms(),
+            updated_at: self.stamp(self.item_updated_at(id)),
         });
     }
 
@@ -954,7 +972,7 @@ impl ItemStore {
             id,
             list_id,
             completed,
-            updated_at: shared::current_timestamp_ms(),
+            updated_at: self.stamp(self.item_updated_at(id)),
         });
     }
 
@@ -967,7 +985,7 @@ impl ItemStore {
             id: item_id,
             list_id,
             position,
-            updated_at: shared::current_timestamp_ms(),
+            updated_at: self.stamp(self.item_updated_at(item_id)),
         });
     }
 
