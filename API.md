@@ -384,12 +384,14 @@ Returns every token ever minted for the list, **newest first**, as an array of `
 | `id` | integer | Server-assigned token id; use it as `{token_id}` in [Revoke Token by ID](#revoke-token-by-id) |
 | `permission` | `"read"` \| `"write"` | Access level the token grants |
 | `created_at` | int64 ms | When the token was minted |
-| `expires_at` | int64 ms or `null` | Expiry; `null` = never |
-| `revoked_at` | int64 ms or `null` | When it was revoked; `null` while live. Revoked tokens **are** included |
+| `expires_at` | int64 ms or `null` | Expiry; `null` = never. When minting, a value in the past is rejected with `400 BAD_REQUEST` |
+| `revoked_at` | int64 ms or `null` | When it was revoked; `null` while live. Revoked and expired tokens **are** included |
 | `created_by_device_id` | string or `null` | The `device_id` supplied at mint time |
 | `is_current` | boolean | `true` on the row matching the token making this request (`capability::token_matches`) |
 
 The response is **metadata only**: the raw token and its SHA-256 hash are never returned, so listing tokens does not let you impersonate them.
+
+The frontend's one-click **Share** button on the dashboard mints a write link that expires after seven days; the list's **Access** panel lets you choose read or write and a lifetime of one hour, one day, seven days, thirty days, or never.
 
 Requires a **write** token **for `{list_id}`**, passed as the bearer header or `?token=`. `403 INSUFFICIENT_PERMISSION` for a `read` token or for a write token of a different list; `403 TOKEN_UNKNOWN` / `TOKEN_REVOKED` / `TOKEN_EXPIRED` if the token is not valid; `410 LIST_DELETED` if the list has been deleted.
 

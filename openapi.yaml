@@ -1798,7 +1798,7 @@ components:
           type: integer
           format: int64
           nullable: true
-          description: Token expiry (milliseconds since Unix epoch, null = never)
+          description: Token expiry (milliseconds since Unix epoch, null = never). A value in the past is rejected with 400 BAD_REQUEST.
           example: 1735689600000
         device_id:
           type: string

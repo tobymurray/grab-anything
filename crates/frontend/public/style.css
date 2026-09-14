@@ -1067,3 +1067,51 @@ input:focus-visible,
 .access-revoke:hover {
     background: #fef2f2;
 }
+
+.access-share-form {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-end;
+    gap: 10px;
+    margin: 0 0 10px;
+}
+
+.access-field {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    font-size: 12px;
+    color: #4b5563;
+}
+
+.access-field select {
+    min-height: 36px;
+    padding: 6px 8px;
+    border: 1px solid #d1d5db;
+    border-radius: 6px;
+    font-size: 14px;
+    background: white;
+    color: #1f2937;
+}
+
+.access-create {
+    min-height: 36px;
+    padding: 6px 14px;
+    border: none;
+    border-radius: 6px;
+    background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+    color: white;
+    font-weight: 600;
+    cursor: pointer;
+}
+
+.access-created-link {
+    font-size: 13px;
+    color: #1f2937;
+    margin: 0 0 8px;
+    word-break: break-all;
+}
+
+.access-link-text {
+    user-select: all;
+}

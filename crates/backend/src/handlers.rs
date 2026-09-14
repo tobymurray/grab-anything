@@ -646,6 +646,7 @@ pub async fn create_list_token(
         .permission
         .parse::<shared::Permission>()
         .map_err(|_| ApiError::BadRequest("Invalid permission".to_string()))?;
+    validate_expiry(req.expires_at)?;
 
     let Some(token) = create_bootstrap_token_if_none(
         state.db.pool(),
@@ -685,22 +686,21 @@ pub async fn create_list_token_authenticated(
     headers: HeaderMap,
     Query(token_query): Query<TokenQuery>,
     Json(req): Json<CreateTokenRequest>,
-) -> Result<Json<CreateTokenResponse>, AuthError> {
+) -> Result<Json<CreateTokenResponse>, ApiError> {
     let presented = raw_token(&headers, &token_query)?;
     let token_info = verify_token(state.db.pool(), &presented).await?;
 
     if token_info.list_id != list_id {
-        return Err(AuthError::InsufficientPermission);
+        return Err(ApiError::Auth(AuthError::InsufficientPermission));
     }
 
-    // Require write permission to create new tokens
     require_write(&token_info)?;
 
-    // Parse permission for new token
     let permission = req
         .permission
         .parse::<shared::Permission>()
-        .map_err(|_| AuthError::InternalError)?; // Invalid permission in request
+        .map_err(|_| ApiError::BadRequest("Invalid permission".to_string()))?;
+    validate_expiry(req.expires_at)?;
 
     tracing::info!(
         list_id = %list_id,
@@ -715,8 +715,7 @@ pub async fn create_list_token_authenticated(
         req.expires_at,
         req.device_id.clone(),
     )
-    .await
-    .map_err(|_| AuthError::InternalError)?;
+    .await?;
 
     Ok(Json(CreateTokenResponse {
         token: token.token,
@@ -725,6 +724,16 @@ pub async fn create_list_token_authenticated(
         created_at: shared::current_timestamp_ms(),
         expires_at: req.expires_at,
     }))
+}
+
+/// A token expiry must be absent or in the future.
+fn validate_expiry(expires_at: Option<i64>) -> Result<(), ApiError> {
+    match expires_at {
+        Some(at) if at <= chrono::Utc::now().timestamp_millis() => {
+            Err(ApiError::BadRequest("expires_at must be in the future".to_string()))
+        }
+        _ => Ok(()),
+    }
 }
 
 /// GET /api/lists/{list_id}/tokens: every token minted for the list, metadata only; needs a write token for it.

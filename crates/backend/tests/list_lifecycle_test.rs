@@ -329,3 +329,52 @@ async fn tokens_of_another_list_cannot_be_listed_or_revoked() {
     let (status, _) = get_items(&app, &their_token).await;
     assert_eq!(status, StatusCode::OK, "their token is untouched");
 }
+
+#[tokio::test]
+async fn share_tokens_can_carry_an_expiry_but_not_one_in_the_past() {
+    let (app, state) = build_app().await;
+    let list_id = Uuid::new_v4();
+    create_list(&app, list_id).await;
+    let owner = create_token(state.db.pool(), list_id, Permission::Write, None, None)
+        .await
+        .unwrap()
+        .token;
+    let now = chrono::Utc::now().timestamp_millis();
+
+    let mint = |expires_at: serde_json::Value| {
+        let owner = owner.clone();
+        let app = app.clone();
+        async move {
+            let body = serde_json::json!({ "permission": "read", "expires_at": expires_at });
+            let resp = app
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri(format!("/api/lists/{list_id}/tokens/authorized"))
+                        .header(header::AUTHORIZATION, format!("Bearer {owner}"))
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(serde_json::to_vec(&body).unwrap()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let status = resp.status();
+            let bytes = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+            (status, serde_json::from_slice::<serde_json::Value>(&bytes).unwrap())
+        }
+    };
+
+    let (status, body) = mint(serde_json::json!(now - 1_000)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["errcode"], "BAD_REQUEST");
+
+    let in_an_hour = now + 60 * 60 * 1_000;
+    let (status, body) = mint(serde_json::json!(in_an_hour)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["expires_at"], in_an_hour);
+    let (status, _) = get_items(&app, body["token"].as_str().unwrap()).await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (_, rows) = request(&app, "GET", &format!("/api/lists/{list_id}/tokens"), &owner).await;
+    assert!(rows.as_array().unwrap().iter().any(|r| r["expires_at"] == in_an_hour));
+}

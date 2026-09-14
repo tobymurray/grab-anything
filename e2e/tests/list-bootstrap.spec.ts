@@ -175,4 +175,30 @@ test.describe("List bootstrap under enforced auth", () => {
     expect(((await afterwards.json()) as { errcode: string }).errcode).toBe("TOKEN_REVOKED");
     expect((await fetch(backendUrl("items"), { headers: { Authorization: `Bearer ${ownerToken}` } })).status).toBe(200);
   });
+
+  test("the access panel creates an expiring read link", async ({ page }) => {
+    const listId = await navigateToList(page, `Expiry-${Date.now()}`);
+    await waitForToken(page, listId);
+    await page.locator("button.access-toggle").click();
+    await expect(page.locator(".access-row")).toHaveCount(1, { timeout: 15_000 });
+
+    await page.locator("select.access-permission").selectOption("read");
+    await page.locator("select.access-lifetime").selectOption("3600000");
+    const before = Date.now();
+    await page.locator("button.access-create").click();
+    const linkText = page.locator(".access-link-text");
+    await expect(linkText).toContainText("/join/", { timeout: 15_000 });
+    const token = (await linkText.textContent())!.split("/join/")[1];
+
+    const info = await fetch(backendUrl(`tokens/info?token=${token}`));
+    expect(info.status).toBe(200);
+    const body = (await info.json()) as { permission: string; expires_at: number | null };
+    expect(body.permission).toBe("read");
+    expect(body.expires_at).not.toBeNull();
+    expect(body.expires_at! - before).toBeGreaterThan(55 * 60 * 1000);
+    expect(body.expires_at! - before).toBeLessThan(65 * 60 * 1000);
+
+    await expect(page.locator(".access-row")).toHaveCount(2);
+    await expect(page.locator(".access-row", { hasText: "shared link (created here)" })).toContainText("expires");
+  });
 });

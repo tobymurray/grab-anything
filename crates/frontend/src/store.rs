@@ -1071,16 +1071,25 @@ impl ItemStore {
         });
     }
 
-    pub fn mint_share_token(&self, list_id: Uuid, callback: impl FnOnce(Result<String, String>) + 'static) {
+    /// Mint a share token for the list with `permission` ("read" or "write") that expires
+    /// `expires_in_ms` from now, or never when `None`; the callback receives the raw token.
+    pub fn mint_share_token(
+        &self,
+        list_id: Uuid,
+        permission: &'static str,
+        expires_in_ms: Option<i64>,
+        callback: impl FnOnce(Result<String, String>) + 'static,
+    ) {
         let store = *self;
         leptos::task::spawn_local(async move {
             let Some(existing) = store.ensure_token(list_id).await else {
                 callback(Err("Could not obtain a token for this list".to_string()));
                 return;
             };
+            let expires_at = expires_in_ms.map(|ms| shared::current_timestamp_ms() + ms);
             let result = store
                 .sync
-                .mint_share_token(list_id, &existing)
+                .mint_share_token(list_id, &existing, permission, expires_at)
                 .await
                 .map(|r| r.token)
                 .map_err(|e| e.to_string());

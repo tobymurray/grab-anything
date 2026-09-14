@@ -256,15 +256,21 @@ impl SyncService {
             .map_err(|e| SyncError::SerializationError(format!("JSON parse error: {:?}", e)))
     }
 
-    pub async fn mint_share_token(&self, list_id: Uuid, token: &str) -> Result<TokenResponse, SyncError> {
+    pub async fn mint_share_token(
+        &self,
+        list_id: Uuid,
+        token: &str,
+        permission: &str,
+        expires_at: Option<i64>,
+    ) -> Result<TokenResponse, SyncError> {
         let url = format!(
             "{}/api/lists/{}/tokens/authorized",
             FrontendConfig::get().api_url,
             list_id
         );
         let payload = serde_json::json!({
-            "permission": "write",
-            "expires_at": null,
+            "permission": permission,
+            "expires_at": expires_at,
             "device_id": crate::device_id::get_or_create_device_id()
         });
         let request = gloo_net::http::Request::post(&url)

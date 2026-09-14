@@ -73,6 +73,10 @@ pub fn Dashboard(store: ItemStore) -> impl IntoView {
     }
 }
 
+/// The dashboard's one-click share link is a write link that expires after a week; the
+/// list's Access panel offers other permissions and lifetimes.
+const QUICK_SHARE_TTL_MS: i64 = 7 * 24 * 60 * 60 * 1_000;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ShareState {
     Idle,
@@ -157,7 +161,7 @@ fn ListCard(list: List, store: ItemStore, #[prop(into)] is_current: Signal<bool>
                         ev.stop_propagation();
                         if share_state.get() == ShareState::Working { return; }
                         share_state.set(ShareState::Working);
-                        store.mint_share_token(list_id, move |result| {
+                        store.mint_share_token(list_id, "write", Some(QUICK_SHARE_TTL_MS), move |result| {
                             match result {
                                 Ok(token) => {
                                     let origin = web_sys::window()
