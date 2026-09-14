@@ -154,6 +154,6 @@ export default async function globalSetup() {
   );
 
   console.log(`[setup] Waiting for frontend on :${FRONTEND_PORT}...`);
-  await waitForPort(FRONTEND_PORT, 120_000); // trunk build takes a while
+  await waitForPort(FRONTEND_PORT, 10 * 60_000);
   console.log(`[setup] Frontend ready. Running tests.\n`);
 }

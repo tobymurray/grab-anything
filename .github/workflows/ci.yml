@@ -175,6 +175,13 @@ jobs:
     - name: Build backend (debug, spawned by e2e/global-setup.ts)
       run: cargo build -p backend
 
+    - name: Build frontend once so trunk serve in global-setup is incremental
+      working-directory: ./crates/frontend
+      env:
+        API_URL: http://localhost:17301
+        WS_URL: ws://localhost:17301
+      run: trunk build
+
     - name: Install Node
       uses: actions/setup-node@v4
       with:
