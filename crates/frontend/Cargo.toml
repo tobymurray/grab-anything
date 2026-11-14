@@ -20,7 +20,7 @@ serde-wasm-bindgen = "0.6.5"
 uuid = { version = "1", features = ["v7", "v4", "js", "serde"], default-features = false }
 wasm-bindgen = "0.2"
 wasm-bindgen-futures = "0.4.56"
-web-sys = { version = "0.3", features = ["Storage", "DataTransfer", "DragEvent", "Navigator", "Window", "EventTarget", "CustomEvent", "Clipboard", "Location", "ServiceWorkerContainer", "ServiceWorkerRegistration"] }
+web-sys = { version = "0.3", features = ["Storage", "DataTransfer", "DragEvent", "Navigator", "Window", "EventTarget", "CustomEvent", "Clipboard", "Location", "History", "ServiceWorkerContainer", "ServiceWorkerRegistration"] }
 
 [dev-dependencies]
 wasm-bindgen-test = "0.3"

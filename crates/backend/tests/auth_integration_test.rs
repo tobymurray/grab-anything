@@ -190,10 +190,10 @@ async fn test_get_lists_bearer_token_returns_200_and_filters_to_one_list() {
     assert_eq!(arr[0]["id"].as_str().unwrap(), list_id.to_string().as_str());
 }
 
-// ─── 200 with valid token (?token= query param) ──────────────────────────────
+// ─── a valid token in ?token= is ignored ─────────────────────────────────────
 
 #[tokio::test]
-async fn test_get_lists_query_param_token_returns_200() {
+async fn test_get_lists_query_param_token_is_rejected() {
     let (app, _state) = build_test_app().await;
     let list_id = Uuid::new_v4();
 
@@ -210,7 +210,7 @@ async fn test_get_lists_query_param_token_returns_200() {
         .await
         .unwrap();
 
-    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
 }
 
 // ─── 403 with wrong-list token ───────────────────────────────────────────────

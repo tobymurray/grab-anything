@@ -167,7 +167,7 @@ fn ListCard(list: List, store: ItemStore, #[prop(into)] is_current: Signal<bool>
                                     let origin = web_sys::window()
                                         .and_then(|w| w.location().origin().ok())
                                         .unwrap_or_default();
-                                    let join_url = format!("{}/join/{}", origin, token);
+                                    let join_url = crate::components::join_view::join_url(&origin, &token);
                                     if let Some(window) = web_sys::window() {
                                         let clipboard = window.navigator().clipboard();
                                         let promise = clipboard.write_text(&join_url);

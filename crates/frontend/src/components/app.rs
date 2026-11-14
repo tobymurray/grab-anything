@@ -30,7 +30,7 @@ pub fn App() -> impl IntoView {
             <Routes fallback=|| "Page not found.">
                 <Route path=path!("/") view=move || view! { <Dashboard store=store /> } />
                 <Route path=path!("/list/:id") view=move || view! { <ListViewRoute store=store /> } />
-                <Route path=path!("/join/:token") view=move || view! { <JoinView store=store /> } />
+                <Route path=path!("/join") view=move || view! { <JoinView store=store /> } />
             </Routes>
         </Router>
     }

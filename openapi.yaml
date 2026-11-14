@@ -21,9 +21,8 @@ info:
 
     ## Authentication
     Authentication is **enforced by default**. Every data endpoint (items, lists, sync)
-    requires a capability token, passed either as `Authorization: Bearer <token>` or, as a
-    fallback, as the `?token=<token>` query parameter. A token grants `read` or `write`
-    access to exactly one list.
+    requires a capability token, passed as `Authorization: Bearer <token>`. Tokens are
+    never accepted in the URL. A token grants `read` or `write` access to exactly one list.
 
     Holding a **write** token for a list also lets you manage that list's access: list
     every token minted for it (`GET /api/lists/{list_id}/tokens`, metadata only, never the
@@ -141,11 +140,10 @@ tags:
   - name: health
     description: Health check and version discovery endpoints
 
-# Default: every operation requires a capability token via bearer header OR ?token= query.
+# Default: every operation requires a capability token via the bearer header.
 # Operations that need no token override this with `security: []`.
 security:
   - bearerToken: []
-  - queryToken: []
 
 paths:
   /health:
@@ -693,8 +691,8 @@ paths:
         `true` on the row that corresponds to the token making this request, so a client
         can tell its own token apart from the others.
 
-        Requires a **write** token **for this same list**, passed as `Authorization: Bearer`
-        or `?token=`. A `read` token, or a write token for a different list, yields 403
+        Requires a **write** token **for this same list**, passed as `Authorization: Bearer`.
+        A `read` token, or a write token for a different list, yields 403
         `INSUFFICIENT_PERMISSION`. An invalid token yields 403 `TOKEN_UNKNOWN` /
         `TOKEN_REVOKED` / `TOKEN_EXPIRED`; a token whose list has been deleted yields 410
         `LIST_DELETED`.
@@ -810,8 +808,8 @@ paths:
         next request made with that token is answered 403 `TOKEN_REVOKED`, and a client
         holding it should keep its local copy of the list read-only.
 
-        Requires a **write** token **for this same list**, passed as `Authorization: Bearer`
-        or `?token=`. A `read` token, or a write token for a different list, yields 403
+        Requires a **write** token **for this same list**, passed as `Authorization: Bearer`.
+        A `read` token, or a write token for a different list, yields 403
         `INSUFFICIENT_PERMISSION`. An invalid token yields 403 `TOKEN_UNKNOWN` /
         `TOKEN_REVOKED` / `TOKEN_EXPIRED`; a token whose list has been deleted yields 410
         `LIST_DELETED`.
@@ -861,14 +859,12 @@ paths:
       summary: Create a capability token (authenticated)
       description: |
         Creates an additional capability token for a list. Requires an existing **write**
-        token for that same list, passed as the `token` query parameter (this endpoint does
-        not read the `Authorization` header). Returns 403 `TOKEN_UNKNOWN` / `TOKEN_REVOKED` /
+        token for that same list, passed as the bearer header. Returns 403 `TOKEN_UNKNOWN` / `TOKEN_REVOKED` /
         `TOKEN_EXPIRED` if the token is not valid, 403 `INSUFFICIENT_PERMISSION` if it is
         read-only or grants access to a different list, and 410 `LIST_DELETED` if its list
         has been deleted.
       tags:
         - tokens
-      security: []
       parameters:
         - name: list_id
           in: path
@@ -877,12 +873,6 @@ paths:
             type: string
             format: uuid
           description: List UUID
-        - name: token
-          in: query
-          required: true
-          schema:
-            type: string
-          description: Existing write capability token for this list
       requestBody:
         required: true
         content:
@@ -914,7 +904,7 @@ paths:
     delete:
       summary: Revoke a capability token
       description: |
-        Revokes the capability token passed in the `token` query parameter (self-revocation,
+        Revokes the capability token passed as the bearer header (self-revocation,
         useful for "sign out" or key rotation). The token being revoked must itself be a
         valid **write** token; a read-only token cannot be revoked through this endpoint
         and yields 403 `INSUFFICIENT_PERMISSION`. A token whose list has been deleted yields
@@ -924,14 +914,6 @@ paths:
         `DELETE /api/lists/{list_id}/tokens/{token_id}` with a write token for the list.
       tags:
         - tokens
-      security: []
-      parameters:
-        - name: token
-          in: query
-          required: true
-          schema:
-            type: string
-          description: Token to revoke (must be a valid write token)
       responses:
         '204':
           description: Token revoked successfully
@@ -946,21 +928,13 @@ paths:
     get:
       summary: Get token information
       description: |
-        Returns metadata about the capability token passed in the `token` query parameter
+        Returns metadata about the capability token passed as the bearer header
         (which list it grants access to, permission level, timestamps). Useful for share
         link previews. Works with `read` or `write` tokens. Returns 403 (`TOKEN_UNKNOWN`,
         `TOKEN_REVOKED`, `TOKEN_EXPIRED`) if the token is not valid, and 410 `LIST_DELETED`
         if its list has been deleted or the list row is gone.
       tags:
         - tokens
-      security: []
-      parameters:
-        - name: token
-          in: query
-          required: true
-          schema:
-            type: string
-          description: Capability token to inspect
       responses:
         '200':
           description: Token information
@@ -1057,15 +1031,8 @@ components:
       type: http
       scheme: bearer
       description: |
-        Capability token passed as `Authorization: Bearer <token>`. Preferred over the
-        query parameter. The token grants `read` or `write` access to exactly one list.
-    queryToken:
-      type: apiKey
-      in: query
-      name: token
-      description: |
-        Capability token passed as the `token` query parameter. Used as a fallback when no
-        `Authorization` header is present.
+        Capability token passed as `Authorization: Bearer <token>`, the only place the
+        server reads one. The token grants `read` or `write` access to exactly one list.
 
   schemas:
     DbItem:

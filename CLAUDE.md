@@ -254,8 +254,8 @@ queued, mirroring the server's rules.
 - A token is 128 random bits, base64url-encoded; only its SHA-256 hash is stored
   (`share_tokens` table, with `permission`, optional `expires_at`, `revoked_at`)
 - A token grants `read` or `write` on **exactly one list**
-- `ExtractToken` (an Axum extractor) reads `Authorization: Bearer <token>` or the
-  `?token=` query parameter and yields a verified `TokenInfo`. Every error is a JSON
+- `ExtractToken` (an Axum extractor) reads `Authorization: Bearer <token>` (never the URL)
+  and yields a verified `TokenInfo`. Every error is a JSON
   body `{ "errcode", "error" }`: `TOKEN_UNKNOWN` / `TOKEN_REVOKED` / `TOKEN_EXPIRED` /
   `INSUFFICIENT_PERMISSION` (403) and `LIST_DELETED` (410). Tokens are **not** deleted
   with their list, so a device that was offline during a deletion learns "gone" rather

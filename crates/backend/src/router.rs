@@ -71,7 +71,7 @@ pub fn build_router(state: AppState, opts: RouterOptions) -> Router {
     }
 }
 
-/// The path only; the query string may carry a [`crate::capability::TokenQuery`] token.
+/// The path only; query strings are client-controlled and may carry secrets.
 pub fn loggable_uri(uri: &Uri) -> &str {
     uri.path()
 }

@@ -11,37 +11,27 @@
 
 use anyhow::{Context, Result};
 use axum::{
-    extract::{FromRequestParts, Query},
+    extract::FromRequestParts,
     http::{StatusCode, header::AUTHORIZATION, request::Parts},
     response::{IntoResponse, Response},
 };
 use rand::RngExt;
-use serde::Deserialize;
 use shared::Permission;
 use sqlx::{Row, SqlitePool};
 use uuid::Uuid;
 
 use crate::state::AppState;
 
-#[derive(Deserialize, Default)]
-pub struct TokenQuery {
-    #[serde(default)]
-    pub token: Option<String>,
-}
-
-/// The bearer token from `Authorization`, else the `?token=` query value.
-pub fn raw_token(headers: &axum::http::HeaderMap, query: &TokenQuery) -> Result<String, AuthError> {
-    if let Some(auth_header) = headers.get(AUTHORIZATION) {
-        let header_val = auth_header.to_str().map_err(|_| AuthError::UnknownToken)?;
-        return header_val
-            .strip_prefix("Bearer ")
-            .map(|t| t.trim().to_string())
-            .filter(|t| !t.is_empty())
-            .ok_or(AuthError::UnknownToken);
-    }
-    query
-        .token
-        .clone()
+/// The bearer token from `Authorization`. Tokens are never accepted in the URL, where
+/// proxies and access logs would record them.
+pub fn raw_token(headers: &axum::http::HeaderMap) -> Result<String, AuthError> {
+    headers
+        .get(AUTHORIZATION)
+        .ok_or(AuthError::UnknownToken)?
+        .to_str()
+        .map_err(|_| AuthError::UnknownToken)?
+        .strip_prefix("Bearer ")
+        .map(|t| t.trim().to_string())
         .filter(|t| !t.is_empty())
         .ok_or(AuthError::UnknownToken)
 }
@@ -62,11 +52,7 @@ impl FromRequestParts<AppState> for ExtractToken {
             }));
         }
 
-        let query = Query::<TokenQuery>::from_request_parts(parts, state)
-            .await
-            .map(|Query(q)| q)
-            .unwrap_or_default();
-        let token_str = raw_token(&parts.headers, &query)?;
+        let token_str = raw_token(&parts.headers)?;
 
         let token_info = verify_token(state.db.pool(), &token_str).await?;
         Ok(ExtractToken(token_info))

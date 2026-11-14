@@ -59,7 +59,7 @@ See [CLAUDE.md](./CLAUDE.md) for full architectural details.
 ## Security model
 
 Every data endpoint and the WebSocket require a capability token scoped to exactly one
-list (`Authorization: Bearer <token>` or `?token=`). Auth is on by default; `CORS_ORIGINS`
+list (`Authorization: Bearer <token>`; share links carry it in the URL fragment). Auth is on by default; `CORS_ORIGINS`
 is an enforced allowlist. Possession of a token *is* the authorization — see
 [SECURITY.md](./SECURITY.md) for the threat model and its limits.
 

@@ -83,8 +83,13 @@ test.describe("List bootstrap under enforced auth", () => {
     });
     expect(created.status).toBe(200);
 
-    await page.goto(`/join/${token}`);
+    const tokenRequests: string[] = [];
+    page.on("request", (req) => {
+      if (req.url().includes(token)) tokenRequests.push(req.url());
+    });
+    await page.goto(`/join#${token}`);
     await expect(page.locator(".join-prompt")).toBeVisible({ timeout: 15_000 });
+    expect(page.url()).not.toContain(token);
     await expect(page.locator(".join-prompt")).toContainText(name);
     await page.locator("button.join-accept").click();
 
@@ -93,6 +98,7 @@ test.describe("List bootstrap under enforced auth", () => {
       timeout: 15_000,
     });
     await expect(page.locator(".header h1")).toHaveText(name);
+    expect(tokenRequests, "the share token must never appear in a request URL").toEqual([]);
   });
 
   test("a reload resumes from the stored cursor instead of replaying history", async ({ page }) => {
@@ -187,10 +193,10 @@ test.describe("List bootstrap under enforced auth", () => {
     const before = Date.now();
     await page.locator("button.access-create").click();
     const linkText = page.locator(".access-link-text");
-    await expect(linkText).toContainText("/join/", { timeout: 15_000 });
-    const token = (await linkText.textContent())!.split("/join/")[1];
+    await expect(linkText).toContainText("/join#", { timeout: 15_000 });
+    const token = (await linkText.textContent())!.split("/join#")[1];
 
-    const info = await fetch(backendUrl(`tokens/info?token=${token}`));
+    const info = await fetch(backendUrl("tokens/info"), { headers: { Authorization: `Bearer ${token}` } });
     expect(info.status).toBe(200);
     const body = (await info.json()) as { permission: string; expires_at: number | null };
     expect(body.permission).toBe("read");

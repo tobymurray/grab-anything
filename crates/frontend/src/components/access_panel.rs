@@ -40,7 +40,7 @@ pub fn AccessPanel(store: ItemStore, list_id: Signal<Uuid>, announce: WriteSigna
                 let origin = web_sys::window()
                     .and_then(|w| w.location().origin().ok())
                     .unwrap_or_default();
-                let url = format!("{origin}/join/{token}");
+                let url = crate::components::join_view::join_url(&origin, &token);
                 if let Some(window) = web_sys::window() {
                     let _ = window.navigator().clipboard().write_text(&url);
                 }

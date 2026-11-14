@@ -1,7 +1,7 @@
 use axum::{
     Json,
     extract::{
-        Path, Query, State, WebSocketUpgrade,
+        Path, State, WebSocketUpgrade,
         ws::{Message, WebSocket},
     },
     http::{HeaderMap, StatusCode},
@@ -18,8 +18,8 @@ use uuid::Uuid;
 
 use crate::{
     capability::{
-        AuthError, ExtractToken, TokenQuery, create_bootstrap_token_if_none, create_token, error_response,
-        list_tokens_for_list, raw_token, require_write, revoke_token, revoke_token_by_id, token_matches, verify_token,
+        AuthError, ExtractToken, create_bootstrap_token_if_none, create_token, error_response, list_tokens_for_list,
+        raw_token, require_write, revoke_token, revoke_token_by_id, token_matches, verify_token,
     },
     models::{
         CreateItemRequest, CreateListRequest, CreateTokenRequest, CreateTokenResponse, DbItem, DbList,
@@ -715,10 +715,9 @@ pub async fn create_list_token_authenticated(
     State(state): State<AppState>,
     Path(list_id): Path<Uuid>,
     headers: HeaderMap,
-    Query(token_query): Query<TokenQuery>,
     Json(req): Json<CreateTokenRequest>,
 ) -> Result<Json<CreateTokenResponse>, ApiError> {
-    let presented = raw_token(&headers, &token_query)?;
+    let presented = raw_token(&headers)?;
     let token_info = verify_token(state.db.pool(), &presented).await?;
 
     if token_info.list_id != list_id {
@@ -773,13 +772,12 @@ pub async fn list_list_tokens(
     State(state): State<AppState>,
     Path(list_id): Path<Uuid>,
     headers: HeaderMap,
-    Query(token_query): Query<TokenQuery>,
 ) -> Result<Json<Vec<TokenSummary>>, ApiError> {
     require_write(&token).map_err(ApiError::from)?;
     if state.auth_required && token.list_id != list_id {
         return Err(ApiError::Auth(AuthError::InsufficientPermission));
     }
-    let presented = raw_token(&headers, &token_query).unwrap_or_default();
+    let presented = raw_token(&headers).unwrap_or_default();
     let records = list_tokens_for_list(state.db.pool(), list_id).await?;
     let summaries = records
         .iter()
@@ -818,12 +816,8 @@ pub async fn revoke_list_token_by_id(
     Ok(StatusCode::NO_CONTENT)
 }
 
-pub async fn revoke_list_token(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Query(token_query): Query<TokenQuery>,
-) -> Result<StatusCode, AuthError> {
-    let presented = raw_token(&headers, &token_query)?;
+pub async fn revoke_list_token(State(state): State<AppState>, headers: HeaderMap) -> Result<StatusCode, AuthError> {
+    let presented = raw_token(&headers)?;
     let token_info = verify_token(state.db.pool(), &presented).await?;
 
     require_write(&token_info)?;
@@ -840,13 +834,12 @@ pub async fn revoke_list_token(
 /// GET /api/tokens/info - Get information about a capability token
 ///
 /// Used for share link previews - shows which list the token grants access to.
-/// The token itself is passed via query parameter.
+/// The token itself is passed as the bearer header.
 pub async fn get_token_info(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Query(token_query): Query<TokenQuery>,
 ) -> Result<Json<TokenInfoResponse>, AuthError> {
-    let presented = raw_token(&headers, &token_query)?;
+    let presented = raw_token(&headers)?;
     let token_info = verify_token(state.db.pool(), &presented).await?;
 
     let list = state

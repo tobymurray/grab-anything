@@ -12,10 +12,7 @@
 
 Authentication is **enforced by default** using capability tokens (`crates/backend/src/capability.rs`). There are no accounts, logins, or sessions: possession of a token is the credential.
 
-**Passing the token.** Every protected endpoint accepts the token in either of two places, checked in this order:
-
-1. `Authorization: Bearer <token>` header (preferred)
-2. `?token=<token>` query parameter (fallback, used only when no `Authorization` header is present)
+**Passing the token.** Every protected endpoint reads the token from the `Authorization: Bearer <token>` header and nowhere else. A `?token=` query parameter is ignored, so a token can never end up in a proxy or access log via the URL. Share links carry their token in the URL fragment (`/join#<token>`), which browsers do not send to the server.
 
 **Scope.** A token grants access to **exactly one list** (`token.list_id`) with permission `read` or `write`. There is no token that spans multiple lists and no way to enumerate lists you do not hold a token for. A `write` token includes all `read` capabilities.
 
@@ -41,7 +38,7 @@ The server never returns `401`. The full code list is in [Error Handling](#error
 
 As in Matrix, loss of membership is delivered as data (the tombstone) rather than as an opaque auth failure, and every error carries an `errcode`.
 
-**Unauthenticated endpoints.** `GET /health`, `GET /api/versions`, `POST /api/lists` (the only unauthenticated write; see [Create List](#create-list)), `POST /api/lists/{list_id}/tokens` (bootstrap, only while the list has zero tokens), and the token endpoints that take `?token=` explicitly (`/tokens/authorized`, `/api/tokens/revoke`, `/api/tokens/info`). `GET /api/lists/{list_id}/tokens` and `DELETE /api/lists/{list_id}/tokens/{token_id}` are ordinary protected endpoints (bearer header or `?token=`). The WebSocket upgrade itself is unauthenticated; auth happens in-band immediately afterwards (see [WebSocket API](#websocket-api)).
+**Unauthenticated endpoints.** `GET /health`, `GET /api/versions`, `POST /api/lists` (the only unauthenticated write; see [Create List](#create-list)), `POST /api/lists/{list_id}/tokens` (bootstrap, only while the list has zero tokens), and the token endpoints that verify the presented bearer token themselves (`/tokens/authorized`, `/api/tokens/revoke`, `/api/tokens/info`). `GET /api/lists/{list_id}/tokens` and `DELETE /api/lists/{list_id}/tokens/{token_id}` are ordinary protected endpoints (bearer header). The WebSocket upgrade itself is unauthenticated; auth happens in-band immediately afterwards (see [WebSocket API](#websocket-api)).
 
 **Opt-out (not recommended).** Setting the environment variable `BOOTSTRAP_AUTH=off` on the backend disables all token checks: every request is treated as a `write` token for the nil list, and WebSocket clients skip the Auth handshake and receive every broadcast. The server logs `BOOTSTRAP_AUTH=off — authentication bypassed` at startup. This exists only to bootstrap an already-deployed instance that predates tokens; set it back to `on` once every device holds a token. The default (`BOOTSTRAP_AUTH` unset or any value other than `off`) is enforced.
 
@@ -362,7 +359,8 @@ The raw token is returned once; the server stores only its SHA-256 hash.
 
 #### Create Token (authenticated)
 ```http
-POST /api/lists/{list_id}/tokens/authorized?token={existing_write_token}
+POST /api/lists/{list_id}/tokens/authorized
+Authorization: Bearer {existing_write_token}
 Content-Type: application/json
 
 {
@@ -372,11 +370,12 @@ Content-Type: application/json
 }
 ```
 
-Mints an additional token for the list. Requires an existing **write** token **for that same list**, passed as the `token` query parameter (this endpoint does not read the `Authorization` header). `403 TOKEN_UNKNOWN` / `TOKEN_REVOKED` / `TOKEN_EXPIRED` if the token is not valid; `403 INSUFFICIENT_PERMISSION` if it is read-only **or belongs to a different list** than `{list_id}`; `410 LIST_DELETED` if its list has been deleted. An invalid `permission` in the body is `500 INTERNAL_ERROR`.
+Mints an additional token for the list. Requires an existing **write** token **for that same list**, passed as the bearer header. `403 TOKEN_UNKNOWN` / `TOKEN_REVOKED` / `TOKEN_EXPIRED` if the token is not valid; `403 INSUFFICIENT_PERMISSION` if it is read-only **or belongs to a different list** than `{list_id}`; `410 LIST_DELETED` if its list has been deleted. An invalid `permission` in the body is `500 INTERNAL_ERROR`.
 
 #### Get Token Info
 ```http
-GET /api/tokens/info?token={token}
+GET /api/tokens/info
+Authorization: Bearer {token}
 ```
 
 Returns `list_id`, `list_name`, `permission`, `created_at`, `expires_at` for the given token. Works with `read` or `write` tokens. `403` (`TOKEN_UNKNOWN`, `TOKEN_REVOKED`, `TOKEN_EXPIRED`) if the token is not valid; `410 LIST_DELETED` if the list has been deleted or its row is otherwise gone.
@@ -435,7 +434,7 @@ The response is **metadata only**: the raw token and its SHA-256 hash are never 
 
 The frontend's one-click **Share** button on the dashboard mints a write link that expires after seven days; the list's **Access** panel lets you choose read or write and a lifetime of one hour, one day, seven days, thirty days, or never.
 
-Requires a **write** token **for `{list_id}`**, passed as the bearer header or `?token=`. `403 INSUFFICIENT_PERMISSION` for a `read` token or for a write token of a different list; `403 TOKEN_UNKNOWN` / `TOKEN_REVOKED` / `TOKEN_EXPIRED` if the token is not valid; `410 LIST_DELETED` if the list has been deleted.
+Requires a **write** token **for `{list_id}`**, passed as the bearer header. `403 INSUFFICIENT_PERMISSION` for a `read` token or for a write token of a different list; `403 TOKEN_UNKNOWN` / `TOKEN_REVOKED` / `TOKEN_EXPIRED` if the token is not valid; `410 LIST_DELETED` if the list has been deleted.
 
 #### Revoke Token by ID
 ```http
@@ -443,7 +442,7 @@ DELETE /api/lists/{list_id}/tokens/{token_id}
 Authorization: Bearer {write_token_for_this_list}
 ```
 
-Revokes the token with id `{token_id}` (from [List Tokens](#list-tokens)). Requires a **write** token **for `{list_id}`** (bearer header or `?token=`); `403 INSUFFICIENT_PERMISSION` for a `read` token or a write token of another list; `403 TOKEN_UNKNOWN` / `TOKEN_REVOKED` / `TOKEN_EXPIRED` if the presenting token is not valid; `410 LIST_DELETED` if the list has been deleted.
+Revokes the token with id `{token_id}` (from [List Tokens](#list-tokens)). Requires a **write** token **for `{list_id}`** (bearer header); `403 INSUFFICIENT_PERMISSION` for a `read` token or a write token of another list; `403 TOKEN_UNKNOWN` / `TOKEN_REVOKED` / `TOKEN_EXPIRED` if the presenting token is not valid; `410 LIST_DELETED` if the list has been deleted.
 
 - `204` on success, and **also `204` if the token was already revoked** (idempotent; `capability::revoke_token_by_id` returns whether anything changed, which is only logged).
 - `404 NOT_FOUND` if no token with that id belongs to `{list_id}` (ids of other lists' tokens are `404`, not `403`).
@@ -452,10 +451,11 @@ Revoking the presenting token itself is allowed. The frontend then marks the lis
 
 #### Revoke Token (self-revocation)
 ```http
-DELETE /api/tokens/revoke?token={token_to_revoke}
+DELETE /api/tokens/revoke
+Authorization: Bearer {token_to_revoke}
 ```
 
-Revokes the token passed in the query parameter (self-revocation, e.g. "sign out" or key rotation). The token must itself be a valid **write** token; a `read` token cannot be revoked through this endpoint and gets `403 INSUFFICIENT_PERMISSION`; a token whose list has been deleted gets `410 LIST_DELETED`. Returns `204` on success. Revocation is immediate and permanent. To revoke a token you do not hold, use [Revoke Token by ID](#revoke-token-by-id).
+Revokes the token passed as the bearer header (self-revocation, e.g. "sign out" or key rotation). The token must itself be a valid **write** token; a `read` token cannot be revoked through this endpoint and gets `403 INSUFFICIENT_PERMISSION`; a token whose list has been deleted gets `410 LIST_DELETED`. Returns `204` on success. Revocation is immediate and permanent. To revoke a token you do not hold, use [Revoke Token by ID](#revoke-token-by-id).
 
 ---
 

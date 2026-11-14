@@ -1,5 +1,5 @@
 use leptos::prelude::*;
-use leptos_router::hooks::{use_navigate, use_params_map};
+use leptos_router::hooks::use_navigate;
 use serde::Deserialize;
 use uuid::Uuid;
 
@@ -19,20 +19,49 @@ enum JoinState {
     Error(String),
 }
 
+/// A share link. The token travels in the fragment, which browsers never send to the
+/// server, so it cannot reach a proxy or access log.
+pub fn join_url(origin: &str, token: &str) -> String {
+    format!("{origin}/join#{token}")
+}
+
+/// Reads the token out of the fragment, then drops the fragment from the address bar
+/// and this history entry.
+fn take_token_from_fragment() -> String {
+    let Some(window) = web_sys::window() else {
+        return String::new();
+    };
+    let token = window
+        .location()
+        .hash()
+        .unwrap_or_default()
+        .trim_start_matches('#')
+        .to_string();
+    if !token.is_empty()
+        && let Ok(history) = window.history()
+    {
+        let _ = history.replace_state_with_url(&wasm_bindgen::JsValue::NULL, "", Some("/join"));
+    }
+    token
+}
+
 #[component]
 pub fn JoinView(store: ItemStore) -> impl IntoView {
-    let params = use_params_map();
     let navigate = use_navigate();
     let state = RwSignal::new(JoinState::Loading);
 
-    let token_val = params.with_untracked(|p| p.get("token").unwrap_or_default());
+    let token_val = take_token_from_fragment();
     let config = FrontendConfig::get();
     let token_for_accept = token_val.clone();
 
     leptos::task::spawn_local(async move {
-        let url = format!("{}/api/tokens/info?token={}", config.api_url, token_val);
+        let url = format!("{}/api/tokens/info", config.api_url);
         let result: Result<TokenInfo, String> = async {
+            if token_val.is_empty() {
+                return Err("This link has no invite token in it.".to_string());
+            }
             let resp = gloo_net::http::Request::get(&url)
+                .header("Authorization", &format!("Bearer {token_val}"))
                 .send()
                 .await
                 .map_err(|e| format!("Network error: {:?}", e))?;
