@@ -11,7 +11,7 @@ shared = { path = "../shared" }
 
 anyhow = "1"
 axum = { version = "0.8", features = ["ws"] }
-base64-url = "3"
+base64-url = "4"
 chrono = { version = "0.4", features = ["serde"] }
 dotenvy = "0.15"
 futures = "0.3"
