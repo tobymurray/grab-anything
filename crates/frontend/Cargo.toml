@@ -8,7 +8,7 @@ shared = { path = "../shared" }
 
 console_error_panic_hook = "0.1"
 futures = { version ="0.3", default-features = false, features = ["async-await"] }
-gloo-net = { version = "0.7", features = ["websocket"] }
+gloo-net = { version = "0.8", features = ["websocket"] }
 gloo-timers = { version = "0.4", features = ["futures"] }
 indexed-db = "0.4"
 js-sys = "0.3"
