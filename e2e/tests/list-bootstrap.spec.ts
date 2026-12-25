@@ -41,6 +41,27 @@ test.describe("List bootstrap under enforced auth", () => {
     expect(errors, `Console errors: ${JSON.stringify(errors)}`).toHaveLength(0);
   });
 
+  test("a token that never reached IndexedDB is recovered after a reload", async ({ page }) => {
+    const listId = await navigateToList(page, `Unsaved-${Date.now()}`);
+    const token = await waitForToken(page, listId);
+    await page.evaluate(
+      (id) =>
+        new Promise<void>((resolve, reject) => {
+          const open = indexedDB.open("database", 6);
+          open.onerror = () => reject(open.error);
+          open.onsuccess = () => {
+            const tx = open.result.transaction("tokens", "readwrite");
+            tx.objectStore("tokens").delete(id);
+            tx.oncomplete = () => (open.result.close(), resolve());
+            tx.onerror = () => reject(tx.error);
+          };
+        }),
+      listId
+    );
+    await page.reload();
+    expect(await waitForToken(page, listId)).toBe(token);
+  });
+
   test("offline edits across two lists sync per list when back online", async ({ page }) => {
     const nameA = `MultiA-${Date.now()}`;
     const listA = await navigateToList(page, nameA);
@@ -225,6 +246,31 @@ test.describe("List bootstrap under enforced auth", () => {
 
     await expect.poll(async () => (await apiItems(token)).map((i) => i.title), { timeout: 15_000 }).toContain(
       "New title"
+    );
+  });
+});
+
+test.describe("List bootstrap with a lost response", () => {
+  // In WebKit, page.route does not see requests from a page a service worker controls.
+  test.use({ serviceWorkers: "block" });
+
+  test("a list whose registration response is lost still gets its token", async ({ page }) => {
+    let dropped = 0;
+    await page.route("**/api/lists", async (route) => {
+      if (route.request().method() === "POST" && dropped === 0) {
+        dropped++;
+        await route.fetch();
+        await route.abort();
+      } else {
+        await route.continue();
+      }
+    });
+    const listId = await navigateToList(page, `Lost-${Date.now()}`);
+    const token = await waitForToken(page, listId);
+    expect(dropped).toBe(1);
+    await addItem(page, "Still syncs");
+    await expect.poll(async () => (await apiItems(token)).map((i) => i.title), { timeout: 15_000 }).toContain(
+      "Still syncs"
     );
   });
 });

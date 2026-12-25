@@ -33,6 +33,8 @@ pub struct AppState {
     /// How long the WebSocket handler waits for the initial `Auth` message before
     /// closing the connection.  Defaults to 5 s; tests use a shorter value.
     pub ws_auth_timeout: Duration,
+    /// A WebSocket that sends nothing for this long, not even a reply to our pings, is closed.
+    pub ws_idle_timeout: Duration,
     /// When `false`, all auth checks are bypassed (BOOTSTRAP_AUTH=off).
     pub auth_required: bool,
 }
@@ -56,6 +58,7 @@ impl AppState {
             ws_client_count: Arc::new(AtomicUsize::new(0)),
             mutation_count: Arc::new(AtomicU64::new(0)),
             ws_auth_timeout,
+            ws_idle_timeout: Duration::from_secs(90),
             auth_required: true,
         }
     }

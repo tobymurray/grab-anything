@@ -45,6 +45,8 @@ pub struct ItemStore {
     gap_detected: RwSignal<u64>,
     sync_in_flight: StoredValue<bool>,
     unclaimable_lists: StoredValue<HashSet<Uuid>>,
+    /// First tokens generated for this device's lists, until they are safely in IndexedDB.
+    claims: StoredValue<HashMap<Uuid, String>>,
     /// Lists whose token the server rejected; kept locally but no longer synced.
     revoked_lists: StoredValue<HashSet<Uuid>>,
     /// Highest `updated_at` this device has stamped, so stamps never go backwards.
@@ -211,6 +213,7 @@ impl ItemStore {
             gap_detected,
             sync_in_flight: StoredValue::new(false),
             unclaimable_lists: StoredValue::new(HashSet::new()),
+            claims: StoredValue::new(claims_read()),
             revoked_lists: StoredValue::new(HashSet::new()),
             last_stamp: StoredValue::new(0),
             newer_server_protocol: RwSignal::new(None),
@@ -350,6 +353,10 @@ impl ItemStore {
                             flat.push(t.token);
                         }
                         log_debug!("🔑 Seeded {} token(s) from IndexedDB", flat.len());
+                        store
+                            .claims
+                            .update_value(|c| c.retain(|id, _| !by_list.contains_key(id)));
+                        claims_write(&store.claims.get_value());
                         store.tokens_by_list.set(by_list);
                         store.known_tokens.set(flat);
                         store.storage_ready.set_value(true);
@@ -711,6 +718,7 @@ impl ItemStore {
             c.remove(&list_id);
         });
         cursors_write(&self.cursors.get_value());
+        self.drop_claim(list_id);
         if self.current_list_id.get_untracked() == list_id {
             self.current_list_id.set(Uuid::nil());
         }
@@ -758,31 +766,46 @@ impl ItemStore {
         }
         let list = self.list_from_state_or_pending_add(list_id)?;
 
-        log_debug!("🪪 Registering list {} with the server and minting its token", list_id);
-        if let Err(_e) = self.sync.register_list(&list).await {
-            log_debug!("⚠️  Could not register list {}: {}", list_id, _e);
-            return None;
-        }
-        match self.sync.mint_bootstrap_token(list_id).await {
-            Ok(minted) => {
-                self.remember_token(list_id, minted.token.clone(), minted.permission);
-                Some(minted.token)
+        // Saved before the request: if the response is lost, the retry must present the same token.
+        let token = self.claims.with_value(|c| c.get(&list_id).cloned()).unwrap_or_else(|| {
+            let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+            self.claims.update_value(|c| {
+                c.insert(list_id, token.clone());
+            });
+            claims_write(&self.claims.get_value());
+            token
+        });
+
+        log_debug!("🪪 Registering list {} with the server", list_id);
+        match self.sync.register_list(&list, &token).await {
+            Ok(()) => {
+                // The claim stays until the token is seen in IndexedDB: that write may not finish.
+                self.remember_token(list_id, token.clone(), "write".to_string());
+                Some(token)
+            }
+            Err(SyncError::ListDeleted) => {
+                self.forget_list(list_id);
+                None
             }
             Err(e) => {
                 if list_already_claimed(&e) {
-                    log_debug!(
-                        "🔒 List {} already has tokens on the server; not ours to claim",
-                        list_id
-                    );
+                    log_debug!("🔒 List {} belongs to another device; not ours to claim", list_id);
                     self.unclaimable_lists.update_value(|u| {
                         u.insert(list_id);
                     });
                 } else {
-                    log_debug!("⚠️  Could not mint bootstrap token for {}: {}", list_id, e);
+                    log_debug!("⚠️  Could not register list {}: {}", list_id, e);
                 }
                 None
             }
         }
+    }
+
+    fn drop_claim(&self, list_id: Uuid) {
+        self.claims.update_value(|c| {
+            c.remove(&list_id);
+        });
+        claims_write(&self.claims.get_value());
     }
 
     fn list_from_state_or_pending_add(&self, list_id: Uuid) -> Option<List> {
@@ -1343,7 +1366,7 @@ enum SyncScope {
 }
 
 fn list_already_claimed(e: &SyncError) -> bool {
-    matches!(e, SyncError::ClientError { status: 400, .. })
+    matches!(e, SyncError::ClientError { status: 409, .. })
 }
 
 fn reconnect_ws_when_tokens_change(known_tokens: RwSignal<Vec<String>>, ws: WebSocketService) {
@@ -1392,20 +1415,37 @@ async fn refresh_service_worker() {
 
 /// `v1` cursors can be higher than the list's numbering, which would hide edits.
 const CURSORS_KEY: &str = "sync_cursors:v2";
+const CLAIMS_KEY: &str = "list_claims:v1";
 
 fn cursors_read() -> HashMap<Uuid, i64> {
+    storage_read(CURSORS_KEY)
+}
+
+fn cursors_write(cursors: &HashMap<Uuid, i64>) {
+    storage_write(CURSORS_KEY, cursors);
+}
+
+fn claims_read() -> HashMap<Uuid, String> {
+    storage_read(CLAIMS_KEY)
+}
+
+fn claims_write(claims: &HashMap<Uuid, String>) {
+    storage_write(CLAIMS_KEY, claims);
+}
+
+fn storage_read<T: serde::de::DeserializeOwned>(key: &str) -> HashMap<Uuid, T> {
     web_sys::window()
         .and_then(|w| w.local_storage().ok().flatten())
-        .and_then(|s| s.get_item(CURSORS_KEY).ok().flatten())
+        .and_then(|s| s.get_item(key).ok().flatten())
         .and_then(|json| serde_json::from_str(&json).ok())
         .unwrap_or_default()
 }
 
-fn cursors_write(cursors: &HashMap<Uuid, i64>) {
+fn storage_write<T: serde::Serialize>(key: &str, map: &HashMap<Uuid, T>) {
     if let Some(storage) = web_sys::window().and_then(|w| w.local_storage().ok().flatten())
-        && let Ok(json) = serde_json::to_string(cursors)
+        && let Ok(json) = serde_json::to_string(map)
     {
-        let _ = storage.set_item(CURSORS_KEY, &json);
+        let _ = storage.set_item(key, &json);
     }
 }
 

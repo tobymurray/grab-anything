@@ -38,7 +38,7 @@ The server never returns `401`. The full code list is in [Error Handling](#error
 
 As in Matrix, loss of membership is delivered as data (the tombstone) rather than as an opaque auth failure, and every error carries an `errcode`.
 
-**Unauthenticated endpoints.** `GET /health`, `GET /api/versions`, `POST /api/lists` (the only unauthenticated write; see [Create List](#create-list)), `POST /api/lists/{list_id}/tokens` (bootstrap, only while the list has zero tokens), and the token endpoints that verify the presented bearer token themselves (`/tokens/authorized`, `/api/tokens/revoke`, `/api/tokens/info`). `GET /api/lists/{list_id}/tokens` and `DELETE /api/lists/{list_id}/tokens/{token_id}` are ordinary protected endpoints (bearer header). The WebSocket upgrade itself is unauthenticated; auth happens in-band immediately afterwards (see [WebSocket API](#websocket-api)).
+**Unauthenticated endpoints.** `GET /health`, `GET /api/versions`, `POST /api/lists` (the only unauthenticated write; see [Create List](#create-list)), and the token endpoints that verify the presented bearer token themselves (`/tokens/authorized`, `/api/tokens/revoke`, `/api/tokens/info`). `GET /api/lists/{list_id}/tokens` and `DELETE /api/lists/{list_id}/tokens/{token_id}` are ordinary protected endpoints (bearer header). The WebSocket upgrade itself is unauthenticated; auth happens in-band immediately afterwards (see [WebSocket API](#websocket-api)).
 
 **Opt-out (not recommended).** Setting the environment variable `BOOTSTRAP_AUTH=off` on the backend disables all token checks: every request is treated as a `write` token for the nil list, and WebSocket clients skip the Auth handshake and receive every broadcast. The server logs `BOOTSTRAP_AUTH=off — authentication bypassed` at startup. This exists only to bootstrap an already-deployed instance that predates tokens; set it back to `on` once every device holds a token. The default (`BOOTSTRAP_AUTH` unset or any value other than `off`) is enforced.
 
@@ -55,7 +55,8 @@ Backend behaviour that shows up in the API is controlled by environment variable
 | `BOOTSTRAP_AUTH` | `on` | `off` disables all token checks (see [Authentication](#authentication)) and removes list scoping from `/api/sync` (see [Mutation Sync](#mutation-sync)). |
 | `CORS_ORIGINS` | `http://localhost:8080` | Allowed origins (see [CORS](#cors)). |
 | `RATE_LIMIT_PER_MINUTE` / `RATE_LIMIT_UNAUTH_PER_MINUTE` | `600` / `60` | Per-client request budgets; `0` disables. |
-| `TRUST_PROXY_HEADERS` | `off` | Use `X-Forwarded-For` for rate-limit buckets. |
+| `WS_MAX_CONNECTIONS_PER_CLIENT` | `50` | WebSocket connections one client may hold open; more get `429`. `0` disables. |
+| `TRUST_PROXY_HEADERS` | `off` | Use `X-Forwarded-For` to tell clients apart for the two limits above. |
 | `MUTATION_RETENTION_DAYS` | `30` | Mutation-log rows older than this are pruned by compaction and the affected lists' `compaction_floor` raised, which is what makes a stale client receive `reset: true`. `0` keeps the whole log (no floor ever rises). |
 | `COMPACTION_INTERVAL_SECS` | `3600` | Seconds between mutation-log compaction passes (see [Log Compaction](#log-compaction)). `0` disables compaction entirely. |
 
@@ -105,7 +106,7 @@ GET /api/versions
 **Response:**
 ```json
 {
-  "protocol": 1,
+  "protocol": 2,
   "server": "0.1.0"
 }
 ```
@@ -183,15 +184,17 @@ Content-Type: application/json
   "id": "660e8400-e29b-41d4-a716-446655440000",
   "name": "Work Tasks",
   "position": "a1",
-  "is_default": false
+  "is_default": false,
+  "token": "5f0c4b1e9d7a4c38a2b6e1f09c3d7a55",
+  "device_id": "optional-device-id"
 }
 ```
 
-**No token required.** This is the only unauthenticated write in the API and is the bootstrap step for a brand-new list: the client generates a UUID, creates the list here, then immediately mints its first token with [`POST /api/lists/{list_id}/tokens`](#create-bootstrap-token-unauthenticated). Until that token exists nobody (including the creator) can read or modify the list through the authenticated endpoints.
+**No token required.** This is the only unauthenticated write in the API and is the bootstrap step for a brand-new list: the client generates a UUID and the list's first `write` token, and the server stores both in one transaction, so a list never exists without a token. `token` must be 22 to 64 characters of `A-Z a-z 0-9 - _` and must come from a cryptographic random source with at least 128 bits; the server stores only its SHA-256 hash.
 
-Idempotent on `id`: if a list with the given ID already exists the existing list is returned unchanged. The server sets `created_at` / `updated_at`.
+Idempotent: repeating the request with the same `id` and `token` returns the existing list unchanged, so a client that lost the response can retry. If the ID is taken and `token` is not a valid token of that list, the answer is `409 LIST_TAKEN`. The server sets `created_at` / `updated_at`.
 
-`name` must be at most 1000 chars with no control characters and `position` must be a valid [order key](#order-keys-positions); either failing yields `400 BAD_REQUEST`. If the ID carries a deletion tombstone (the list was deleted earlier) the request is rejected with `400 BAD_REQUEST` (`List <id> was deleted`) — deleted lists cannot be resurrected.
+`name` must be at most 1000 chars with no control characters and `position` must be a valid [order key](#order-keys-positions); either failing yields `400 BAD_REQUEST`. Deleted lists cannot be resurrected: the list's own token gets `410 LIST_DELETED`, any other token `409 LIST_TAKEN`.
 
 Creating the list applies and logs a `ListAdd` mutation, which becomes **sequence number 1** of the new list, and broadcasts it as a `Mutated` frame (`device_id: "api"`) to any WebSocket client already subscribed to that list ID.
 
@@ -228,7 +231,7 @@ Content-Type: application/json
   ],
   "since": 41,
   "device_id": "frontend-abc123",
-  "protocol": 1
+  "protocol": 2
 }
 ```
 
@@ -268,7 +271,7 @@ Request body is `shared::SyncRequest { mutations, since: Option<i64>, device_id:
   "cursor": 44,
   "snapshot": null,
   "reset": false,
-  "protocol": 1
+  "protocol": 2
 }
 ```
 
@@ -298,7 +301,7 @@ Snapshot case (`since` was `null`, or below the list's compaction floor — then
     ]
   },
   "reset": false,
-  "protocol": 1
+  "protocol": 2
 }
 ```
 
@@ -340,22 +343,6 @@ Rules 1 and 2 leave holes in `list_seq` within the retained history; that is exp
 ---
 
 ### Capability Tokens
-
-#### Create Bootstrap Token (unauthenticated)
-```http
-POST /api/lists/{list_id}/tokens
-Content-Type: application/json
-
-{
-  "permission": "write",
-  "device_id": "optional-device-id",
-  "expires_at": null
-}
-```
-
-Creates the **first** token for a list. Works only while **zero tokens exist** for the list. Once any token exists this returns `400 BAD_REQUEST` (`Tokens already exist. Use authenticated endpoint with write permission.`). Returns `404 NOT_FOUND` if the list does not exist and `400 BAD_REQUEST` (`Invalid permission`) if `permission` is not `read`/`write`.
-
-The raw token is returned once; the server stores only its SHA-256 hash.
 
 #### Create Token (authenticated)
 ```http
@@ -476,13 +463,13 @@ The HTTP upgrade carries no credentials. Authentication happens **in-band** imme
 1. Client connects. The server starts a **5-second** auth timer.
 2. Client sends a text frame with one or more raw (un-hashed) capability tokens and its `PROTOCOL_VERSION`:
    ```json
-   {"type": "Auth", "tokens": ["Zm9vYmFyYmF6cXV4MTIzNDU2", "..."], "protocol": 1}
+   {"type": "Auth", "tokens": ["Zm9vYmFyYmF6cXV4MTIzNDU2", "..."], "protocol": 2}
    ```
    `protocol` is optional; a client from before versioning omits it and is treated as `0`. Any other frames received during the window are ignored.
 3. Server verifies each token. Invalid, expired, or revoked tokens are skipped (logged server-side); the `list_id` of each valid token is added to the connection's subscription set.
 4. Server replies:
    ```json
-   {"type": "AuthAck", "subscribed_lists": ["660e8400-e29b-41d4-a716-446655440000"], "protocol": 1}
+   {"type": "AuthAck", "subscribed_lists": ["660e8400-e29b-41d4-a716-446655440000"], "protocol": 2}
    ```
    `subscribed_lists` may be empty if no token verified; the connection stays open but receives and accepts nothing. `protocol` is the server's `PROTOCOL_VERSION`. If it differs from the client's the server logs a warning (`WS client protocol differs`) but still acks; the WebSocket never rejects on version. The client compares `AuthAck.protocol` with its own and, when the server is newer, updates itself (see [Rolling upgrades](#rolling-upgrades)).
 5. If no `Auth` frame arrives within 5 s, or the client closes first, the server closes the socket.
@@ -495,13 +482,13 @@ All WebSocket messages are **internally tagged** with a `type` property (`#[serd
 
 #### Auth (client → server)
 ```json
-{"type": "Auth", "tokens": ["<raw token>", "<raw token>"], "protocol": 1}
+{"type": "Auth", "tokens": ["<raw token>", "<raw token>"], "protocol": 2}
 ```
 `protocol` (u32) is the client's `shared::PROTOCOL_VERSION`; optional, `0` when absent.
 
 #### AuthAck (server → client)
 ```json
-{"type": "AuthAck", "subscribed_lists": ["<list uuid>", "<list uuid>"], "protocol": 1}
+{"type": "AuthAck", "subscribed_lists": ["<list uuid>", "<list uuid>"], "protocol": 2}
 ```
 `protocol` (u32) is the server's `shared::PROTOCOL_VERSION`; always present.
 
@@ -667,7 +654,8 @@ Success is `200` (JSON body) or `204` (no body: item delete, token revoke). Ever
 | `LIST_DELETED` | `410` | The token is valid but its list has been deleted (tombstoned); also `GET /api/tokens/info` when the list row is gone. Clients should drop the list locally |
 | `INSUFFICIENT_PERMISSION` | `403` | `read` token on a write operation; or a token for a different list on the token-management endpoints (`POST /api/lists/{list_id}/tokens/authorized`, `GET /api/lists/{list_id}/tokens`, `DELETE /api/lists/{list_id}/tokens/{token_id}`) |
 | `FORBIDDEN` | `403` | Token is valid but the target belongs to another list: an item in another list, or a `/api/sync` mutation whose `list_id` is not the token's |
-| `BAD_REQUEST` | `400` | Invalid text or order key; FK violation or tombstone during `/api/sync`; `POST /api/lists` for a tombstoned list ID; `POST /api/items` with `BOOTSTRAP_AUTH=off`; bootstrap token when tokens already exist; invalid `permission` on the bootstrap token endpoint |
+| `BAD_REQUEST` | `400` | Invalid text or order key; FK violation or tombstone during `/api/sync`; `POST /api/items` with `BOOTSTRAP_AUTH=off`; malformed `token` on `POST /api/lists` |
+| `LIST_TAKEN` | `409` | `POST /api/lists` for a list ID that is already in use, with a token that is not one of that list's |
 | `PROTOCOL_UNSUPPORTED` | `400` | `POST /api/sync` with a `protocol` newer than the server's `PROTOCOL_VERSION`; nothing is applied. Retriable: the client waits for the server to be updated (see [Rolling upgrades](#rolling-upgrades)) |
 | `NOT_FOUND` | `404` | Item or list does not exist (`/api/sync` when a snapshot is needed but the un-tombstoned list row is gone); `DELETE /api/lists/{list_id}/tokens/{token_id}` when no token with that id belongs to the list |
 | `DATABASE_ERROR` | `500` | Database error |

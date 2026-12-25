@@ -50,8 +50,7 @@ fn item(list_id: Uuid, title: &str, position: &str, updated_at: i64) -> Item {
 }
 
 async fn create_list(app: &Router, id: Uuid) {
-    let body =
-        serde_json::json!({ "id": id, "name": "Groceries", "position": fractional::first_key(), "is_default": false });
+    let body = serde_json::json!({ "id": id, "name": "Groceries", "position": fractional::first_key(), "is_default": false, "token": Uuid::new_v4().simple().to_string() });
     let resp = app
         .clone()
         .oneshot(

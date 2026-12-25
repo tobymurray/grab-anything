@@ -82,10 +82,59 @@ impl RateLimiter {
     }
 }
 
+/// Caps how many connections one client may hold open at once; 0 disables.
+#[derive(Clone)]
+pub struct ConnectionLimiter {
+    open: Arc<Mutex<HashMap<String, u32>>>,
+    max: u32,
+}
+
+/// One open connection; dropping it frees the slot.
+pub struct ConnectionSlot {
+    open: Arc<Mutex<HashMap<String, u32>>>,
+    key: String,
+}
+
+impl ConnectionLimiter {
+    pub fn new(max: u32) -> Self {
+        Self {
+            open: Arc::default(),
+            max,
+        }
+    }
+
+    /// Returns `None` if `key` already holds the maximum number of connections.
+    pub fn acquire(&self, key: &str) -> Option<ConnectionSlot> {
+        let mut open = self.open.lock().unwrap_or_else(|e| e.into_inner());
+        let count = open.entry(key.to_string()).or_insert(0);
+        if self.max != 0 && *count >= self.max {
+            return None;
+        }
+        *count += 1;
+        Some(ConnectionSlot {
+            open: self.open.clone(),
+            key: key.to_string(),
+        })
+    }
+}
+
+impl Drop for ConnectionSlot {
+    fn drop(&mut self) {
+        let mut open = self.open.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(count) = open.get_mut(&self.key) {
+            *count -= 1;
+            if *count == 0 {
+                open.remove(&self.key);
+            }
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct RateLimits {
     pub general: RateLimiter,
     pub unauthenticated: RateLimiter,
+    pub ws_connections: ConnectionLimiter,
     pub trust_proxy_headers: bool,
 }
 
@@ -94,6 +143,7 @@ impl RateLimits {
         Self {
             general: RateLimiter::per_minute(0),
             unauthenticated: RateLimiter::per_minute(0),
+            ws_connections: ConnectionLimiter::new(0),
             trust_proxy_headers: false,
         }
     }
@@ -102,7 +152,7 @@ impl RateLimits {
 pub fn is_unauthenticated_route(method: &Method, matched: &str) -> bool {
     matches!(
         (method, matched),
-        (&Method::POST, "/api/lists") | (&Method::POST, "/api/lists/{list_id}/tokens") | (&Method::GET, "/api/ws")
+        (&Method::POST, "/api/lists") | (&Method::GET, "/api/ws")
     )
 }
 
@@ -120,7 +170,7 @@ pub fn client_key(headers: &HeaderMap, peer: Option<SocketAddr>, trust_proxy_hea
     }
 }
 
-pub async fn limit(State(limits): State<RateLimits>, req: Request, next: Next) -> Response {
+pub async fn limit(State(limits): State<RateLimits>, mut req: Request, next: Next) -> Response {
     let matched = req
         .extensions()
         .get::<MatchedPath>()
@@ -131,25 +181,35 @@ pub async fn limit(State(limits): State<RateLimits>, req: Request, next: Next) -
     } else {
         &limits.general
     };
-    if limiter.is_disabled() {
-        return next.run(req).await;
-    }
 
     let peer = req.extensions().get::<ConnectInfo<SocketAddr>>().map(|c| c.0);
     let key = client_key(req.headers(), peer, limits.trust_proxy_headers);
 
     match limiter.check(&key) {
-        Ok(()) => next.run(req).await,
+        Ok(()) => {
+            if matched == "/api/ws" {
+                let Some(slot) = limits.ws_connections.acquire(&key) else {
+                    tracing::warn!(client = %key, "Too many open WebSocket connections");
+                    return too_many_requests(Duration::from_secs(60), "Too many open connections");
+                };
+                req.extensions_mut().insert(Arc::new(slot));
+            }
+            next.run(req).await
+        }
         Err(retry_after) => {
             tracing::warn!(client = %key, route = %matched, "Rate limit exceeded");
-            (
-                StatusCode::TOO_MANY_REQUESTS,
-                [("retry-after", retry_after.as_secs().to_string())],
-                "Too many requests",
-            )
-                .into_response()
+            too_many_requests(retry_after, "Too many requests")
         }
     }
+}
+
+fn too_many_requests(retry_after: Duration, message: &'static str) -> Response {
+    (
+        StatusCode::TOO_MANY_REQUESTS,
+        [("retry-after", retry_after.as_secs().to_string())],
+        message,
+    )
+        .into_response()
 }
 
 #[cfg(test)]
@@ -207,6 +267,22 @@ mod tests {
     }
 
     #[test]
+    fn connection_slots_are_per_client_and_freed_on_drop() {
+        let l = ConnectionLimiter::new(2);
+        let a1 = l.acquire("a").unwrap();
+        let _a2 = l.acquire("a").unwrap();
+        assert!(l.acquire("a").is_none());
+        let b = l.acquire("b").unwrap();
+        drop(a1);
+        assert!(l.acquire("a").is_some());
+        drop(b);
+        assert!(
+            !l.open.lock().unwrap().contains_key("b"),
+            "an idle client leaves no entry"
+        );
+    }
+
+    #[test]
     fn client_key_prefers_forwarded_only_when_trusted() {
         let mut headers = HeaderMap::new();
         headers.insert("x-forwarded-for", "203.0.113.9, 10.0.0.1".parse().unwrap());
@@ -227,7 +303,6 @@ mod tests {
     #[test]
     fn route_classification() {
         assert!(is_unauthenticated_route(&Method::POST, "/api/lists"));
-        assert!(is_unauthenticated_route(&Method::POST, "/api/lists/{list_id}/tokens"));
         assert!(is_unauthenticated_route(&Method::GET, "/api/ws"));
         assert!(!is_unauthenticated_route(&Method::GET, "/api/lists"));
         assert!(!is_unauthenticated_route(&Method::POST, "/api/sync"));

@@ -26,20 +26,21 @@ async fn build_test_app() -> (Router, AppState) {
             post(handlers::update_item).delete(handlers::delete_item),
         )
         .route("/api/lists", get(handlers::get_lists).post(handlers::create_list))
-        .route("/api/lists/{list_id}/tokens", post(handlers::create_list_token))
         .route("/api/sync", post(handlers::sync_mutations))
         .with_state(state.clone());
 
     (app, state)
 }
 
-/// POST /api/lists to create a list, returns the list_id.
-async fn create_list(app: Router, list_id: Uuid) {
+/// POST /api/lists to create a list; returns its first write token.
+async fn create_list(app: Router, list_id: Uuid) -> String {
+    let token = Uuid::new_v4().simple().to_string();
     let body = serde_json::json!({
         "id": list_id,
         "name": "Test List",
         "position": "a0",
-        "is_default": false
+        "is_default": false,
+        "token": token
     });
 
     let resp = app
@@ -55,33 +56,7 @@ async fn create_list(app: Router, list_id: Uuid) {
         .unwrap();
 
     assert_eq!(resp.status(), StatusCode::OK, "create_list helper failed");
-}
-
-/// Create a bootstrap (first) capability token for `list_id`, returns the raw token string.
-async fn bootstrap_token(app: Router, list_id: Uuid, permission: &str) -> String {
-    let body = serde_json::json!({
-        "permission": permission,
-        "expires_at": null,
-        "device_id": null
-    });
-
-    let resp = app
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri(format!("/api/lists/{list_id}/tokens"))
-                .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(serde_json::to_vec(&body).unwrap()))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-
-    assert_eq!(resp.status(), StatusCode::OK, "bootstrap_token helper failed");
-
-    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
-    let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-    value["token"].as_str().unwrap().to_string()
+    token
 }
 
 // ─── 403 without token ───────────────────────────────────────────────────────
@@ -161,11 +136,8 @@ async fn test_get_lists_bearer_token_returns_200_and_filters_to_one_list() {
     let (app, _state) = build_test_app().await;
     let list_id = Uuid::new_v4();
 
-    // Step 1: create list (unauthenticated — bootstrap route)
-    create_list(app.clone(), list_id).await;
-
-    // Step 2: create bootstrap write token
-    let token = bootstrap_token(app.clone(), list_id, "write").await;
+    // Create the list (unauthenticated) with its first write token
+    let token = create_list(app.clone(), list_id).await;
 
     // Step 3: GET /api/lists with Bearer token
     let resp = app
@@ -197,8 +169,7 @@ async fn test_get_lists_query_param_token_is_rejected() {
     let (app, _state) = build_test_app().await;
     let list_id = Uuid::new_v4();
 
-    create_list(app.clone(), list_id).await;
-    let token = bootstrap_token(app.clone(), list_id, "write").await;
+    let token = create_list(app.clone(), list_id).await;
 
     let resp = app
         .oneshot(
@@ -222,11 +193,9 @@ async fn test_get_lists_wrong_list_token_returns_correct_list_only() {
     let list_b = Uuid::new_v4();
 
     // Create two independent lists and a token for each.
-    create_list(app.clone(), list_a).await;
-    let token_a = bootstrap_token(app.clone(), list_a, "write").await;
+    let token_a = create_list(app.clone(), list_a).await;
 
-    create_list(app.clone(), list_b).await;
-    let token_b = bootstrap_token(app.clone(), list_b, "write").await;
+    let token_b = create_list(app.clone(), list_b).await;
 
     // Token A should only see list A.
     let resp = app
@@ -273,7 +242,7 @@ async fn test_read_only_token_cannot_create_item() {
 
     create_list(app.clone(), list_id).await;
 
-    // Issue a read-only token directly via the DB (bootstrap endpoint always creates write tokens).
+    // Issue a read-only token directly via the DB.
     let read_token = create_token(state.db.pool(), list_id, Permission::Read, None, None)
         .await
         .unwrap();
@@ -303,11 +272,9 @@ async fn test_delete_item_in_other_list_returns_403() {
     let list_a = Uuid::new_v4();
     let list_b = Uuid::new_v4();
 
-    create_list(app.clone(), list_a).await;
-    let token_a = bootstrap_token(app.clone(), list_a, "write").await;
+    let token_a = create_list(app.clone(), list_a).await;
 
-    create_list(app.clone(), list_b).await;
-    let token_b = bootstrap_token(app.clone(), list_b, "write").await;
+    let token_b = create_list(app.clone(), list_b).await;
 
     // Create an item in list_b directly via token_b.
     let body = serde_json::json!({ "title": "item in list B" });
@@ -358,8 +325,7 @@ async fn test_sync_rejects_mutation_for_wrong_list() {
     let list_a = Uuid::new_v4();
     let list_b = Uuid::new_v4();
 
-    create_list(app.clone(), list_a).await;
-    let token_a = bootstrap_token(app.clone(), list_a, "write").await;
+    let token_a = create_list(app.clone(), list_a).await;
 
     // list_b is not created on the server — a rogue client pretends it exists.
     let mutation = shared::Mutation::ListAdd(shared::List {
@@ -400,11 +366,9 @@ async fn test_sync_returns_only_mutations_for_token_list() {
     let list_b = Uuid::new_v4();
 
     // Seed both lists.
-    create_list(app.clone(), list_a).await;
-    let token_a = bootstrap_token(app.clone(), list_a, "write").await;
+    let token_a = create_list(app.clone(), list_a).await;
 
-    create_list(app.clone(), list_b).await;
-    let token_b = bootstrap_token(app.clone(), list_b, "write").await;
+    let token_b = create_list(app.clone(), list_b).await;
 
     // Sync an item into list_b via token_b.
     let item_b = shared::Item {

@@ -105,6 +105,7 @@ export default async function globalSetup() {
         CORS_ORIGINS: `http://localhost:${FRONTEND_PORT}`,
         RATE_LIMIT_PER_MINUTE: "0",
         RATE_LIMIT_UNAUTH_PER_MINUTE: "0",
+        WS_MAX_CONNECTIONS_PER_CLIENT: "0",
         RUST_LOG: "backend=info",
       },
       stdio: ["ignore", "pipe", "pipe"],

@@ -178,6 +178,8 @@ struct CreateListPayload<'a> {
     name: &'a str,
     position: &'a str,
     is_default: bool,
+    token: &'a str,
+    device_id: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -233,36 +235,22 @@ impl SyncService {
             .map_err(|e| SyncError::SerializationError(format!("JSON parse error: {:?}", e)))
     }
 
-    pub async fn register_list(&self, list: &List) -> Result<(), SyncError> {
+    /// Creates `list` on the server with `token` as its first write token. Safe to repeat.
+    pub async fn register_list(&self, list: &List, token: &str) -> Result<(), SyncError> {
         let url = FrontendConfig::get().api_endpoint("lists");
         let payload = CreateListPayload {
             id: list.id,
             name: &list.name,
             position: &list.position,
             is_default: list.is_default,
+            token,
+            device_id: crate::device_id::get_or_create_device_id(),
         };
         let request = gloo_net::http::Request::post(&url)
             .json(&payload)
             .map_err(|e| SyncError::SerializationError(format!("JSON serialize error: {:?}", e)))?;
         ok_or_error(request.send().await, "Failed to register list").await?;
         Ok(())
-    }
-
-    pub async fn mint_bootstrap_token(&self, list_id: Uuid) -> Result<TokenResponse, SyncError> {
-        let url = format!("{}/api/lists/{}/tokens", FrontendConfig::get().api_url, list_id);
-        let payload = serde_json::json!({
-            "permission": "write",
-            "expires_at": null,
-            "device_id": crate::device_id::get_or_create_device_id()
-        });
-        let request = gloo_net::http::Request::post(&url)
-            .json(&payload)
-            .map_err(|e| SyncError::SerializationError(format!("JSON serialize error: {:?}", e)))?;
-        let response = ok_or_error(request.send().await, "Failed to mint bootstrap token").await?;
-        response
-            .json()
-            .await
-            .map_err(|e| SyncError::SerializationError(format!("JSON parse error: {:?}", e)))
     }
 
     pub async fn mint_share_token(
