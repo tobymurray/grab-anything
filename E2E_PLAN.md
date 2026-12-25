@@ -53,8 +53,8 @@ The bootstrap token endpoint (`POST /api/tokens/:list_id`) requires no auth for 
 | `create multiple items` | Enter several items in sequence, all appear |
 | `complete item via checkbox` | Click checkbox, item gets strikethrough / moves to completed |
 | `uncomplete item` | Uncheck completed item, it returns to active |
-| `edit item title via double-click` | Double-click title, edit in-place, press Enter, updated title shown |
-| `edit item title — press Escape cancels` | Double-click, type, press Escape, original title unchanged |
+| `item-details.spec.ts` | Click the summary to expand, edit summary and notes in place, Enter/Escape/click collapses |
+| `Escape in the summary discards that edit` | Expand, type, press Escape, original title unchanged |
 | `delete item` | Click delete button, item disappears |
 | `empty state` | List with no items shows appropriate empty message |
 
@@ -92,7 +92,7 @@ Uses Playwright's `browser.newPage()` to open a second tab in the same browser c
 | `item created in tab A appears in tab B` | Create item in tab A, assert it appears in tab B within 1s |
 | `item completed in tab A reflects in tab B` | Check item in tab A, assert checkbox state syncs to tab B |
 | `item deleted in tab A disappears from tab B` | Delete item in tab A, assert gone from tab B |
-| `item title edit syncs across tabs` | Double-click edit in tab A, assert updated title in tab B |
+| `item title edit syncs across tabs` | Expand and edit in tab A, assert updated title in tab B |
 | `list created in tab A appears in dashboard of tab B` | Create list in tab A, navigate tab B to `/`, assert new list visible |
 
 **Implementation note**: Two pages in the same `browser.newContext()` share storage but Playwright does not support cross-context IndexedDB seeding. Open both pages from a fresh context; let the first page create the list and seed state, then open the second page to the same URL.

@@ -721,12 +721,6 @@ textarea:focus-visible,
     opacity: 0.6;
 }
 
-@media (max-width: 600px) {
-    .header-bar {
-        flex-wrap: wrap;
-    }
-}
-
 /* Dashboard Styles */
 .dashboard {
     background: white;

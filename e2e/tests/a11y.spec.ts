@@ -57,10 +57,6 @@ test.describe("Accessibility (axe-core, WCAG 2.2 AA)", () => {
     await expect(page.locator("li.item")).toHaveCount(3);
 
     const violations = await runAxe(page);
-    await page.locator("li.item").first().hover();
-    await page.locator("li.item .edit-title").first().click();
-    await expect(page.locator("input.edit")).toBeFocused();
-    violations.push(...(await runAxe(page)));
     await page.locator(".rename-list").click();
     await expect(page.locator("input.rename-input")).toBeFocused();
     violations.push(...(await runAxe(page)));
