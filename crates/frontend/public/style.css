@@ -817,6 +817,7 @@ input:focus-visible,
 }
 
 .todoapp.read-only .drag-handle,
+.todoapp.read-only .edit-title,
 .todoapp.read-only .destroy {
     display: none;
 }

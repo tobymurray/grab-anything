@@ -435,8 +435,9 @@ paths:
         mutations and pulls either the list's mutation log after its cursor or, when it has
         no usable cursor, a snapshot of the list's current state.
 
-        **Requires a `write` token, even for a pull-only sync with an empty `mutations`
-        array.** A `read` token yields 403 `INSUFFICIENT_PERMISSION`. If the token's list
+        A `read` token may pull: send an empty `mutations` array. **Pushing requires a
+        `write` token**; a request with any mutation made with a `read` token yields 403
+        `INSUFFICIENT_PERMISSION` and applies nothing. If the token's list
         has been deleted, every sync for it (push or pull) yields 410 `LIST_DELETED`; the
         client should drop the list locally. On `TOKEN_REVOKED` / `TOKEN_UNKNOWN` /
         `TOKEN_EXPIRED` it should keep the local copy read-only instead.
@@ -642,7 +643,7 @@ paths:
         '403':
           description: |
             Missing/invalid token (`TOKEN_UNKNOWN`, `TOKEN_REVOKED`, `TOKEN_EXPIRED`), a
-            `read` token (`INSUFFICIENT_PERMISSION`), or a mutation targeting a list other
+            `read` token sending mutations (`INSUFFICIENT_PERMISSION`), or a mutation targeting a list other
             than the token's list (`FORBIDDEN`).
           content:
             application/json:
@@ -976,11 +977,14 @@ paths:
            the client compares `AuthAck.protocol` with its own and, when the server is
            newer, updates itself (see "Protocol versioning").
         5. From then on the server forwards only `Mutated` broadcasts whose `list_id` is
-           in the subscription set, and accepts only inbound `Mutate` frames whose
-           mutation `list_id()` is in the set. Mutations for other lists are ignored with a
-           server-side warning (no error is sent to the client). Both `read` and `write`
-           tokens subscribe to broadcasts; the WebSocket path does not currently
-           distinguish read from write for inbound mutations.
+           in the subscription set, and accepts only inbound `Mutate` frames for which the
+           client presented a `write` token for the mutation's `list_id()`. Other mutations
+           are ignored with a server-side warning (no error is sent to the client). Both
+           `read` and `write` tokens subscribe to broadcasts.
+        6. Tokens are verified again on every use. Once a list's token has been revoked or
+           has expired, its inbound mutations are ignored, and instead of forwarding the
+           list's next broadcast the server closes the socket so that the client
+           re-authenticates and learns why over `POST /api/sync`.
 
         **Message Types** (internally tagged via `type`):
         - `Auth` (client -> server): raw capability tokens plus the client's `protocol`
@@ -1743,7 +1747,7 @@ components:
       description: |
         Client -> server: apply `mutation`. The server validates it (`Mutation::validate`;
         an invalid mutation is ignored with a server-side warning), checks that its
-        `list_id()` is in the connection's subscribed set (otherwise ignored), applies and
+        connection holds a valid `write` token for its `list_id()` (otherwise ignored), applies and
         logs it with the list's next `list_seq`, and broadcasts a `Mutated` frame carrying
         that `seq` to every subscriber of the list, including the sender. Failures are
         logged server-side and never reported to the sender.

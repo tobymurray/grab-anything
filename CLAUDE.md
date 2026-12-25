@@ -265,9 +265,19 @@ queued, mirroring the server's rules.
   the local copy but stops syncing that list (`revoked_lists`)
 - Enforced on: `GET/POST /api/items`, `POST/DELETE /api/items/{id}`, `GET /api/lists`,
   `POST /api/sync` (writes additionally call `require_write`). `POST /api/sync` compares
-  every mutation's `list_id()` against the token's list
+  every mutation's `list_id()` against the token's list; a read token may call it to pull,
+  and any mutation in the request makes it a write. `apply_mutation` matches items on `list_id`
+  as well as `id`, since handlers only authorize the `list_id` the mutation claims
 - WebSocket: `ws_auth_phase` in `handlers.rs` runs the timed `Auth`/`AuthAck` handshake
-  and filters broadcasts per list in both directions (`tests/ws_auth_test.rs`)
+  and filters broadcasts per list in both directions (`tests/ws_auth_test.rs`). Inbound
+  mutations need a write token; `SocketGrants` verifies tokens again on every use, so
+  revocation and expiry reach open sockets
+- Read-only lists (`tests/read_only_test.rs`, `e2e/tests/read-only.spec.ts`): the client
+  gets `INSUFFICIENT_PERMISSION` as `SyncError::ReadOnly`, distinct from a revocation.
+  `ItemStore::is_read_only` hides editing in the UI and `apply_unified_mutation` refuses
+  the mutation. Dashboard "Remove" forgets the list on this device only. Snapshots replace
+  the local copy. `import_token` keeps a valid held token unless the link grants more
+  (write beats read, then later expiry)
 - Bootstrap: `POST /api/lists` needs no token; `POST /api/lists/{id}/tokens` mints the
   first token for a list with no auth **only while the list has zero tokens**. After that,
   `POST /api/lists/{id}/tokens/authorized` (write token) is required
@@ -505,7 +515,8 @@ cargo test -p backend
 Integration tests: `tests/sync_integration_test.rs` (FK ordering, idempotency, cascade
 deletes, tombstones, offline sync), `tests/auth_integration_test.rs` (403 without token,
 wrong-list token, read-only token on writes), `tests/ws_auth_test.rs` (auth timeout,
-per-list broadcast filtering), `tests/hardening_test.rs` (rate limits, body limits,
+per-list broadcast filtering), `tests/read_only_test.rs` (what a read token can and cannot
+do over HTTP and WebSocket), `tests/hardening_test.rs` (rate limits, body limits,
 validation, bypass mode, header tokens). `router::build_router` is shared with `main.rs`
 so the tests run the real middleware stack.
 

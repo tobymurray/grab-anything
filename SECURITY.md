@@ -37,12 +37,21 @@ onboarding friction and no identity data on the server.
 - HTTP: the `ExtractToken` extractor (`crates/backend/src/capability.rs`) reads
   `Authorization: Bearer <token>` (never the URL), verifies hash, revocation and expiry,
   and yields the token's `list_id` and permission. Every data handler takes it; writes also
-  call `require_write`. `POST /api/sync` rejects the whole batch if any mutation targets a
-  list other than the token's.
+  call `require_write`. `POST /api/sync` lets a read token pull, but rejects the whole
+  request if a read token sends any mutation. It stops at the first mutation that targets a
+  list other than the token's; earlier ones in the batch, for the token's own list, stay
+  applied.
 - WebSocket: after upgrade the client must send `Auth { tokens }` within 5 s. The server
   replies `AuthAck { subscribed_lists }`, forwards only those lists' broadcasts, and ignores
-  inbound mutations for other lists.
-- Tests: `tests/auth_integration_test.rs`, `tests/ws_auth_test.rs`.
+  inbound mutations unless the client presented a write token for their list. Tokens are
+  verified again on every use (`SocketGrants`), so revocation and expiry also cut off
+  sockets that are already open.
+- Database: `apply_mutation` matches items on `id` **and** `list_id`, because the checks
+  above only vouch for the `list_id` a mutation names, not for where its item really lives.
+- Client: a list held with a read token is shown as "Read only", offers no edits, and
+  `ItemStore` refuses to queue changes to it. This is convenience, not enforcement.
+- Tests: `tests/auth_integration_test.rs`, `tests/ws_auth_test.rs`, `tests/read_only_test.rs`,
+  `e2e/tests/read-only.spec.ts`.
 
 ## Token lifecycle
 
@@ -65,7 +74,8 @@ onboarding friction and no identity data on the server.
 | **Bootstrap claim window** — a list with zero tokens can be claimed by anyone who knows its UUID | Takeover of a list whose creator's token mint failed | Ids are UUIDv7 with 74 random bits, so guessing is infeasible; the exposure is lists whose ids leaked (e.g. from a `/list/<id>` URL) *and* which never got a token. **Open — AUDIT R1g.** |
 | **Cross-list access** with a valid token | Read/write another list | Prevented: every handler compares the target's `list_id` with the token's, and `apply_mutation` rejects a change to an item that is in a different list; WS filters both directions. Tested. |
 | **Cross-origin abuse from a malicious site** | CSRF-style writes | Prevented by the CORS allowlist plus the fact that no cookie or ambient credential exists — the browser has to attach the token explicitly. |
-| **Read token performing writes** | Data change by a read-only sharee | Prevented by `require_write`. Note that `POST /api/sync` requires `write`, so a read-only sharee cannot use HTTP sync at all; they only receive via WebSocket. |
+| **Read token performing writes** | Data change by a read-only sharee | Prevented by `require_write` over HTTP and by `SocketGrants::can_write` over the WebSocket (AUDIT R1j). |
+| **Revoked token on an open WebSocket** | A removed sharee keeps reading and writing until they disconnect | Prevented: tokens are verified on every use, and the socket closes at the list's next change (AUDIT R1l). |
 | **Timing attack on token lookup** | Token recovery | Lookup is by hash equality in SQLite; the hash is not secret-dependent in a way that leaks the token. Not a practical concern at 128 bits of entropy. |
 | **Denial of service over WebSocket** | Memory/CPU exhaustion | **Partly bounded (W1):** 256 KiB message/frame cap, upgrades rate-limited per client. No per-IP connection cap or idle timeout yet (AUDIT R1h). |
 | **Malformed data** — unbounded strings, non-finite positions | Storage bloat; `NaN` would break position sorting | **Fixed (W1).** Validated on every write path server-side; sanitised client-side. |
