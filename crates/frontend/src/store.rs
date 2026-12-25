@@ -55,7 +55,26 @@ pub struct ItemStore {
     /// retriable error; the next periodic tick then syncs every known list.
     full_round_owed: StoredValue<bool>,
     storage_ready: StoredValue<bool>,
+    shown_items: Memo<Vec<Item>>,
+    /// A deletion the user can still undo. The item stays in `items`, hidden from
+    /// `shown_items`, and no `ItemDelete` exists yet.
+    deferred_delete: RwSignal<Option<DeferredDelete>>,
+    deferred_delete_serial: StoredValue<u64>,
 }
+
+/// See [`ItemStore::delete_item_with_undo`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct DeferredDelete {
+    pub id: Uuid,
+    pub title: String,
+    /// The item next to it, which takes the focus once the deletion can't be undone.
+    pub neighbour: Option<Uuid>,
+    /// Tells apart two deletions of the same item.
+    pub serial: u64,
+}
+
+/// How long a deletion can be undone.
+pub const UNDO_WINDOW_MS: u32 = 8_000;
 
 impl ItemStore {
     pub fn new(db: DbService, sync: SyncService, config: AppConfig) -> Self {
@@ -182,6 +201,12 @@ impl ItemStore {
             move || known_tokens.get_untracked(),
         );
 
+        let deferred_delete = RwSignal::new(None::<DeferredDelete>);
+        let shown_items = Memo::new(move |_| {
+            let hidden = deferred_delete.with(|d| d.as_ref().map(|d| d.id));
+            items.with(|items: &Vec<Item>| items.iter().filter(|i| Some(i.id) != hidden).cloned().collect())
+        });
+
         // Initialize current_list_id from localStorage or fetch from backend
         let current_list_id = RwSignal::new(Self::get_cached_default_list_id());
 
@@ -209,12 +234,16 @@ impl ItemStore {
             newer_server_protocol: RwSignal::new(None),
             full_round_owed: StoredValue::new(false),
             storage_ready: StoredValue::new(false),
+            shown_items,
+            deferred_delete,
+            deferred_delete_serial: StoredValue::new(0),
         };
 
         reconnect_ws_when_tokens_change(known_tokens, ws);
         store.restore_local_state();
 
         store.setup_network_monitoring();
+        store.commit_deferred_delete_when_hidden();
 
         // Trigger HTTP sync on WebSocket reconnect to catch missed mutations
         store.setup_ws_reconnect_sync();
@@ -331,6 +360,11 @@ impl ItemStore {
                         store.pending_mutations.set(mutations);
                     } else {
                         log_debug!("ℹ️  No pending mutations to restore");
+                    }
+                    // The last session ended inside an undo window without the page being hidden first.
+                    if let Some(id) = deferred_delete_read() {
+                        store.delete_item(id);
+                        deferred_delete_write(None);
                     }
 
                     db_for_tokens.load_all_tokens(move |stored| {
@@ -900,9 +934,9 @@ impl ItemStore {
         });
     }
 
-    /// Get read-only access to items
-    pub fn items(&self) -> RwSignal<Vec<Item>> {
-        self.items
+    /// The items to show: all of them except one whose deletion can still be undone.
+    pub fn items(&self) -> Memo<Vec<Item>> {
+        self.shown_items
     }
 
     /// Get the app config
@@ -1001,6 +1035,18 @@ impl ItemStore {
         });
     }
 
+    pub fn update_notes(&self, id: Uuid, notes: String) {
+        let Some(list_id) = self.list_id_for_item(id) else {
+            return;
+        };
+        self.apply_unified_mutation(Mutation::ItemUpdateNotes {
+            id,
+            list_id,
+            notes: shared::sanitize_notes(&notes),
+            updated_at: self.stamp(self.item_updated_at(id)),
+        });
+    }
+
     pub fn set_complete(&self, id: Uuid, completed: bool) {
         let Some(list_id) = self.list_id_for_item(id) else {
             return;
@@ -1037,6 +1083,61 @@ impl ItemStore {
             return;
         };
         self.apply_unified_mutation(Mutation::ItemDelete { id, list_id });
+    }
+
+    /// Hide the item now and delete it once [`UNDO_WINDOW_MS`] has passed without
+    /// [`Self::undo_delete`]. The `ItemDelete` is held back rather than undone by re-adding
+    /// the item: the server's log compaction drops every add of an item that was ever
+    /// deleted, so a re-added id would vanish from devices that sync later.
+    ///
+    /// Only the latest deletion can be undone; an earlier one still waiting goes through.
+    pub fn delete_item_with_undo(&self, id: Uuid, neighbour: Option<Uuid>) {
+        let Some(title) = self
+            .items
+            .with_untracked(|items| items.iter().find(|i| i.id == id).map(|i| i.title.clone()))
+        else {
+            return;
+        };
+        self.commit_deferred_delete();
+        let serial = self.deferred_delete_serial.get_value() + 1;
+        self.deferred_delete_serial.set_value(serial);
+        self.deferred_delete.set(Some(DeferredDelete {
+            id,
+            title,
+            neighbour,
+            serial,
+        }));
+        deferred_delete_write(Some(id));
+    }
+
+    /// The deletion that can still be undone, if any.
+    pub fn deferred_delete(&self) -> ReadSignal<Option<DeferredDelete>> {
+        self.deferred_delete.read_only()
+    }
+
+    /// Bring back the item hidden by [`Self::delete_item_with_undo`]; returns its id.
+    pub fn undo_delete(&self) -> Option<Uuid> {
+        let deferred = self.deferred_delete.get_untracked()?;
+        self.deferred_delete.set(None);
+        deferred_delete_write(None);
+        Some(deferred.id)
+    }
+
+    /// Let the waiting deletion go through now.
+    pub fn commit_deferred_delete(&self) {
+        let Some(deferred) = self.deferred_delete.get_untracked() else {
+            return;
+        };
+        self.delete_item(deferred.id);
+        self.deferred_delete.set(None);
+        deferred_delete_write(None);
+    }
+
+    /// A hidden page may never run again (a phone's browser is closed without notice), so
+    /// send a waiting deletion as soon as the page is hidden.
+    fn commit_deferred_delete_when_hidden(&self) {
+        let store = *self;
+        on_page_hidden(move || store.commit_deferred_delete());
     }
 
     // List management methods
@@ -1354,6 +1455,42 @@ fn cursors_write(cursors: &HashMap<Uuid, i64>) {
     {
         let _ = storage.set_item(CURSORS_KEY, &json);
     }
+}
+
+const DEFERRED_DELETE_KEY: &str = "deferred_delete:v1";
+
+fn deferred_delete_write(id: Option<Uuid>) {
+    if let Some(storage) = web_sys::window().and_then(|w| w.local_storage().ok().flatten()) {
+        let _ = match id {
+            Some(id) => storage.set_item(DEFERRED_DELETE_KEY, &id.to_string()),
+            None => storage.remove_item(DEFERRED_DELETE_KEY),
+        };
+    }
+}
+
+fn deferred_delete_read() -> Option<Uuid> {
+    web_sys::window()
+        .and_then(|w| w.local_storage().ok().flatten())
+        .and_then(|s| s.get_item(DEFERRED_DELETE_KEY).ok().flatten())
+        .and_then(|id| Uuid::parse_str(&id).ok())
+}
+
+/// Run `f` whenever the page is hidden or unloaded, until the current reactive owner is
+/// cleaned up. This is the last point at which a page is guaranteed to run.
+pub fn on_page_hidden(f: impl Fn() + Clone + 'static) {
+    let on_visibility = {
+        let f = f.clone();
+        window_event_listener_untyped("visibilitychange", move |_| {
+            if document().hidden() {
+                f();
+            }
+        })
+    };
+    let on_pagehide = window_event_listener_untyped("pagehide", move |_| f());
+    on_cleanup(move || {
+        on_visibility.remove();
+        on_pagehide.remove();
+    });
 }
 
 const PENDING_JOURNAL_KEY: &str = "pending_mutations_journal:v1";

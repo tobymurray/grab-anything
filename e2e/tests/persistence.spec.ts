@@ -18,10 +18,10 @@ test.describe("Persistence (IndexedDB)", () => {
     await page.waitForSelector(".todoapp", { state: "visible", timeout: 10_000 });
     await snap("persistence-after-reload");
 
-    await expect(page.locator("li.item label", { hasText: "Survive reload 1" })).toBeVisible({
+    await expect(page.locator("li.item .summary-text", { hasText: "Survive reload 1" })).toBeVisible({
       timeout: 5_000,
     });
-    await expect(page.locator("li.item label", { hasText: "Survive reload 2" })).toBeVisible({
+    await expect(page.locator("li.item .summary-text", { hasText: "Survive reload 2" })).toBeVisible({
       timeout: 5_000,
     });
     // URL should still be on the same list
@@ -54,14 +54,14 @@ test.describe("Persistence (IndexedDB)", () => {
     await addItem(page, "Edit me");
     // Use .first() so the locator stays valid after the title changes
     const item = page.locator("li.item").first();
-    await item.locator("label").dblclick();
-    await item.locator("input.edit").fill("Edited title");
-    await item.locator("input.edit").press("Enter");
-    await expect(item.locator("label")).toHaveText("Edited title");
+    await item.locator("button.summary").click();
+    await item.locator("input.edit-title").fill("Edited title");
+    await item.locator("input.edit-title").press("Enter");
+    await expect(item.locator(".summary-text")).toHaveText("Edited title");
 
     await page.reload();
     await page.waitForSelector(".todoapp", { state: "visible", timeout: 10_000 });
-    await expect(page.locator("li.item label", { hasText: "Edited title" })).toBeVisible({
+    await expect(page.locator("li.item .summary-text", { hasText: "Edited title" })).toBeVisible({
       timeout: 5_000,
     });
   });

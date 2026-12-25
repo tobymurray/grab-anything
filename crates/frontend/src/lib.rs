@@ -8,7 +8,6 @@ mod store;
 mod sync_service;
 mod ws_service;
 
-const ESCAPE_KEY: u32 = 27;
 const ENTER_KEY: u32 = 13;
 
 /// Log a debug message to the browser console.

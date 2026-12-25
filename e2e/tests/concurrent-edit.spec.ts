@@ -71,16 +71,17 @@ test("leaving an item edit with only a space added keeps a peer's new title", as
   await expect.poll(async () => (await onServer("items")).length).toBe(1);
   const [{ id }] = await onServer<{ id: string }>("items");
   const row = page.locator(`li.item[data-id="${id}"]`);
-  await row.locator("label").dblclick();
-  await expect(row.locator("input.edit")).toBeFocused();
-  await peer({ ItemUpdateTitle: { id, list_id: listId, title: "Oat milk", updated_at: Date.now() } });
-  await expect(row.locator("label")).toHaveText("Oat milk", { timeout: 10_000 });
-
-  await row.locator("input.edit").press("End");
+  await row.locator("button.summary").click();
+  const field = row.locator("input.edit-title");
+  await field.press("End");
   await page.keyboard.type(" ");
+  await peer({ ItemUpdateTitle: { id, list_id: listId, title: "Oat milk", updated_at: Date.now() } });
+  await expect(row.locator(".summary-text")).toHaveText("Oat milk", { timeout: 10_000 });
+  await expect(field).toHaveValue("Milk ");
+
   await flush(page);
-  await expect(row).not.toHaveClass(/editing/);
-  await expect(row.locator("label")).toHaveText("Oat milk");
+  await expect(field).toHaveValue("Oat milk");
+  await expect(row.locator(".summary-text")).toHaveText("Oat milk");
   const items = await onServer<{ id: string; title: string }>("items");
   expect(items.find((i) => i.id === id)?.title).toBe("Oat milk");
 });
@@ -90,7 +91,7 @@ test("leaving an untouched list rename keeps a peer's new name", async ({ page }
   await expect(page.locator("input.rename-input")).toBeFocused();
   await peerRenamesList();
   await peerAddsItem("marker");
-  await expect(page.locator("li.item label", { hasText: "marker" })).toBeVisible({ timeout: 10_000 });
+  await expect(page.locator("li.item .summary-text", { hasText: "marker" })).toBeVisible({ timeout: 10_000 });
 
   await flush(page);
   await expect(page.locator("h1")).toHaveText("Renamed by peer");
@@ -113,7 +114,7 @@ test("Enter in a rename box opened before a joined list loads changes nothing", 
   await expect(page.locator("h1")).toHaveText("List");
   await page.locator(".rename-list").click();
   release();
-  await expect(page.locator("li.item label", { hasText: "marker" })).toBeVisible({ timeout: 10_000 });
+  await expect(page.locator("li.item .summary-text", { hasText: "marker" })).toBeVisible({ timeout: 10_000 });
   await page.locator("input.rename-input").press("Enter");
 
   await flush(page);
@@ -147,9 +148,9 @@ test("closing an edit box raises no page error", async ({ page }) => {
   await addItem(page, "Milk");
   const row = page.locator("li.item").first();
   for (const key of ["Enter", "Escape"]) {
-    await row.locator("label").dblclick();
-    await row.locator("input.edit").press(key);
-    await expect(row.locator("input.edit")).toHaveCount(0);
+    await row.locator("button.summary").click();
+    await row.locator("input.edit-title").press(key);
+    await expect(row.locator("input.edit-title")).toHaveCount(0);
     await page.locator(".rename-list").click();
     await page.locator("input.rename-input").press(key);
     await expect(page.locator("input.rename-input")).toHaveCount(0);

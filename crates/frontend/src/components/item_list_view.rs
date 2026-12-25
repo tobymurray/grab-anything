@@ -12,17 +12,24 @@ use crate::{
 use leptos::prelude::*;
 use leptos_router::hooks::{use_navigate, use_params_map};
 use shared::{Item, calculate_reorder_position};
+use std::collections::HashSet;
 use uuid::Uuid;
 use wasm_bindgen::JsCast;
 
-fn visible_sorted_items(items: &[Item], list_id: Uuid, mode: Mode) -> Vec<Item> {
+/// The list's items that match the filter, in order. Expanded items (`open`) stay visible
+/// whatever the filter says, so ticking one, here or on another device, never takes the
+/// editor away from under the user.
+fn visible_sorted_items(items: &[Item], list_id: Uuid, mode: Mode, open: &HashSet<Uuid>) -> Vec<Item> {
     let mut visible: Vec<Item> = items
         .iter()
         .filter(|i| i.list_id == list_id)
-        .filter(|i| match mode {
-            Mode::All => true,
-            Mode::Active => !i.completed,
-            Mode::Completed => i.completed,
+        .filter(|i| {
+            open.contains(&i.id)
+                || match mode {
+                    Mode::All => true,
+                    Mode::Active => !i.completed,
+                    Mode::Completed => i.completed,
+                }
         })
         .cloned()
         .collect();
@@ -85,6 +92,11 @@ pub fn ItemListView(store: ItemStore) -> impl IntoView {
     });
 
     let reordering = RwSignal::new(false);
+    let open = RwSignal::new(HashSet::<Uuid>::new());
+    let show_mode = move |mode: Mode| {
+        open.set(HashSet::new());
+        set_mode.set(mode);
+    };
     let access_open = RwSignal::new(false);
     let announcement = RwSignal::new(String::new());
 
@@ -130,18 +142,8 @@ pub fn ItemListView(store: ItemStore) -> impl IntoView {
 
     // Filtered items for the current list
     let filtered_items = move || {
-        let all_items = store.items().get();
-        let current_list_id = list_id();
-        all_items
-            .iter()
-            .filter(|item| item.list_id == current_list_id)
-            .filter(|item| match mode.get() {
-                Mode::All => true,
-                Mode::Active => !item.completed,
-                Mode::Completed => item.completed,
-            })
-            .cloned()
-            .collect::<Vec<Item>>()
+        let items = store.items().get();
+        open.with(|open| visible_sorted_items(&items, list_id(), mode.get(), open))
     };
 
     let has_items = move || {
@@ -153,7 +155,7 @@ pub fn ItemListView(store: ItemStore) -> impl IntoView {
 
     let visible_ids = Memo::new(move |_| {
         let items = store.items().get();
-        visible_sorted_items(&items, list_id(), mode.get())
+        open.with(|open| visible_sorted_items(&items, list_id(), mode.get(), open))
             .into_iter()
             .map(|i| i.id)
             .collect::<Vec<Uuid>>()
@@ -189,6 +191,7 @@ pub fn ItemListView(store: ItemStore) -> impl IntoView {
 
     let toggle_reorder = move |_| {
         let now_reordering = !reordering.get();
+        open.set(HashSet::new());
         reordering.set(now_reordering);
         announcement.set(
             if now_reordering {
@@ -202,7 +205,7 @@ pub fn ItemListView(store: ItemStore) -> impl IntoView {
 
     let on_move = UnsyncCallback::new(move |(item_id, direction): (Uuid, MoveDirection)| {
         let items = store.items().get();
-        let slice = visible_sorted_items(&items, list_id(), mode.get());
+        let slice = open.with_untracked(|open| visible_sorted_items(&items, list_id(), mode.get(), open));
         let Some(idx) = slice.iter().position(|i| i.id == item_id) else {
             return;
         };
@@ -279,7 +282,9 @@ pub fn ItemListView(store: ItemStore) -> impl IntoView {
                     && old_idx != new_idx
                 {
                     let items = store_clone.items().get();
-                    let list_items = visible_sorted_items(&items, list_id_for_drag(), mode_for_drag.get());
+                    let list_items = open.with_untracked(|open| {
+                        visible_sorted_items(&items, list_id_for_drag(), mode_for_drag.get(), open)
+                    });
 
                     if let Some((item_id, new_position)) = calculate_reorder_position(&list_items, old_idx, new_idx) {
                         store_clone.update_position(item_id, new_position);
@@ -435,9 +440,11 @@ pub fn ItemListView(store: ItemStore) -> impl IntoView {
                                 <ItemView
                                     item=item
                                     store=store
+                                    open=open
                                     reordering=reordering
                                     visible_ids=visible_ids
                                     on_move=on_move
+                                    announce=announcement.write_only()
                                 />
                             }
                         />
@@ -454,7 +461,7 @@ pub fn ItemListView(store: ItemStore) -> impl IntoView {
                                 href="#/"
                                 class:selected=move || mode.get() == Mode::All
                                 aria-current=move || (mode.get() == Mode::All).then_some("true")
-                                on:click=move |_| set_mode.set(Mode::All)
+                                on:click=move |_| show_mode(Mode::All)
                             >
                                 "All"
                             </a>
@@ -464,7 +471,7 @@ pub fn ItemListView(store: ItemStore) -> impl IntoView {
                                 href="#/active"
                                 class:selected=move || mode.get() == Mode::Active
                                 aria-current=move || (mode.get() == Mode::Active).then_some("true")
-                                on:click=move |_| set_mode.set(Mode::Active)
+                                on:click=move |_| show_mode(Mode::Active)
                             >
                                 "Active"
                             </a>
@@ -474,7 +481,7 @@ pub fn ItemListView(store: ItemStore) -> impl IntoView {
                                 href="#/completed"
                                 class:selected=move || mode.get() == Mode::Completed
                                 aria-current=move || (mode.get() == Mode::Completed).then_some("true")
-                                on:click=move |_| set_mode.set(Mode::Completed)
+                                on:click=move |_| show_mode(Mode::Completed)
                             >
                                 "Completed"
                             </a>

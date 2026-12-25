@@ -27,7 +27,7 @@ test.describe("Offline behavior", () => {
     await input.fill("Offline item");
     await input.press("Enter");
 
-    await expect(page.locator("li.item label", { hasText: "Offline item" })).toBeVisible({
+    await expect(page.locator("li.item .summary-text", { hasText: "Offline item" })).toBeVisible({
       timeout: 3_000,
     });
     await snap("offline-item-created");

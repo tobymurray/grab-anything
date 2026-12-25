@@ -1,4 +1,4 @@
-import { test as base, Page, expect } from "@playwright/test";
+import { test as base, Locator, Page, expect } from "@playwright/test";
 import { spawn } from "child_process";
 import * as fs from "fs";
 import * as path from "path";
@@ -131,7 +131,36 @@ export async function addItem(page: Page, title: string): Promise<void> {
   const input = page.locator('input[placeholder="Grab anything?"]');
   await input.fill(title);
   await input.press("Enter");
-  await expect(page.locator("li.item label", { hasText: title })).toBeVisible({ timeout: 5_000 });
+  await expect(page.locator("li.item .summary-text", { hasText: title })).toBeVisible({ timeout: 5_000 });
+}
+
+async function centre(target: Locator): Promise<{ x: number; y: number }> {
+  const box = await target.boundingBox();
+  if (!box) throw new Error("drag handle is not visible");
+  return { x: box.x + box.width / 2, y: box.y + box.height / 2 };
+}
+
+/**
+ * Drag an item above all the others, in the steps a person would: SortableJS ignores dragover
+ * events until it has set the drag up (one tick after dragstart), so a single jump straight
+ * to the target, as dragTo() does, can drop before anything has moved.
+ */
+export async function dragToTop(page: Page, title: string): Promise<void> {
+  const items = page.locator("li.item");
+  const from = await centre(items.filter({ hasText: title }).locator("span.drag-handle"));
+  const to = await centre(items.first().locator("span.drag-handle"));
+  await page.mouse.move(from.x, from.y);
+  await page.mouse.down();
+  await page.mouse.move(from.x, from.y - 10, { steps: 5 });
+  await expect(page.locator("li.item.sortable-ghost")).toHaveText(new RegExp(title));
+  // SortableJS also ignores rows that are still animating out of the way, so keep the
+  // pointer moving over the target until the row gets there.
+  await expect(async () => {
+    await page.mouse.move(to.x, to.y + 4);
+    await page.mouse.move(to.x, to.y);
+    await expect(items.first().locator(".summary-text")).toHaveText(title, { timeout: 100 });
+  }).toPass({ timeout: 5_000 });
+  await page.mouse.up();
 }
 
 /**

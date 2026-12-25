@@ -94,7 +94,7 @@ test.describe("List bootstrap under enforced auth", () => {
     await page.locator("button.join-accept").click();
 
     await page.waitForSelector(".todoapp", { state: "visible", timeout: 10_000 });
-    await expect(page.locator("li.item label", { hasText: "Already on the server" })).toBeVisible({
+    await expect(page.locator("li.item .summary-text", { hasText: "Already on the server" })).toBeVisible({
       timeout: 15_000,
     });
     await expect(page.locator(".header h1")).toHaveText(name);
@@ -116,7 +116,7 @@ test.describe("List bootstrap under enforced auth", () => {
     });
     await page.reload();
     await page.waitForSelector(".todoapp", { state: "visible", timeout: 10_000 });
-    await expect(page.locator("li.item label", { hasText: "First" })).toBeVisible({ timeout: 10_000 });
+    await expect(page.locator("li.item .summary-text", { hasText: "First" })).toBeVisible({ timeout: 10_000 });
     await expect.poll(() => syncBodies.length, { timeout: 15_000 }).toBeGreaterThan(0);
     expect(syncBodies.every((b) => typeof b.since === "number" && b.since > 0)).toBe(true);
   });
@@ -218,10 +218,10 @@ test.describe("List bootstrap under enforced auth", () => {
 
     await page.clock.install({ time: Date.now() - 10 * 60 * 1000 });
     const item = page.locator("li.item", { hasText: "Old title" });
-    await item.locator("label").dblclick();
-    await item.locator("input.edit").fill("New title");
-    await item.locator("input.edit").press("Enter");
-    await expect(page.locator("li.item label", { hasText: "New title" })).toBeVisible();
+    await item.locator("button.summary").click();
+    await item.locator("input.edit-title").fill("New title");
+    await item.locator("input.edit-title").press("Enter");
+    await expect(page.locator("li.item .summary-text", { hasText: "New title" })).toBeVisible();
 
     await expect.poll(async () => (await apiItems(token)).map((i) => i.title), { timeout: 15_000 }).toContain(
       "New title"

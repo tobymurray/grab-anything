@@ -13,7 +13,8 @@ test.describe("Reorder mode (keyboard)", () => {
     await expect(toggle).toHaveText("Reorder");
     await expect(toggle).toHaveAttribute("aria-pressed", "false");
 
-    await expect(page.locator("button.destroy")).toHaveCount(3);
+    await page.locator("button.summary").first().click();
+    await expect(page.locator(".details")).toHaveCount(1);
     await expect(page.locator("button.move-up")).toHaveCount(0);
 
     await toggle.click();
@@ -23,7 +24,8 @@ test.describe("Reorder mode (keyboard)", () => {
     await expect(page.locator(".todoapp")).toHaveClass(/reordering/);
     await expect(page.locator(".reorder-live")).toContainText("Reorder mode on");
 
-    await expect(page.locator("button.destroy")).toHaveCount(0);
+    await expect(page.locator(".details")).toHaveCount(0);
+    await expect(page.locator("button.summary").first()).toBeDisabled();
     await expect(page.locator("button.move-up")).toHaveCount(3);
     await expect(page.locator("button.move-down")).toHaveCount(3);
     await expect(page.locator('input[placeholder="Grab anything?"]')).toBeHidden();
@@ -57,7 +59,7 @@ test.describe("Reorder mode (keyboard)", () => {
     await expect(page.locator("button.reorder-toggle")).toHaveText("Done");
 
     const rows = page.locator("li.item");
-    await expect(rows.nth(0).locator("label")).toHaveText("Item A");
+    await expect(rows.nth(0).locator(".summary-text")).toHaveText("Item A");
 
     await expect(rows.nth(0).locator("button.move-up")).toBeDisabled();
     await rows.nth(0).locator("button.move-down").focus();
@@ -65,9 +67,9 @@ test.describe("Reorder mode (keyboard)", () => {
 
     await page.keyboard.press("Enter");
 
-    await expect(rows.nth(0).locator("label")).toHaveText("Item B");
-    await expect(rows.nth(1).locator("label")).toHaveText("Item A");
-    await expect(rows.nth(2).locator("label")).toHaveText("Item C");
+    await expect(rows.nth(0).locator(".summary-text")).toHaveText("Item B");
+    await expect(rows.nth(1).locator(".summary-text")).toHaveText("Item A");
+    await expect(rows.nth(2).locator(".summary-text")).toHaveText("Item C");
     await snap("reorder-mode-after-move-down");
 
     const movedDown = page.locator('li.item', { hasText: "Item A" }).locator("button.move-down");
@@ -77,24 +79,23 @@ test.describe("Reorder mode (keyboard)", () => {
     await expect(page.locator(".reorder-live")).toHaveText("Item A moved to position 2 of 3");
 
     await page.keyboard.press("Enter");
-    await expect(rows.nth(2).locator("label")).toHaveText("Item A");
+    await expect(rows.nth(2).locator(".summary-text")).toHaveText("Item A");
     await expect(page.locator(".reorder-live")).toHaveText("Item A moved to position 3 of 3");
     await expect(rows.nth(2).locator("button.move-down")).toBeDisabled();
     await expect(page.locator(":focus")).toHaveAttribute("aria-label", "Move Item A up");
 
     await page.keyboard.press("Enter");
-    await expect(rows.nth(1).locator("label")).toHaveText("Item A");
+    await expect(rows.nth(1).locator(".summary-text")).toHaveText("Item A");
     await expect(page.locator(".reorder-live")).toHaveText("Item A moved to position 2 of 3");
     await expect(page.locator(":focus")).toHaveAttribute("aria-label", "Move Item A up");
   });
 
-  test("Done leaves reorder mode and restores delete buttons and the form", async ({
+  test("Done leaves reorder mode and makes items expandable again", async ({
     page,
   }) => {
     const toggle = page.locator("button.reorder-toggle");
     await toggle.click();
     await expect(toggle).toHaveText("Done");
-    await expect(page.locator("button.destroy")).toHaveCount(0);
 
     await toggle.click();
 
@@ -103,11 +104,8 @@ test.describe("Reorder mode (keyboard)", () => {
     await expect(page.locator(".todoapp")).not.toHaveClass(/reordering/);
     await expect(page.locator(".reorder-live")).toHaveText("Reorder mode off.");
 
-    const destroy = page.locator("button.destroy");
-    await expect(destroy).toHaveCount(3);
-    await expect(destroy.first()).toHaveAttribute("aria-label", "Delete Item A");
-    await page.locator("li.item").first().hover();
-    await expect(destroy.first()).toBeVisible();
+    await page.locator("button.summary").first().click();
+    await expect(page.locator("button.delete-item")).toHaveAttribute("aria-label", "Delete Item A");
 
     await expect(page.locator("button.move-up")).toHaveCount(0);
     await expect(page.locator('input[placeholder="Grab anything?"]')).toBeVisible();
