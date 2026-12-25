@@ -114,16 +114,9 @@ impl ItemStore {
                         None => {}
                     }
 
-                    lists.update(|lists| {
-                        mutation.apply_to_lists(lists);
-                    });
-                    items.update(|items| {
-                        mutation.apply_to_items(items);
-                    });
-
                     pending_mutations.update(|pending| {
                         let original_len = pending.len();
-                        pending.retain(|m: &Mutation| !m.equals_for_dedup(&mutation));
+                        confirm_pending(pending, &mutation);
                         let removed = original_len - pending.len();
                         if removed > 0 {
                             log_debug!(
@@ -132,6 +125,23 @@ impl ItemStore {
                             );
                             db.with_value(|db| persist_pending(pending, db));
                         }
+                    });
+
+                    let wins = lists
+                        .with_untracked(|lists| items.with_untracked(|items| wins_over_local(&mutation, lists, items)));
+                    if !wins {
+                        log_debug!(
+                            "⏭️  Skipping stale WebSocket mutation (local is newer): {}",
+                            mutation.mutation_type()
+                        );
+                        return;
+                    }
+
+                    lists.update(|lists| {
+                        mutation.apply_to_lists(lists);
+                    });
+                    items.update(|items| {
+                        mutation.apply_to_items(items);
                     });
 
                     // Persist to IndexedDB based on mutation type
@@ -407,13 +417,10 @@ impl ItemStore {
         // Apply list mutations first (LWW-guarded for update variants)
         for mutation in list_mutations {
             // For update mutations, skip if local list has a newer or equal timestamp.
-            let local_updated_at = match &mutation {
-                Mutation::ListUpdateName { id, .. } | Mutation::ListUpdatePosition { id, .. } => self
-                    .lists
-                    .with_untracked(|lists| lists.iter().find(|l| l.id == *id).map(|l| l.updated_at)),
-                _ => None,
-            };
-            if !shared::list_mutation_wins_lww(&mutation, local_updated_at) {
+            if !self
+                .lists
+                .with_untracked(|lists| wins_over_local(&mutation, lists, &[]))
+            {
                 log_debug!(
                     "⏭️  Skipping stale server list mutation (local is newer): {}",
                     mutation.mutation_type()
@@ -437,15 +444,10 @@ impl ItemStore {
         // Apply the deduplicated item mutations (LWW-guarded for update variants)
         for mutation in deduped {
             // For update mutations, skip if local item has a newer or equal timestamp.
-            let local_updated_at = match &mutation {
-                Mutation::ItemUpdateTitle { id, .. }
-                | Mutation::ItemSetComplete { id, .. }
-                | Mutation::ItemUpdatePosition { id, .. } => self
-                    .items
-                    .with_untracked(|items| items.iter().find(|i| i.id == *id).map(|i| i.updated_at)),
-                _ => None,
-            };
-            if !shared::item_mutation_wins_lww(&mutation, local_updated_at) {
+            if !self
+                .items
+                .with_untracked(|items| wins_over_local(&mutation, &[], items))
+            {
                 log_debug!(
                     "⏭️  Skipping stale server item mutation (local is newer): {}",
                     mutation.mutation_type()
@@ -1394,6 +1396,21 @@ fn read_pending_journal() -> Vec<Mutation> {
         .unwrap_or_default()
 }
 
+/// Whether a mutation from the server should be applied over what this device holds: updates
+/// must be strictly newer than the local entity. Without this, the echo of an earlier edit
+/// would briefly undo a later one the server has not confirmed yet.
+fn wins_over_local(mutation: &Mutation, lists: &[List], items: &[Item]) -> bool {
+    let id = mutation.target_id();
+    shared::list_mutation_wins_lww(mutation, lists.iter().find(|l| l.id == id).map(|l| l.updated_at))
+        && shared::item_mutation_wins_lww(mutation, items.iter().find(|i| i.id == id).map(|i| i.updated_at))
+}
+
+/// Drop the pending mutation the server just confirmed. The match is exact: a newer edit of
+/// the same kind to the same target is still unconfirmed and must stay queued.
+fn confirm_pending(pending: &mut Vec<Mutation>, confirmed: &Mutation) {
+    pending.retain(|m| m != confirmed);
+}
+
 fn group_by_list(mutations: Vec<Mutation>) -> BTreeMap<Uuid, Vec<Mutation>> {
     let mut groups: BTreeMap<Uuid, Vec<Mutation>> = BTreeMap::new();
     for m in mutations {
@@ -1414,6 +1431,36 @@ fn sanitize_text(input: &str) -> String {
 mod tests {
     use shared::{Item, Mutation};
     use uuid::Uuid;
+
+    #[test]
+    fn a_late_echo_neither_undoes_nor_dequeues_a_newer_local_edit() {
+        let list_id = Uuid::now_v7();
+        let id = Uuid::now_v7();
+        let set_complete = |completed, updated_at| Mutation::ItemSetComplete {
+            id,
+            list_id,
+            completed,
+            updated_at,
+        };
+        let (earlier, later) = (set_complete(true, 10), set_complete(false, 20));
+        let items = vec![Item {
+            id,
+            list_id,
+            title: "Milk".to_string(),
+            completed: false,
+            position: "a0".to_string(),
+            updated_at: 20,
+        }];
+
+        assert!(!super::wins_over_local(&earlier, &[], &items));
+        assert!(super::wins_over_local(&set_complete(true, 30), &[], &items));
+
+        let mut pending = vec![later.clone()];
+        super::confirm_pending(&mut pending, &earlier);
+        assert_eq!(pending, vec![later.clone()]);
+        super::confirm_pending(&mut pending, &later);
+        assert!(pending.is_empty());
+    }
 
     #[test]
     fn test_group_by_list_keeps_order_within_a_list() {
