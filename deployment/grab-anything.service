@@ -1,0 +1,24 @@
+[Unit]
+Description=Grab Anything Backend API
+After=network.target
+
+[Service]
+User=grab-anything
+Group=grab-anything
+UMask=0007
+WorkingDirectory=/srv/grab-anything/data
+EnvironmentFile=/etc/grab-anything.env
+ExecStart=/srv/grab-anything/current/backend
+Restart=always
+RestartSec=5
+TimeoutStopSec=15
+
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ReadWritePaths=/srv/grab-anything/data
+
+[Install]
+WantedBy=multi-user.target

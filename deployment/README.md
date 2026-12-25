@@ -1,0 +1,48 @@
+# Deployment
+
+A push to `master` deploys once every CI job passes (`deploy` in
+`.github/workflows/ci.yml`). It ships the frontend and the static backend binary that CI
+built, over SSH, to `receive-release.sh` on the server, which:
+
+1. stops the backend and backs up the database to `/srv/grab-anything/data/backups`;
+2. switches `/srv/grab-anything/current` to the new release and starts it;
+3. waits up to 30 s for `/api/versions` to report the new commit;
+4. if it does not, restores the previous release **and** the database backup, and fails the job.
+
+The last 5 releases and backups are kept. The backups are on the same disk as the database,
+so they cover a bad deploy, not a lost server.
+
+## One-time setup
+
+1. Create a key: `ssh-keygen -t ed25519 -N '' -C grab-anything-ci -f ci-key`
+2. Copy this directory to the server and run, as root,
+   `./setup-server.sh "<contents of ci-key.pub>"`. It copies the old
+   `~/grab-anything` install to `/srv/grab-anything`, runs it as its own user, and turns
+   token checks on. The old install is left in place.
+3. In the GitHub repository, create an environment `production`, limited to the `master`
+   branch, with the secrets `DEPLOY_SSH_KEY` (contents of `ci-key`) and
+   `DEPLOY_KNOWN_HOSTS` (output of `ssh-keyscan -t ed25519 <host>`, checked against the
+   server's own `/etc/ssh/ssh_host_ed25519_key.pub`).
+4. Delete `ci-key`, then set the repository variable `DEPLOY_HOST`. Deploys are skipped
+   until it is set.
+
+The key can only run `receive-release.sh`; it cannot open a shell. Changes to the files in
+this directory are not deployed by CI: rerun `setup-server.sh` for the scripts and unit,
+edit `/etc/grab-anything.env` for settings, and install `Caddyfile` by hand, because it
+also serves other sites.
+
+## Roll back by hand
+
+Revert the commit and push. To go back at once, as root:
+
+```bash
+ls /srv/grab-anything/releases
+systemctl stop grab-anything
+ln -sfn /srv/grab-anything/releases/<release> /srv/grab-anything/current
+systemctl start grab-anything
+```
+
+If the newer release changed the schema, also copy its backup (taken just before that
+release started, and named after it) over `data/grocery_list.db` while the service is stopped.
+
+Logs: `journalctl -u grab-anything`.

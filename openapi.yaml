@@ -2011,6 +2011,10 @@ components:
             Backend crate version (`CARGO_PKG_VERSION`). Informational; clients compare
             `protocol`, not `server`.
           example: "0.1.0"
+        commit:
+          type: string
+          nullable: true
+          description: Commit SHA of a CI release build; null for other builds.
       example:
         protocol: 1
         server: "0.1.0"

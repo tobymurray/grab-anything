@@ -17,7 +17,7 @@ grabanything.technicallyrural.com {
                 format json
         }
 
-        root * /home/toby/grab-anything/frontend
+        root * /srv/grab-anything/current/frontend
 
         handle /health {
                 reverse_proxy 127.0.0.1:5000
@@ -34,7 +34,7 @@ grabanything.technicallyrural.com {
         }
 
         @versioned {
-                path_regexp versioned ^/frontend-[a-f0-9]+\.(js|wasm)$
+                path_regexp versioned ^/frontend-[a-f0-9]+(_bg)?\.(js|wasm)$
         }
         header @versioned {
                 Cache-Control "public, max-age=31536000, immutable"
