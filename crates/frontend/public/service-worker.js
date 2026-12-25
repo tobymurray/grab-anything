@@ -1,4 +1,4 @@
-const VERSION = 'v2';
+const VERSION = 'v3';
 const CACHE_PREFIX = 'grab-anything-';
 let CACHE_NAME = `${CACHE_PREFIX}${VERSION}`;
 
