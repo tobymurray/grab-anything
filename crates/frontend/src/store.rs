@@ -1118,6 +1118,20 @@ impl ItemStore {
         self.run_sync("create-list", SyncScope::PendingOnly);
     }
 
+    pub fn rename_list(&self, id: Uuid, name: String) {
+        let Some(updated_at) = self
+            .lists
+            .with_untracked(|lists| lists.iter().find(|l| l.id == id).map(|l| l.updated_at))
+        else {
+            return;
+        };
+        self.apply_unified_mutation(Mutation::ListUpdateName {
+            id,
+            name: sanitize_text(&name),
+            updated_at: self.stamp(updated_at),
+        });
+    }
+
     /// Fetch the list's tokens (metadata only) for the access panel.
     pub fn list_tokens(
         &self,

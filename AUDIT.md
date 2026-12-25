@@ -90,7 +90,7 @@ Severity is about consequence to a real deployment, not about how hard the fix i
 
 | # | Risk | Evidence | Sev |
 |---|------|----------|-----|
-| R9 | **Accessibility.** ~~Zero `aria-*`, pointer-only reordering, iOS touch defects.~~ **Largely fixed (W4):** explicit reorder mode (per-row Move up/down, focus retained by an explicit re-focus — Leptos's keyed `<For>` was measured *not* to preserve focus on its own in Chromium or WebKit — and a polite live region), labelled controls, focus rings, `aria-current` filters, `-webkit-touch-callout: none`, `touch-action: manipulation`, `100dvh`, `overscroll-behavior`. axe (WCAG 2.2 AA) runs in e2e. **Still open:** item editing is still `dblclick`-only (no keyboard/touch path to edit a title), and axe has only been run on the dashboard and list view. | `e2e/tests/a11y.spec.ts`, `reorder-mode.spec.ts`. | Medium |
+| R9 | **Accessibility.** ~~Zero `aria-*`, pointer-only reordering, iOS touch defects.~~ **Largely fixed (W4):** explicit reorder mode (per-row Move up/down, focus retained by an explicit re-focus — Leptos's keyed `<For>` was measured *not* to preserve focus on its own in Chromium or WebKit — and a polite live region), labelled controls, focus rings, `aria-current` filters, `-webkit-touch-callout: none`, `touch-action: manipulation`, `100dvh`, `overscroll-behavior`. axe (WCAG 2.2 AA) runs in e2e. **Fixed (2026-12-25):** titles have an Edit button that works by keyboard and touch, and lists can be renamed (`title_editor.rs`). **Still open:** axe has only been run on the dashboard and the list view (including both edit boxes), not on the Access panel or join page. | `e2e/tests/a11y.spec.ts`, `reorder-mode.spec.ts`. | Medium |
 
 ### Testing
 
