@@ -22,7 +22,7 @@ jobs:
       - name: Install Trunk
         uses: jetli/trunk-action@v0.5.1
         with:
-          version: 'v0.21.14'
+          version: 'v0.22.3'
 
       - name: Build frontend
         working-directory: crates/frontend

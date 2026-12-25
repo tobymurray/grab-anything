@@ -67,7 +67,7 @@ cargo fmt --all -- --check
 # Frontend test target for wasm32 (the native `cargo test` never compiles these)
 cargo check -p frontend --all-targets --target wasm32-unknown-unknown
 
-# Browser end-to-end tests (needs `cargo build -p backend` first, Node 22, `npx playwright install`)
+# Browser end-to-end tests (needs `cargo build -p backend` first, Node 26, `npx playwright install`)
 cd e2e && npx playwright test
 
 # Clean build artifacts
@@ -326,7 +326,7 @@ neighbours in the *resulting* order. `validate_position` rejects anything that i
 well-formed key. Databases from before this change are converted on startup
 (`Database::convert_numeric_positions_to_keys`).
 
-Drag-and-drop uses **SortableJS 1.15.6**, vendored at `public/vendor/Sortable.min.js` (hash and upgrade steps in `public/vendor/README.md`) and precached by the service worker so it works offline. The `on_end` callback in `item_list_view.rs` calculates new fractional positions and emits `ItemUpdatePosition` mutations. The accessible path is **reorder mode** ("Reorder" button in the list header): per-row Move up/down buttons, an `aria-live` announcement per move, and an explicit re-focus after each move — Leptos's keyed `<For>` does not keep focus on a moved node. Both paths call `shared::calculate_reorder_position` on the same position-sorted visible slice.
+Drag-and-drop uses **SortableJS 1.15.7**, vendored at `public/vendor/Sortable.min.js` (hash and upgrade steps in `public/vendor/README.md`) and precached by the service worker so it works offline. The `on_end` callback in `item_list_view.rs` calculates new fractional positions and emits `ItemUpdatePosition` mutations. The accessible path is **reorder mode** ("Reorder" button in the list header): per-row Move up/down buttons, an `aria-live` announcement per move, and an explicit re-focus after each move — Leptos's keyed `<For>` does not keep focus on a moved node. Both paths call `shared::calculate_reorder_position` on the same position-sorted visible slice.
 
 ## Configuration System
 

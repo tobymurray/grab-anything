@@ -343,72 +343,6 @@ impl<'r> sqlx::FromRow<'r, sqlx::sqlite::SqliteRow> for TokenRecord {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_token_generation() {
-        let token1 = CapabilityToken::generate();
-        let token2 = CapabilityToken::generate();
-
-        // Tokens should be different
-        assert_ne!(token1.token, token2.token);
-        assert_ne!(token1.token_hash, token2.token_hash);
-
-        // Token should be base64url encoded
-        assert!(!token1.token.contains('='), "Token should not have padding");
-        assert!(!token1.token.contains('+'), "Token should be URL-safe");
-        assert!(!token1.token.contains('/'), "Token should be URL-safe");
-
-        // Hash should be hex-encoded SHA-256 (64 characters)
-        assert_eq!(token1.token_hash.len(), 64);
-        assert!(token1.token_hash.chars().all(|c| c.is_ascii_hexdigit()));
-    }
-
-    #[test]
-    fn test_token_from_existing() {
-        let original = CapabilityToken::generate();
-        let recreated = CapabilityToken::from_token(original.token.clone());
-
-        // Same token should produce same hash
-        assert_eq!(original.token_hash, recreated.token_hash);
-    }
-
-    #[test]
-    fn test_hash_deterministic() {
-        let token = "test-token-123";
-        let hash1 = hash_token(token);
-        let hash2 = hash_token(token);
-
-        // Same input should produce same hash
-        assert_eq!(hash1, hash2);
-    }
-
-    #[test]
-    fn test_permission_helpers() {
-        assert!(Permission::Write.can_write());
-        assert!(!Permission::Read.can_write());
-
-        assert!(Permission::Write.can_read());
-        assert!(Permission::Read.can_read());
-    }
-
-    #[test]
-    fn test_permission_string_conversion() {
-        assert_eq!(Permission::Read.as_str(), "read");
-        assert_eq!(Permission::Write.as_str(), "write");
-
-        assert_eq!("read".parse::<Permission>(), Ok(Permission::Read));
-        assert_eq!("write".parse::<Permission>(), Ok(Permission::Write));
-        assert!("invalid".parse::<Permission>().is_err());
-
-        // Case insensitive
-        assert_eq!("READ".parse::<Permission>(), Ok(Permission::Read));
-        assert_eq!("WRITE".parse::<Permission>(), Ok(Permission::Write));
-    }
-}
-
 /// Authorization errors
 #[derive(Debug)]
 pub enum AuthError {
@@ -474,5 +408,71 @@ pub fn require_write(token_info: &TokenInfo) -> Result<(), AuthError> {
         Ok(())
     } else {
         Err(AuthError::InsufficientPermission)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_token_generation() {
+        let token1 = CapabilityToken::generate();
+        let token2 = CapabilityToken::generate();
+
+        // Tokens should be different
+        assert_ne!(token1.token, token2.token);
+        assert_ne!(token1.token_hash, token2.token_hash);
+
+        // Token should be base64url encoded
+        assert!(!token1.token.contains('='), "Token should not have padding");
+        assert!(!token1.token.contains('+'), "Token should be URL-safe");
+        assert!(!token1.token.contains('/'), "Token should be URL-safe");
+
+        // Hash should be hex-encoded SHA-256 (64 characters)
+        assert_eq!(token1.token_hash.len(), 64);
+        assert!(token1.token_hash.chars().all(|c| c.is_ascii_hexdigit()));
+    }
+
+    #[test]
+    fn test_token_from_existing() {
+        let original = CapabilityToken::generate();
+        let recreated = CapabilityToken::from_token(original.token.clone());
+
+        // Same token should produce same hash
+        assert_eq!(original.token_hash, recreated.token_hash);
+    }
+
+    #[test]
+    fn test_hash_deterministic() {
+        let token = "test-token-123";
+        let hash1 = hash_token(token);
+        let hash2 = hash_token(token);
+
+        // Same input should produce same hash
+        assert_eq!(hash1, hash2);
+    }
+
+    #[test]
+    fn test_permission_helpers() {
+        assert!(Permission::Write.can_write());
+        assert!(!Permission::Read.can_write());
+
+        assert!(Permission::Write.can_read());
+        assert!(Permission::Read.can_read());
+    }
+
+    #[test]
+    fn test_permission_string_conversion() {
+        assert_eq!(Permission::Read.as_str(), "read");
+        assert_eq!(Permission::Write.as_str(), "write");
+
+        assert_eq!("read".parse::<Permission>(), Ok(Permission::Read));
+        assert_eq!("write".parse::<Permission>(), Ok(Permission::Write));
+        assert!("invalid".parse::<Permission>().is_err());
+
+        // Case insensitive
+        assert_eq!("READ".parse::<Permission>(), Ok(Permission::Read));
+        assert_eq!("WRITE".parse::<Permission>(), Ok(Permission::Write));
     }
 }
