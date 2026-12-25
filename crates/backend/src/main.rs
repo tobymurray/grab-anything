@@ -132,8 +132,24 @@ async fn main() -> anyhow::Result<()> {
         listener,
         app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
     )
+    .with_graceful_shutdown(shutdown_signal()?)
     .await
     .context("Server error")?;
 
+    info!("👋 Server stopped");
     Ok(())
+}
+
+/// Resolves on Ctrl-C or on the SIGTERM systemd sends, so requests in flight finish first.
+fn shutdown_signal() -> std::io::Result<impl Future<Output = ()>> {
+    use tokio::signal::unix::{SignalKind, signal};
+    let mut terminate = signal(SignalKind::terminate())?;
+    let mut interrupt = signal(SignalKind::interrupt())?;
+    Ok(async move {
+        tokio::select! {
+            _ = terminate.recv() => {}
+            _ = interrupt.recv() => {}
+        }
+        info!("Shutting down");
+    })
 }

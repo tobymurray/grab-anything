@@ -67,6 +67,8 @@ pub async fn versions() -> Json<serde_json::Value> {
     Json(serde_json::json!({
         "protocol": PROTOCOL_VERSION,
         "server": env!("CARGO_PKG_VERSION"),
+        // Set by the release build; a deploy waits until the new commit answers.
+        "commit": option_env!("GIT_SHA"),
     }))
 }
 

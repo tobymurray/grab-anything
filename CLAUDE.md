@@ -273,8 +273,7 @@ queued, mirroring the server's rules.
   and `DELETE /api/lists/{id}/tokens/{token_id}` revokes one; both need a write token for
   that list. The list view's "Access" button (`access_panel.rs`) is the UI for it
 - `auth_required` defaults to **true** (`config.rs`). `BOOTSTRAP_AUTH=off` bypasses all
-  checks and logs a warning. Note that `deploy.sh` writes `BOOTSTRAP_AUTH=off` on a fresh
-  deploy and preserves whatever is on the server on redeploy
+  checks and logs a warning. CI deploys run with it on (`deployment/grab-anything.env`)
 - Frontend stores tokens in the IndexedDB `tokens` store (keyed by `list_id`), presents
   all of them in the WS handshake, and sends the per-list token as an `Authorization`
   header on every HTTP call (never in the URL — the request span logs the path only)
@@ -488,6 +487,13 @@ lto = true
 codegen-units = 1
 panic = 'abort'
 ```
+
+## Deployment
+
+A push to `master` deploys once every CI job passes (`deploy` in `.github/workflows/ci.yml`),
+with a database backup and automatic rollback. Setup, manual rollback and what CI does *not*
+update: [deployment/README.md](./deployment/README.md). `deploy.sh` is the older manual path
+for the previous server layout; do not run it on a server set up for CI deploys.
 
 ## Testing
 
