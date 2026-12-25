@@ -88,13 +88,19 @@ enum ShareState {
 #[component]
 fn ListCard(list: List, store: ItemStore, #[prop(into)] is_current: Signal<bool>) -> impl IntoView {
     let list_id = list.id;
-    let list_name = list.name.clone();
-    let list_name2 = list.name.clone();
+    // Cards are keyed by id, so a rename (here or on another device) has to be read live.
+    let initial_name = list.name.clone();
+    let name = Memo::new(move |_| {
+        store
+            .lists
+            .with(|lists| lists.iter().find(|l| l.id == list_id).map(|l| l.name.clone()))
+            .unwrap_or_else(|| initial_name.clone())
+    });
     let is_default = list.is_default;
-    let share_label = format!("Share {}", list.name);
-    let delete_label = format!("Delete {}", list.name);
-    let confirm_yes_label = format!("Yes, delete {}", list.name);
-    let confirm_no_label = format!("Cancel deleting {}", list.name);
+    let share_label = move || format!("Share {}", name.get());
+    let delete_label = move || format!("Delete {}", name.get());
+    let confirm_yes_label = move || format!("Yes, delete {}", name.get());
+    let confirm_no_label = move || format!("Cancel deleting {}", name.get());
     let list_href = format!("/list/{}", list_id);
 
     let item_count = move || {
@@ -137,7 +143,7 @@ fn ListCard(list: List, store: ItemStore, #[prop(into)] is_current: Signal<bool>
                             open_list_from_title();
                         }
                     >
-                        {list_name.clone()}
+                        {move || name.get()}
                     </a>
                 </h3>
                 <p class="item-count">
@@ -209,7 +215,7 @@ fn ListCard(list: List, store: ItemStore, #[prop(into)] is_current: Signal<bool>
                             <button
                                 type="button"
                                 class="delete-button"
-                                aria-label=delete_label.clone()
+                                aria-label=delete_label
                                 on:click=move |ev| {
                                     ev.stop_propagation();
                                     delete_confirmation.set(true);
@@ -220,11 +226,11 @@ fn ListCard(list: List, store: ItemStore, #[prop(into)] is_current: Signal<bool>
                         }
                     >
                         <div class="confirm-delete" role="group" aria-label="Confirm delete">
-                            <span>"Delete " {list_name2.clone()} " and all items?"</span>
+                            <span>"Delete " {move || name.get()} " and all items?"</span>
                             <button
                                 type="button"
                                 class="confirm-yes"
-                                aria-label=confirm_yes_label.clone()
+                                aria-label=confirm_yes_label
                                 on:click=move |ev| {
                                     ev.stop_propagation();
                                     delete_list(store, list_id);
@@ -235,7 +241,7 @@ fn ListCard(list: List, store: ItemStore, #[prop(into)] is_current: Signal<bool>
                             <button
                                 type="button"
                                 class="confirm-no"
-                                aria-label=confirm_no_label.clone()
+                                aria-label=confirm_no_label
                                 on:click=move |ev| {
                                     ev.stop_propagation();
                                     delete_confirmation.set(false);

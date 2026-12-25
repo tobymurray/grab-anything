@@ -59,6 +59,20 @@ test.describe("Multi-Tab Sync (WebSocket broadcast)", () => {
     await page2.close();
   });
 
+  test("list renamed in tab 1 is renamed on tab 2's dashboard", async ({ page, context }) => {
+    const page2 = await context.newPage();
+    await page2.goto("/");
+    const card = page2.locator(".list-card", { has: page2.locator(`a[href="/list/${listId}"]`) });
+    await expect(card).toBeVisible();
+
+    await page.locator(".rename-list").click();
+    await page.locator("input.rename-input").fill("Renamed list");
+    await page.keyboard.press("Enter");
+
+    await expect(card.locator("h3")).toHaveText("Renamed list", { timeout: SYNC_TIMEOUT });
+    await page2.close();
+  });
+
   test("item completed in tab 1 reflects in tab 2", async ({ page, context, snap }) => {
     // Seed one item via API so both tabs start with it
     await fetch(`http://localhost:${(await import("../fixtures/base")).getState().backendPort}/api/items`, {

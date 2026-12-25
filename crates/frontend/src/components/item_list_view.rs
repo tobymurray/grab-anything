@@ -1,7 +1,11 @@
 use crate::{
     ENTER_KEY,
     app_config::FrontendConfig,
-    components::{access_panel::AccessPanel, item_view::ItemView},
+    components::{
+        access_panel::AccessPanel,
+        item_view::ItemView,
+        title_editor::{EditOutcome, TitleEditor, focus_after_render},
+    },
     models::{Mode, MoveDirection},
     store::ItemStore,
 };
@@ -166,6 +170,21 @@ pub fn ItemListView(store: ItemStore) -> impl IntoView {
         })
     };
 
+    let renaming = RwSignal::new(false);
+    let close_rename = UnsyncCallback::new(move |outcome: EditOutcome| {
+        renaming.set(false);
+        if let Some(name) = outcome.value
+            && !name.is_empty()
+            && name != untrack(list_name)
+        {
+            announcement.set(format!("List renamed to {name}."));
+            store.rename_list(untrack(list_id), name);
+        }
+        if outcome.by_keyboard {
+            focus_after_render(".rename-list".to_string());
+        }
+    });
+
     let items_signal = store.items();
 
     let toggle_reorder = move |_| {
@@ -317,7 +336,22 @@ pub fn ItemListView(store: ItemStore) -> impl IntoView {
                             >
                                 "← Back"
                             </button>
-                            <h1>{list_name}</h1>
+                            <Show
+                                when=move || renaming.get()
+                                fallback=move || view! {
+                                    <h1>{list_name}</h1>
+                                    <button
+                                        type="button"
+                                        class="header-button rename-list"
+                                        aria-label=move || format!("Rename {}", list_name())
+                                        on:click=move |_| renaming.set(true)
+                                    >
+                                        "Rename"
+                                    </button>
+                                }
+                            >
+                                <TitleEditor initial=untrack(list_name) class="rename-input" on_close=close_rename />
+                            </Show>
                         </div>
                         <div class="header-bar-right">
                             {move || {

@@ -65,6 +65,62 @@ test.describe("Item List View — CRUD", () => {
     await snap("items-after-edit");
   });
 
+  test("edit item title with the keyboard only", async ({ page }) => {
+    await addItem(page, "Old title");
+    const item = page.locator("li.item").first();
+    const editButton = item.getByRole("button", { name: "Edit Old title" });
+    await editButton.focus();
+    await page.keyboard.press("Enter");
+
+    const editInput = item.locator("input.edit");
+    await expect(editInput).toBeFocused();
+    // The text starts selected, so typing replaces it.
+    await page.keyboard.type("New title");
+    await page.keyboard.press("Enter");
+
+    await expect(editInput).toHaveCount(0);
+    await expect(item.locator("label")).toHaveText("New title");
+    await expect(item.getByRole("button", { name: "Edit New title" })).toBeFocused();
+  });
+
+  test("leaving the edit box saves", async ({ page }) => {
+    await addItem(page, "Old title");
+    const item = page.locator("li.item").first();
+    await item.hover();
+    await item.locator(".edit-title").click();
+    await item.locator("input.edit").fill("New title");
+    await page.locator('input[placeholder="Grab anything?"]').click();
+    await expect(item).not.toHaveClass(/editing/);
+    await expect(item.locator("label")).toHaveText("New title");
+  });
+
+  test("rename the list, and keep the new name after a reload", async ({ page, snap }) => {
+    await page.locator(".rename-list").focus();
+    await page.keyboard.press("Enter");
+    const input = page.locator("input.rename-input");
+    await expect(input).toBeFocused();
+    await snap("list-renaming");
+    await page.keyboard.type("Weekend shop");
+    await page.keyboard.press("Enter");
+    await expect(page.locator("h1")).toHaveText("Weekend shop");
+    await expect(page.locator(".rename-list")).toBeFocused();
+
+    await page.reload();
+    await expect(page.locator("h1")).toHaveText("Weekend shop");
+    await page.getByRole("button", { name: "Back to lists" }).click();
+    await expect(page.getByRole("link", { name: "Weekend shop" })).toBeVisible();
+  });
+
+  test("Escape and an empty name both keep the list name", async ({ page }) => {
+    const name = await page.locator("h1").innerText();
+    for (const [text, key] of [["Discarded", "Escape"], ["  ", "Enter"]]) {
+      await page.locator(".rename-list").click();
+      await page.locator("input.rename-input").fill(text);
+      await page.keyboard.press(key);
+      await expect(page.locator("h1")).toHaveText(name);
+    }
+  });
+
   test("Escape cancels edit without saving", async ({ page }) => {
     await addItem(page, "Original");
     const item = page.locator("li.item", { hasText: "Original" });

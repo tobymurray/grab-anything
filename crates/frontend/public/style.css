@@ -156,6 +156,7 @@ label {
     touch-action: manipulation;
 }
 
+.edit-title,
 .destroy {
     width: 32px;
     height: 32px;
@@ -173,13 +174,32 @@ label {
     content: '×';
 }
 
+.edit-title::before {
+    content: '✎';
+}
+
+.item:hover .edit-title,
+.item:focus-within .edit-title,
 .item:hover .destroy,
-.item:focus-within .destroy,
-.destroy:focus-visible {
+.item:focus-within .destroy {
+    color: #6b7280;
     opacity: 1;
 }
 
-.destroy:hover {
+/* No hover to reveal them on touch screens. */
+@media (hover: none) {
+    .edit-title,
+    .destroy {
+        color: #6b7280;
+        opacity: 1;
+    }
+}
+
+.item .edit-title:hover {
+    color: #4f46e5;
+}
+
+.item .destroy:hover {
     color: #ef4444;
 }
 
@@ -514,6 +534,17 @@ input:focus-visible,
 
 .header-bar h1 {
     margin: 0;
+}
+
+.header-bar h1 {
+    overflow-wrap: anywhere;
+}
+
+.header .rename-input {
+    width: auto;
+    min-width: 0;
+    flex: 1;
+    padding: 8px 12px;
 }
 
 .header-button {
