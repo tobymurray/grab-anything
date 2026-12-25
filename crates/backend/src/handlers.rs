@@ -12,7 +12,7 @@ use futures::{
     stream::{SplitSink, SplitStream, StreamExt},
 };
 use shared::{Mutation, PROTOCOL_VERSION, ProtocolCheck, SyncRequest, SyncResponse, WsMessage, check_protocol};
-use std::{collections::HashSet, sync::Arc};
+use std::{collections::HashMap, sync::Arc};
 use tracing::{debug, error, info, warn};
 use uuid::Uuid;
 
@@ -290,13 +290,16 @@ pub async fn delete_item(
 
 /// POST /api/sync: apply the client's mutations, then return either the list's
 /// mutations after `since` or, when `since` is missing or older than the retained
-/// history, a snapshot of the list.
+/// history, a snapshot of the list. A read token may pull; a request carrying any
+/// mutation needs a write token and is otherwise rejected before anything is applied.
 pub async fn sync_mutations(
     ExtractToken(token): ExtractToken,
     State(state): State<AppState>,
     Json(req): Json<SyncRequest>,
 ) -> Result<Json<SyncResponse>, ApiError> {
-    require_write(&token).map_err(ApiError::from)?;
+    if !req.mutations.is_empty() {
+        require_write(&token)?;
+    }
     if check_protocol(req.protocol, PROTOCOL_VERSION) == ProtocolCheck::ServerOutdated {
         return Err(ApiError::ProtocolUnsupported { client: req.protocol });
     }
@@ -422,13 +425,48 @@ pub async fn websocket_handler(ws: WebSocketUpgrade, State(state): State<AppStat
         .on_upgrade(|socket| handle_websocket(socket, state))
 }
 
-/// Returns `Some(authorized_lists)` on success, or `None` if the auth window
+/// The verified tokens a WebSocket client presented, by list. A token is verified again
+/// each time it is used, so one that is revoked or expires stops working on open sockets.
+struct SocketGrants(HashMap<Uuid, Vec<String>>);
+
+impl SocketGrants {
+    fn covers(&self, list_id: Uuid) -> bool {
+        self.0.contains_key(&list_id)
+    }
+
+    /// A deleted list stays readable: its holders still have to receive the deletion.
+    async fn can_read(&self, state: &AppState, list_id: Uuid) -> bool {
+        for token in self.0.get(&list_id).into_iter().flatten() {
+            if matches!(
+                verify_token(state.db.pool(), token).await,
+                Ok(_) | Err(AuthError::ListDeleted)
+            ) {
+                return true;
+            }
+        }
+        false
+    }
+
+    async fn can_write(&self, state: &AppState, list_id: Uuid) -> bool {
+        for token in self.0.get(&list_id).into_iter().flatten() {
+            if verify_token(state.db.pool(), token)
+                .await
+                .is_ok_and(|info| info.permission.can_write())
+            {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+/// Returns `Some(grants)` on success, or `None` if the auth window
 /// expired, the connection was closed, or the sender could not be flushed.
 async fn ws_auth_phase(
     sender: &mut SplitSink<WebSocket, Message>,
     receiver: &mut SplitStream<WebSocket>,
     state: &AppState,
-) -> Option<HashSet<Uuid>> {
+) -> Option<SocketGrants> {
     // Wait up to `ws_auth_timeout` for the client to send an Auth message.
     let tokens = tokio::time::timeout(state.ws_auth_timeout, async {
         while let Some(Ok(msg)) = receiver.next().await {
@@ -456,12 +494,12 @@ async fn ws_auth_phase(
     .ok()
     .flatten()?; // timeout or None → auth fails
 
-    // Verify each token and collect the set of authorized list_ids.
-    let mut authorized: HashSet<Uuid> = HashSet::new();
-    for token_str in &tokens {
-        match verify_token(state.db.pool(), token_str).await {
+    // Verify each token and group the valid ones by list.
+    let mut grants: HashMap<Uuid, Vec<String>> = HashMap::new();
+    for token_str in tokens {
+        match verify_token(state.db.pool(), &token_str).await {
             Ok(info) => {
-                authorized.insert(info.list_id);
+                grants.entry(info.list_id).or_default().push(token_str);
             }
             Err(AuthError::InternalError) => {
                 error!("WS auth: DB error verifying token");
@@ -474,13 +512,13 @@ async fn ws_auth_phase(
 
     // Acknowledge — tell the client which lists it is subscribed to.
     let ack = WsMessage::AuthAck {
-        subscribed_lists: authorized.iter().cloned().collect(),
+        subscribed_lists: grants.keys().copied().collect(),
         protocol: PROTOCOL_VERSION,
     };
     if let Ok(json) = serde_json::to_string(&ack)
         && sender.send(Message::Text(json.into())).await.is_ok()
     {
-        Some(authorized)
+        Some(SocketGrants(grants))
     } else {
         None // Failed to flush AuthAck
     }
@@ -490,18 +528,19 @@ async fn handle_websocket(socket: WebSocket, state: AppState) {
     let (mut sender, mut receiver) = socket.split();
 
     // Phase 1: authenticate within the configured timeout window.
-    let authorized = if state.auth_required {
+    // `None` means token checks are bypassed.
+    let grants = if state.auth_required {
         let Some(auth) = ws_auth_phase(&mut sender, &mut receiver, &state).await else {
             warn!("WS client failed to authenticate; closing connection");
             let _ = sender.close().await;
             return;
         };
-        auth
+        Some(auth)
     } else {
-        std::collections::HashSet::new()
+        None
     };
 
-    let authorized = Arc::new(authorized);
+    let grants = Arc::new(grants);
     let mut mutation_rx = state.subscribe_mutations();
 
     // Create channel for sending messages back from recv task (e.g. Pong).
@@ -512,22 +551,32 @@ async fn handle_websocket(socket: WebSocket, state: AppState) {
     info!(
         ws_clients,
         total_mutations,
-        authorized_lists = authorized.len(),
+        authorized_lists = grants.as_ref().as_ref().map_or(0, |g| g.0.len()),
         "WebSocket client authenticated and connected"
     );
 
     // Spawn task to forward mutations and responses to client.
-    // Only forwards mutations whose list_id is in the client's authorized set.
-    let authorized_send = authorized.clone();
-    let bypass_auth = !state.auth_required;
+    // Only forwards mutations for lists the client's tokens still grant access to.
+    let send_grants = grants.clone();
+    let send_state = state.clone();
     let mut send_task = tokio::spawn(async move {
         loop {
             tokio::select! {
                 result = mutation_rx.recv() => {
                     match result {
                         Ok(applied) => {
-                            if !bypass_auth && !authorized_send.contains(&applied.list_id) {
-                                continue;
+                            if let Some(grants) = send_grants.as_ref() {
+                                if !grants.covers(applied.list_id) {
+                                    continue;
+                                }
+                                if !grants.can_read(&send_state, applied.list_id).await {
+                                    info!(
+                                        list_id = %applied.list_id,
+                                        "WS token no longer valid; closing so the client re-authenticates"
+                                    );
+                                    let _ = sender.close().await;
+                                    break;
+                                }
                             }
                             let msg = WsMessage::Mutated {
                                 mutation: applied.mutation,
@@ -569,10 +618,9 @@ async fn handle_websocket(socket: WebSocket, state: AppState) {
     });
 
     // Handle incoming messages from client.
-    // Validates that incoming mutations target an authorized list before applying.
+    // Applies a mutation only if the client holds a valid write token for its list.
     let recv_state = state.clone();
-    let bypass_auth_recv = !state.auth_required;
-    let authorized_recv = authorized.clone();
+    let recv_grants = grants.clone();
     let mut recv_task = tokio::spawn(async move {
         while let Some(Ok(msg)) = receiver.next().await {
             match msg {
@@ -601,11 +649,13 @@ async fn handle_websocket(socket: WebSocket, state: AppState) {
                                     continue;
                                 }
 
-                                if !bypass_auth_recv && !authorized_recv.contains(&list_id) {
+                                if let Some(grants) = recv_grants.as_ref()
+                                    && !grants.can_write(&recv_state, list_id).await
+                                {
                                     warn!(
                                         list_id = %list_id,
                                         mutation_type = mutation.mutation_type(),
-                                        "WS client sent mutation for unauthorized list; ignoring"
+                                        "WS client sent mutation without write access to its list; ignoring"
                                     );
                                     continue;
                                 }

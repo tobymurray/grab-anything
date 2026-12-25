@@ -131,6 +131,7 @@ async fn revoked_unknown_and_read_only_tokens_have_distinct_errcodes() {
         .await
         .unwrap()
         .token;
+    let push = serde_json::json!({ "mutations": [{ "ListDelete": list_id }], "since": null });
     let resp = app
         .clone()
         .oneshot(
@@ -139,7 +140,7 @@ async fn revoked_unknown_and_read_only_tokens_have_distinct_errcodes() {
                 .uri("/api/sync")
                 .header(header::AUTHORIZATION, format!("Bearer {reader}"))
                 .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(r#"{"mutations":[],"since":null}"#))
+                .body(Body::from(push.to_string()))
                 .unwrap(),
         )
         .await
