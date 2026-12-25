@@ -1,0 +1,268 @@
+import type { Browser, Page } from "@playwright/test";
+import { v4 as uuidv4 } from "uuid";
+import {
+  test,
+  expect,
+  addItem,
+  apiCreateListWithToken,
+  backendUrl,
+  getTokenForList,
+  navigateToList,
+  waitForApp,
+} from "../fixtures/base";
+
+type Permission = "read" | "write";
+
+async function post(endpoint: string, token: string, body: unknown): Promise<Response> {
+  return fetch(backendUrl(endpoint), {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+    body: JSON.stringify(body),
+  });
+}
+
+async function mint(
+  listId: string,
+  ownerToken: string,
+  permission: Permission,
+  expiresAt: number | null = null
+): Promise<string> {
+  const res = await post(`lists/${listId}/tokens/authorized`, ownerToken, { permission, expires_at: expiresAt });
+  expect(res.status).toBe(200);
+  return ((await res.json()) as { token: string }).token;
+}
+
+async function apiAddItem(ownerToken: string, title: string): Promise<string> {
+  const res = await post("items", ownerToken, { title });
+  expect(res.status).toBe(200);
+  return ((await res.json()) as { id: string }).id;
+}
+
+async function serverTitles(token: string): Promise<string[]> {
+  const res = await fetch(backendUrl("items"), { headers: { Authorization: `Bearer ${token}` } });
+  expect(res.status).toBe(200);
+  return ((await res.json()) as Array<{ title: string }>).map((i) => i.title);
+}
+
+async function revoke(listId: string, ownerToken: string, permission: Permission): Promise<void> {
+  const headers = { Authorization: `Bearer ${ownerToken}` };
+  const rows = (await (await fetch(backendUrl(`lists/${listId}/tokens`), { headers })).json()) as Array<{
+    id: number;
+    permission: string;
+    is_current: boolean;
+  }>;
+  for (const row of rows.filter((r) => !r.is_current && r.permission === permission)) {
+    const res = await fetch(backendUrl(`lists/${listId}/tokens/${row.id}`), { method: "DELETE", headers });
+    expect(res.status).toBe(204);
+  }
+}
+
+/** A server-side list with one item, "Milk". */
+async function serverList(): Promise<{ listId: string; name: string; owner: string }> {
+  const listId = uuidv4();
+  const name = `ReadOnly-${listId.slice(0, 8)}`;
+  const owner = await apiCreateListWithToken(listId, name);
+  await apiAddItem(owner, "Milk");
+  return { listId, name, owner };
+}
+
+async function acceptLink(page: Page, link: string): Promise<void> {
+  // A goto that only changes the fragment would not reload the app.
+  await page.goto("about:blank");
+  await page.goto(link);
+  await page.locator("button.join-accept").click({ timeout: 15_000 });
+  await page.waitForSelector(".todoapp", { state: "visible", timeout: 10_000 });
+}
+
+function item(page: Page, title: string) {
+  return page.locator("li.item label", { hasText: title });
+}
+
+async function newDevice(browser: Browser): Promise<Page> {
+  return (await browser.newContext()).newPage();
+}
+
+async function pendingCount(page: Page): Promise<number> {
+  return page.evaluate(() => JSON.parse(localStorage.getItem("pending_mutations_journal:v1") ?? "[]").length);
+}
+
+const readOnlyBadge = ".header .read-only-badge";
+const addInput = 'input[aria-label="New item"]';
+
+async function expectWritable(page: Page): Promise<void> {
+  await expect(page.locator(addInput)).toBeVisible();
+  await expect(page.locator("button.access-toggle")).toBeVisible();
+  await expect(page.locator(readOnlyBadge)).toHaveCount(0);
+}
+
+test.describe("Read-only share links", () => {
+  test("a fresh device loads the list from the owner's link and keeps it across a reload", async ({
+    page,
+    browser,
+  }) => {
+    const name = `Owner-${Date.now()}`;
+    await navigateToList(page, name);
+    await addItem(page, "Milk");
+    await page.locator("button.access-toggle").click();
+    await page.locator("select.access-permission").selectOption("read");
+    await page.locator("button.access-create").click();
+    const link = page.locator(".access-link-text");
+    await expect(link).toContainText("/join#", { timeout: 15_000 });
+
+    const sharee = await newDevice(browser);
+    await acceptLink(sharee, (await link.textContent())!);
+    await expect(item(sharee, "Milk")).toBeVisible({ timeout: 15_000 });
+    await expect(sharee.locator(".header h1")).toHaveText(name);
+
+    await sharee.reload();
+    await expect(item(sharee, "Milk")).toBeVisible({ timeout: 15_000 });
+    await expect(sharee.locator(readOnlyBadge)).toHaveText("Read only");
+    await sharee.context().close();
+  });
+
+  test("changes arrive live and are caught up after being away", async ({ page }) => {
+    const { listId, owner } = await serverList();
+    await acceptLink(page, `/join#${await mint(listId, owner, "read")}`);
+    await expect(page.locator('[data-ws-state="authenticated"]')).toBeVisible({ timeout: 15_000 });
+
+    await apiAddItem(owner, "Live");
+    await expect(item(page, "Live")).toBeVisible({ timeout: 10_000 });
+
+    // Leaving the page closes the WebSocket; Firefox's offline mode would leave it open.
+    await page.goto("about:blank");
+    await apiAddItem(owner, "While away");
+    const caughtUp = page.waitForRequest((r) => r.url().endsWith("/api/sync"));
+    await page.goto(`/list/${listId}`);
+    await expect(item(page, "While away")).toBeVisible({ timeout: 20_000 });
+    await expect(item(page, "Milk")).toBeVisible();
+    expect(((await caughtUp).postDataJSON() as { since: number | null }).since).toBeGreaterThan(0);
+  });
+
+  test("the list view offers no edits and queues nothing", async ({ page }) => {
+    const { listId, owner } = await serverList();
+    await acceptLink(page, `/join#${await mint(listId, owner, "read")}`);
+    await expect(item(page, "Milk")).toBeVisible({ timeout: 15_000 });
+
+    await expect(page.locator(readOnlyBadge)).toHaveText("Read only");
+    await expect(page.locator(addInput)).toBeHidden();
+    await expect(page.locator("button.access-toggle")).toHaveCount(0);
+    await expect(page.locator("button.reorder-toggle")).toHaveCount(0);
+    await expect(page.locator("input.toggle")).toBeDisabled();
+    await page.locator("li.item").hover();
+    await expect(page.locator("button.destroy")).toBeHidden();
+    await expect(page.locator(".drag-handle")).toBeHidden();
+    await item(page, "Milk").dblclick();
+    await expect(page.locator("input.edit")).toHaveCount(0);
+
+    // Reach past the hidden and disabled controls: the store has to refuse on its own.
+    await page.locator("button.destroy").evaluate((b: HTMLButtonElement) => b.click());
+    await page.locator("input.toggle").evaluate((i: HTMLInputElement) => {
+      i.disabled = false;
+      i.click();
+    });
+    await page.locator(addInput).evaluate((i: HTMLInputElement) => {
+      i.value = "Smuggled";
+      i.form!.requestSubmit();
+    });
+    await expect(item(page, "Milk")).toBeVisible();
+    await expect(item(page, "Smuggled")).toHaveCount(0);
+    expect(await pendingCount(page)).toBe(0);
+    expect(await serverTitles(owner)).toEqual(["Milk"]);
+  });
+
+  test("removing it from the dashboard only affects this device", async ({ page }) => {
+    const { listId, name, owner } = await serverList();
+    await acceptLink(page, `/join#${await mint(listId, owner, "read")}`);
+    await expect(item(page, "Milk")).toBeVisible({ timeout: 15_000 });
+    await page.locator("button", { hasText: "Back" }).click();
+    await waitForApp(page);
+
+    const card = page.locator(".list-card", { hasText: name });
+    await expect(card.locator(".read-only-badge")).toHaveText("Read only");
+    await expect(card.locator("button.share-button")).toHaveCount(0);
+    await card.locator("button.delete-button").click();
+    await expect(card.locator(".confirm-delete")).toContainText("from this device");
+    await card.locator("button.confirm-yes").click();
+    await expect(card).toHaveCount(0);
+    expect(await getTokenForList(page, listId)).toBeNull();
+
+    await page.reload();
+    await waitForApp(page);
+    await expect(page.locator(".dashboard")).toBeVisible();
+    await expect(card).toHaveCount(0);
+    expect(await serverTitles(owner)).toEqual(["Milk"]);
+  });
+
+  test("a device with write access keeps it when it opens a read link", async ({ page }) => {
+    const { listId, owner } = await serverList();
+    const write = await mint(listId, owner, "write");
+    await acceptLink(page, `/join#${write}`);
+    await expect(item(page, "Milk")).toBeVisible({ timeout: 15_000 });
+
+    await acceptLink(page, `/join#${await mint(listId, owner, "read")}`);
+    await expectWritable(page);
+    await addItem(page, "Still allowed");
+    await expect.poll(() => serverTitles(owner), { timeout: 15_000 }).toContain("Still allowed");
+    expect(await getTokenForList(page, listId)).toBe(write);
+  });
+
+  test("a device keeps its permanent write token when it opens an expiring write link", async ({ page }) => {
+    const { listId, owner } = await serverList();
+    const permanent = await mint(listId, owner, "write");
+    await acceptLink(page, `/join#${permanent}`);
+    await expect(item(page, "Milk")).toBeVisible({ timeout: 15_000 });
+
+    await acceptLink(page, `/join#${await mint(listId, owner, "write", Date.now() + 3_600_000)}`);
+    await addItem(page, "Bread");
+    await expect.poll(() => serverTitles(owner), { timeout: 15_000 }).toContain("Bread");
+    expect(await getTokenForList(page, listId)).toBe(permanent);
+  });
+
+  test("a read-only device is upgraded by a write link", async ({ page }) => {
+    const { listId, owner } = await serverList();
+    await acceptLink(page, `/join#${await mint(listId, owner, "read")}`);
+    await expect(page.locator(readOnlyBadge)).toBeVisible({ timeout: 15_000 });
+
+    const write = await mint(listId, owner, "write");
+    await acceptLink(page, `/join#${write}`);
+    await expect(page.locator(readOnlyBadge)).toHaveCount(0, { timeout: 15_000 });
+    await expectWritable(page);
+    await addItem(page, "Now allowed");
+    await expect.poll(() => serverTitles(owner), { timeout: 15_000 }).toContain("Now allowed");
+    expect(await getTokenForList(page, listId)).toBe(write);
+  });
+
+  test("a revoked link keeps the copy but stops updates, and a new link restores them", async ({ page }) => {
+    const { listId, owner } = await serverList();
+    await acceptLink(page, `/join#${await mint(listId, owner, "read")}`);
+    await expect(page.locator('[data-ws-state="authenticated"]')).toBeVisible({ timeout: 15_000 });
+    await expect(item(page, "Milk")).toBeVisible({ timeout: 15_000 });
+
+    await revoke(listId, owner, "read");
+    const refused = page.waitForResponse((r) => r.url().endsWith("/api/sync") && r.status() === 403, {
+      timeout: 20_000,
+    });
+    await apiAddItem(owner, "Private");
+    expect(((await (await refused).json()) as { errcode: string }).errcode).toBe("TOKEN_REVOKED");
+    await expect(item(page, "Milk")).toBeVisible();
+    await expect(item(page, "Private")).toHaveCount(0);
+
+    await acceptLink(page, `/join#${await mint(listId, owner, "read")}`);
+    await expect(item(page, "Private")).toBeVisible({ timeout: 15_000 });
+  });
+
+  test("a device whose write access was revoked can still accept a read link", async ({ page }) => {
+    const { listId, owner } = await serverList();
+    await acceptLink(page, `/join#${await mint(listId, owner, "write")}`);
+    await expect(item(page, "Milk")).toBeVisible({ timeout: 15_000 });
+    await revoke(listId, owner, "write");
+    // Edited locally after losing access, so it can never reach the server.
+    await addItem(page, "Unsaved");
+
+    await acceptLink(page, `/join#${await mint(listId, owner, "read")}`);
+    await expect(page.locator(readOnlyBadge)).toBeVisible({ timeout: 15_000 });
+    await expect(item(page, "Milk")).toBeVisible();
+    await expect(item(page, "Unsaved")).toHaveCount(0, { timeout: 15_000 });
+    expect(await serverTitles(owner)).toEqual(["Milk"]);
+  });
+});

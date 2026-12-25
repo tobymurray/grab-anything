@@ -84,6 +84,7 @@ pub fn ItemListView(store: ItemStore) -> impl IntoView {
         }
     });
 
+    let read_only = Memo::new(move |_| store.is_read_only(list_id()));
     let reordering = RwSignal::new(false);
     let access_open = RwSignal::new(false);
     let announcement = RwSignal::new(String::new());
@@ -302,6 +303,7 @@ pub fn ItemListView(store: ItemStore) -> impl IntoView {
             <section
                 class="todoapp"
                 class:reordering=move || reordering.get()
+                class:read-only=move || read_only.get()
                 data-ws-state=move || {
                     if store.ws_authenticated_signal().get() { "authenticated" }
                     else if store.ws_connected_signal().get() { "connected" }
@@ -337,17 +339,22 @@ pub fn ItemListView(store: ItemStore) -> impl IntoView {
                                 "← Back"
                             </button>
                             <Show
-                                when=move || renaming.get()
+                                when=move || renaming.get() && !read_only.get()
                                 fallback=move || view! {
                                     <h1>{list_name}</h1>
-                                    <button
-                                        type="button"
-                                        class="header-button rename-list"
-                                        aria-label=move || format!("Rename {}", list_name())
-                                        on:click=move |_| renaming.set(true)
+                                    <Show
+                                        when=move || !read_only.get()
+                                        fallback=|| view! { <span class="read-only-badge">"Read only"</span> }
                                     >
-                                        "Rename"
-                                    </button>
+                                        <button
+                                            type="button"
+                                            class="header-button rename-list"
+                                            aria-label=move || format!("Rename {}", list_name())
+                                            on:click=move |_| renaming.set(true)
+                                        >
+                                            "Rename"
+                                        </button>
+                                    </Show>
                                 }
                             >
                                 <TitleEditor initial=untrack(list_name) class="rename-input" on_close=close_rename />
@@ -381,20 +388,22 @@ pub fn ItemListView(store: ItemStore) -> impl IntoView {
                                     ().into_any()
                                 }
                             }}
-                            <button
-                                type="button"
-                                class="header-button access-toggle"
-                                aria-expanded=move || access_open.get().to_string()
-                                aria-controls="access-panel"
-                                on:click=move |_| {
-                                    let open = !access_open.get();
-                                    access_open.set(open);
-                                    announcement.set(if open { "Access panel opened." } else { "Access panel closed." }.to_string());
-                                }
-                            >
-                                "Access"
-                            </button>
-                            <Show when=move || has_items() || reordering.get()>
+                            <Show when=move || !read_only.get()>
+                                <button
+                                    type="button"
+                                    class="header-button access-toggle"
+                                    aria-expanded=move || access_open.get().to_string()
+                                    aria-controls="access-panel"
+                                    on:click=move |_| {
+                                        let open = !access_open.get();
+                                        access_open.set(open);
+                                        announcement.set(if open { "Access panel opened." } else { "Access panel closed." }.to_string());
+                                    }
+                                >
+                                    "Access"
+                                </button>
+                            </Show>
+                            <Show when=move || !read_only.get() && (has_items() || reordering.get())>
                                 <button
                                     type="button"
                                     class="header-button reorder-toggle"
@@ -407,7 +416,7 @@ pub fn ItemListView(store: ItemStore) -> impl IntoView {
                         </div>
                     </div>
                     <div id="access-panel" class:hidden=move || !access_open.get()>
-                        <Show when=move || access_open.get()>
+                        <Show when=move || access_open.get() && !read_only.get()>
                             <AccessPanel
                                 store=store
                                 list_id=Signal::derive(list_id)
@@ -415,7 +424,7 @@ pub fn ItemListView(store: ItemStore) -> impl IntoView {
                             />
                         </Show>
                     </div>
-                    <form on:submit=on_submit class:hidden=move || reordering.get()>
+                    <form on:submit=on_submit class:hidden=move || reordering.get() || read_only.get()>
                         <input
                             placeholder="Grab anything?"
                             aria-label="New item"

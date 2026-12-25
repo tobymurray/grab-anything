@@ -1,16 +1,7 @@
 use leptos::prelude::*;
 use leptos_router::hooks::use_navigate;
-use serde::Deserialize;
-use uuid::Uuid;
 
-use crate::{app_config::FrontendConfig, store::ItemStore};
-
-#[derive(Debug, Clone, Deserialize)]
-struct TokenInfo {
-    list_id: Uuid,
-    list_name: String,
-    permission: String,
-}
+use crate::{app_config::FrontendConfig, store::ItemStore, sync_service::TokenInfo};
 
 #[derive(Clone)]
 enum JoinState {
@@ -103,6 +94,7 @@ pub fn JoinView(store: ItemStore) -> impl IntoView {
                             let list_name = info.list_name.clone();
                             let permission = info.permission.clone();
                             let permission_display = permission.clone();
+                            let expires_at = info.expires_at;
                             let tok = token_for_accept.clone();
                             let nav_accept = navigate.clone();
                             view! {
@@ -117,7 +109,7 @@ pub fn JoinView(store: ItemStore) -> impl IntoView {
                                             type="button"
                                             class="join-accept"
                                             on:click=move |_| {
-                                                store.import_token(list_id, tok.clone(), permission.clone());
+                                                store.import_token(list_id, tok.clone(), permission.clone(), expires_at);
                                                 nav_accept(&format!("/list/{}", list_id), Default::default());
                                             }
                                         >

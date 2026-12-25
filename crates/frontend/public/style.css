@@ -801,6 +801,26 @@ input:focus-visible,
     font-weight: 500;
 }
 
+.read-only-badge {
+    padding: 4px 10px;
+    font-size: 12px;
+    font-weight: 600;
+    border-radius: 12px;
+    background: #ede9fe;
+    color: #4c1d95;
+    align-self: flex-start;
+    white-space: nowrap;
+}
+
+.header-bar .read-only-badge {
+    align-self: center;
+}
+
+.todoapp.read-only .drag-handle,
+.todoapp.read-only .destroy {
+    display: none;
+}
+
 .default-badge {
     display: inline-block;
     padding: 4px 12px;
