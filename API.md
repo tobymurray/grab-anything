@@ -65,7 +65,7 @@ Every request receives an `X-Request-Id` header (UUID v4) for correlation. The I
 
 ### Protocol Versioning
 
-The sync and WebSocket message shapes are versioned by one unsigned integer, `shared::PROTOCOL_VERSION` (`crates/shared/src/lib.rs`, currently **`1`**). It is bumped on any change to `SyncRequest`, `SyncResponse`, `Mutation` or `WsMessage`. The server announces its version in three places, and the client sends its own in two:
+The sync and WebSocket message shapes are versioned by one unsigned integer, `shared::PROTOCOL_VERSION` (`crates/shared/src/lib.rs`, currently **`2`**; 2 added item notes and per-field times). It is bumped on any change to `SyncRequest`, `SyncResponse`, `Mutation` or `WsMessage`. The server announces its version in three places, and the client sends its own in two:
 
 | Where | Direction | Field |
 |-------|-----------|-------|
@@ -105,7 +105,7 @@ GET /api/versions
 **Response:**
 ```json
 {
-  "protocol": 1,
+  "protocol": 2,
   "server": "0.1.0"
 }
 ```
@@ -137,7 +137,7 @@ Content-Type: application/json
 
 Creates a new item in the token's list (not a "default" list; the target list is determined entirely by the token). Requires `write`; a `read` token gets `403 INSUFFICIENT_PERMISSION`. The server generates the item ID and assigns as `position` the order key after the list's current last item (`fractional::key_between(last, None)`; `"a0"` for an empty list — see [Order Keys](#order-keys-positions)). The resulting `ItemAdd` mutation is logged with the list's next `list_seq` and broadcast as a `Mutated` frame (`device_id: "api"`) to WebSocket clients subscribed to that list.
 
-Returns `400 BAD_REQUEST` if `title` fails validation (over 1000 chars or control characters), or when the server runs with `BOOTSTRAP_AUTH=off` (no list-scoped token to pick the target list; use `/api/sync` with an `ItemAdd` instead). `410 LIST_DELETED` if the token's list has been deleted.
+Optional `notes` set the item's notes. Returns `400 BAD_REQUEST` if `title` fails validation (over 1000 chars or control characters) or `notes` do (over 10,000 chars, or control characters other than newline and tab), or when the server runs with `BOOTSTRAP_AUTH=off` (no list-scoped token to pick the target list; use `/api/sync` with an `ItemAdd` instead). `410 LIST_DELETED` if the token's list has been deleted.
 
 #### Update Item
 ```http
@@ -152,7 +152,7 @@ Content-Type: application/json
 }
 ```
 
-All fields are optional. A provided `title` always produces an `ItemUpdateTitle`; `completed` and `position` produce `ItemSetComplete` / `ItemUpdatePosition` only when the value actually changes. Each mutation is logged with the list's next `list_seq` and broadcast as a `Mutated` frame (`device_id: "api"`). Requires `write`. Returns `400 BAD_REQUEST` if `title` fails validation or `position` is not a valid [order key](#order-keys-positions) (`item position is not a valid order key: "1.5"`), `404 NOT_FOUND` if the item does not exist, `403 FORBIDDEN` if it exists but belongs to a list other than the token's, `410 LIST_DELETED` if the token's list has been deleted.
+All fields are optional. A provided `title` always produces an `ItemUpdateTitle`; `completed`, `position` and `notes` produce `ItemSetComplete` / `ItemUpdatePosition` / `ItemUpdateNotes` only when the value actually changes. Each mutation is logged with the list's next `list_seq` and broadcast as a `Mutated` frame (`device_id: "api"`). Requires `write`. Returns `400 BAD_REQUEST` if `title` or `notes` fail validation or `position` is not a valid [order key](#order-keys-positions) (`item position is not a valid order key: "1.5"`), `404 NOT_FOUND` if the item does not exist, `403 FORBIDDEN` if it exists but belongs to a list other than the token's, `410 LIST_DELETED` if the token's list has been deleted.
 
 #### Delete Item
 ```http
@@ -228,7 +228,7 @@ Content-Type: application/json
   ],
   "since": 41,
   "device_id": "frontend-abc123",
-  "protocol": 1
+  "protocol": 2
 }
 ```
 
@@ -268,7 +268,7 @@ Request body is `shared::SyncRequest { mutations, since: Option<i64>, device_id:
   "cursor": 44,
   "snapshot": null,
   "reset": false,
-  "protocol": 1
+  "protocol": 2
 }
 ```
 
@@ -298,13 +298,13 @@ Snapshot case (`since` was `null`, or below the list's compaction floor — then
     ]
   },
   "reset": false,
-  "protocol": 1
+  "protocol": 2
 }
 ```
 
 **Requires a `write` token, even for a pull-only sync with `"mutations": []`.** A `read` token gets `403 INSUFFICIENT_PERMISSION`.
 
-**Protocol check.** After the token check and before any mutation is examined, the server compares the request's `protocol` with its own `PROTOCOL_VERSION` (`check_protocol`). A client whose `protocol` is **greater** than the server's gets `400 PROTOCOL_UNSUPPORTED` (`client protocol 2 is newer than server protocol 1`) and nothing is applied; the frontend treats this as retriable (`SyncError::ServerOutdated`) and waits for the server to be updated. A client whose `protocol` is lower (including `0`) is served normally. The response always carries the server's `protocol`, which is how an outdated client learns it must update — see [Rolling upgrades](#rolling-upgrades).
+**Protocol check.** After the token check and before any mutation is examined, the server compares the request's `protocol` with its own `PROTOCOL_VERSION` (`check_protocol`). A client whose `protocol` is **greater** than the server's gets `400 PROTOCOL_UNSUPPORTED` (`client protocol 3 is newer than server protocol 2`) and nothing is applied; the frontend treats this as retriable (`SyncError::ServerOutdated`) and waits for the server to be updated. A client whose `protocol` is lower (including `0`) is served normally. The response always carries the server's `protocol`, which is how an outdated client learns it must update — see [Rolling upgrades](#rolling-upgrades).
 
 **Deleted lists.** If the token's list has a deletion tombstone, every sync for it — push or pull, with or without mutations — is `410 LIST_DELETED` (the token itself is still on file; see [Authentication](#authentication)). The client should drop the local list: the frontend maps `410` / `LIST_DELETED` to `SyncError::ListDeleted` and calls `forget_list`, discarding the list, its items, its pending mutations and its cursor. A `403` (`TOKEN_REVOKED`, `TOKEN_UNKNOWN`, `TOKEN_EXPIRED`) instead marks the list revoked and keeps it locally, read-only.
 
@@ -331,7 +331,7 @@ The `device_id` is a stable per-browser identifier stored in `localStorage`. It 
 
 The server compacts the `mutations` table in a background task (`db::compact`) every `COMPACTION_INTERVAL_SECS` (default `3600`; `0` disables compaction). Each pass applies three rules:
 
-1. **Superseded updates.** `ItemUpdateTitle`, `ItemSetComplete`, `ItemUpdatePosition`, `ListUpdateName` and `ListUpdatePosition` rows older than **10 minutes** are dropped when a newer row of the same type exists for the same target; the newest is kept.
+1. **Superseded updates.** `ItemUpdateTitle`, `ItemSetComplete`, `ItemUpdatePosition`, `ItemUpdateNotes`, `ListUpdateName` and `ListUpdatePosition` rows older than **10 minutes** are dropped when a row of the same type for the same target beats them; the one with the latest `updated_at` (the first logged, on a tie) is kept.
 2. **Deleted targets.** Rows older than 10 minutes that operate on an item or list which has since been deleted are dropped; the `ItemDelete` / `ListDelete` tombstone row itself is kept.
 3. **Retention.** Rows older than `MUTATION_RETENTION_DAYS` (default `30`; `0` keeps everything) are dropped, and each affected list's `compaction_floor` is raised to the highest `list_seq` removed. A client whose `since` is below that floor gets a snapshot with `reset: true` on its next sync.
 
@@ -476,13 +476,13 @@ The HTTP upgrade carries no credentials. Authentication happens **in-band** imme
 1. Client connects. The server starts a **5-second** auth timer.
 2. Client sends a text frame with one or more raw (un-hashed) capability tokens and its `PROTOCOL_VERSION`:
    ```json
-   {"type": "Auth", "tokens": ["Zm9vYmFyYmF6cXV4MTIzNDU2", "..."], "protocol": 1}
+   {"type": "Auth", "tokens": ["Zm9vYmFyYmF6cXV4MTIzNDU2", "..."], "protocol": 2}
    ```
    `protocol` is optional; a client from before versioning omits it and is treated as `0`. Any other frames received during the window are ignored.
 3. Server verifies each token. Invalid, expired, or revoked tokens are skipped (logged server-side); the `list_id` of each valid token is added to the connection's subscription set.
 4. Server replies:
    ```json
-   {"type": "AuthAck", "subscribed_lists": ["660e8400-e29b-41d4-a716-446655440000"], "protocol": 1}
+   {"type": "AuthAck", "subscribed_lists": ["660e8400-e29b-41d4-a716-446655440000"], "protocol": 2}
    ```
    `subscribed_lists` may be empty if no token verified; the connection stays open but receives and accepts nothing. `protocol` is the server's `PROTOCOL_VERSION`. If it differs from the client's the server logs a warning (`WS client protocol differs`) but still acks; the WebSocket never rejects on version. The client compares `AuthAck.protocol` with its own and, when the server is newer, updates itself (see [Rolling upgrades](#rolling-upgrades)).
 5. If no `Auth` frame arrives within 5 s, or the client closes first, the server closes the socket.
@@ -495,13 +495,13 @@ All WebSocket messages are **internally tagged** with a `type` property (`#[serd
 
 #### Auth (client → server)
 ```json
-{"type": "Auth", "tokens": ["<raw token>", "<raw token>"], "protocol": 1}
+{"type": "Auth", "tokens": ["<raw token>", "<raw token>"], "protocol": 2}
 ```
 `protocol` (u32) is the client's `shared::PROTOCOL_VERSION`; optional, `0` when absent.
 
 #### AuthAck (server → client)
 ```json
-{"type": "AuthAck", "subscribed_lists": ["<list uuid>", "<list uuid>"], "protocol": 1}
+{"type": "AuthAck", "subscribed_lists": ["<list uuid>", "<list uuid>"], "protocol": 2}
 ```
 `protocol` (u32) is the server's `shared::PROTOCOL_VERSION`; always present.
 
@@ -585,6 +585,7 @@ All 9 mutations are **idempotent** (safe to apply multiple times).
 {"ItemUpdateTitle": {"id": "<uuid>", "list_id": "<uuid>", "title": "Oat milk", "updated_at": 1703001700000}}
 {"ItemSetComplete": {"id": "<uuid>", "list_id": "<uuid>", "completed": true, "updated_at": 1703001700000}}
 {"ItemUpdatePosition": {"id": "<uuid>", "list_id": "<uuid>", "position": "a1V", "updated_at": 1703001700000}}
+{"ItemUpdateNotes": {"id": "<uuid>", "list_id": "<uuid>", "notes": "2 litres\nsemi-skimmed", "updated_at": 1703001700000}}
 {"ItemDelete": {"id": "<uuid>", "list_id": "<uuid>"}}
 ```
 
@@ -592,7 +593,7 @@ Note `ListDelete` is a newtype variant: its payload is a bare UUID string, not a
 
 ### Validation
 
-`Mutation::validate` (shared crate) is applied to every inbound mutation: text fields (`name`, `title`) are at most 1000 chars and may contain no control characters other than tab; `position` fields must be valid order keys. `POST /api/sync` rejects a failing mutation with `400` and the message (e.g. `item position is not a valid order key: "1.0"`); the WebSocket path silently ignores the frame. The REST endpoints apply the same checks to their request bodies (`400`).
+`Mutation::validate` (shared crate) is applied to every inbound mutation: text fields (`name`, `title`) are at most 1000 chars and may contain no control characters other than tab; `notes` are at most 10,000 chars and may contain no control characters other than newline and tab; `position` fields must be valid order keys. `POST /api/sync` rejects a failing mutation with `400` and the message (e.g. `item position is not a valid order key: "1.0"`); the WebSocket path silently ignores the frame. The REST endpoints apply the same checks to their request bodies (`400`).
 
 ### Order Keys (Positions)
 
@@ -620,13 +621,14 @@ Every item mutation carries `list_id` so the server can authorize and route it w
 
 | Variant | Payload |
 |---------|---------|
-| `ItemAdd` | `Item` object: `{ id, list_id, title, completed, position, updated_at }` |
+| `ItemAdd` | `Item` object: `{ id, list_id, title, completed, position, notes, updated_at, field_times: { title, completed, notes, position } }`. `notes` defaults to empty and `field_times` to `updated_at` for every field |
 | `ItemUpdateTitle` | `{ id, list_id, title, updated_at }` |
 | `ItemSetComplete` | `{ id, list_id, completed, updated_at }` |
 | `ItemUpdatePosition` | `{ id, list_id, position, updated_at }` |
+| `ItemUpdateNotes` | `{ id, list_id, notes, updated_at }` |
 | `ItemDelete` | `{ id, list_id }` |
 
-All update mutations carry an `updated_at` timestamp (milliseconds since Unix epoch) used for Last-Write-Wins conflict resolution. The server and the client apply the same rule: an update takes effect only if its `updated_at` is strictly newer than the entity's current one (ties keep the current value). A stale update is still logged and broadcast so every peer resolves it the same way, but it never changes the state a snapshot is built from. `Mutation::list_id()` returns the list's own `id` for list mutations and `list_id` for item mutations.
+All update mutations carry an `updated_at` timestamp (milliseconds since Unix epoch) used for Last-Write-Wins conflict resolution. The server and the client apply the same rule: an update takes effect only if its `updated_at` is strictly newer than the last write to the same item field (`field_times`), or than the list's `updated_at` for a list (ties keep the current value). Edits to different fields of one item therefore never overwrite each other. A stale update is still logged and broadcast so every peer resolves it the same way, but it never changes the state a snapshot is built from. `Mutation::list_id()` returns the list's own `id` for list mutations and `list_id` for item mutations.
 
 ### Dependency Ordering
 
@@ -635,7 +637,7 @@ Ordering is the **client's** responsibility: `Mutation::sort_by_dependency` (sha
 1. **ListAdd** — creates lists
 2. **ListUpdateName**, **ListUpdatePosition** — updates existing lists
 3. **ItemAdd** — creates items (requires parent list)
-4. **ItemUpdateTitle**, **ItemSetComplete**, **ItemUpdatePosition** — updates existing items
+4. **ItemUpdateTitle**, **ItemSetComplete**, **ItemUpdatePosition**, **ItemUpdateNotes** — updates existing items
 5. **ItemDelete**, then **ListDelete** — cleanup (list deletes last; CASCADE handles items)
 
 ---

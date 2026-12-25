@@ -130,16 +130,6 @@ impl ItemStore {
                         }
                     });
 
-                    let wins = lists
-                        .with_untracked(|lists| items.with_untracked(|items| wins_over_local(&mutation, lists, items)));
-                    if !wins {
-                        log_debug!(
-                            "⏭️  Skipping stale WebSocket mutation (local is newer): {}",
-                            mutation.mutation_type()
-                        );
-                        return;
-                    }
-
                     lists.update(|lists| {
                         mutation.apply_to_lists(lists);
                     });
@@ -170,7 +160,8 @@ impl ItemStore {
                             }
                             Mutation::ItemUpdateTitle { id, .. }
                             | Mutation::ItemSetComplete { id, .. }
-                            | Mutation::ItemUpdatePosition { id, .. } => {
+                            | Mutation::ItemUpdatePosition { id, .. }
+                            | Mutation::ItemUpdateNotes { id, .. } => {
                                 if let Some(item) =
                                     items.with_untracked(|items| items.iter().find(|i| i.id == *id).cloned())
                                 {
@@ -178,7 +169,9 @@ impl ItemStore {
                                 }
                             }
                             Mutation::ItemDelete { id, .. } => {
-                                db.delete(*id);
+                                if !items.with_untracked(|items| items.iter().any(|i| i.id == *id)) {
+                                    db.delete(*id);
+                                }
                             }
                         }
                     });
@@ -378,7 +371,8 @@ impl ItemStore {
             }
             Mutation::ItemUpdateTitle { id, .. }
             | Mutation::ItemSetComplete { id, .. }
-            | Mutation::ItemUpdatePosition { id, .. } => {
+            | Mutation::ItemUpdatePosition { id, .. }
+            | Mutation::ItemUpdateNotes { id, .. } => {
                 if let Some(item) = self
                     .items
                     .with_untracked(|items| items.iter().find(|i| i.id == *id).cloned())
@@ -418,88 +412,47 @@ impl ItemStore {
                 | Mutation::ItemUpdateTitle { .. }
                 | Mutation::ItemSetComplete { .. }
                 | Mutation::ItemUpdatePosition { .. }
+                | Mutation::ItemUpdateNotes { .. }
                 | Mutation::ItemDelete { .. } => {
                     item_mutations.push(mutation);
                 }
             }
         }
 
-        // Apply list mutations first (LWW-guarded for update variants)
-        for mutation in list_mutations {
-            // For update mutations, skip if local list has a newer or equal timestamp.
-            if !self
-                .lists
-                .with_untracked(|lists| wins_over_local(&mutation, lists, &[]))
-            {
-                log_debug!(
-                    "⏭️  Skipping stale server list mutation (local is newer): {}",
-                    mutation.mutation_type()
-                );
-                continue;
-            }
-
-            log_debug!("  Applying list mutation: {:?}", mutation);
-            self.lists.update(|lists| {
+        // Both are applied in log order; stale updates are ignored by `apply_to_*` itself.
+        self.lists.update(|lists| {
+            for mutation in &list_mutations {
                 mutation.apply_to_lists(lists);
-            });
-            // Save the merged list, not the payload: a replayed ListAdd may carry an older name.
-            let id = mutation.target_id();
-            let merged = self
-                .lists
-                .with_untracked(|lists| lists.iter().find(|l| l.id == id).cloned());
-            self.db.with_value(|db| match merged {
-                Some(list) => db.update_list(list),
-                None => db.delete_list(id),
-            });
-        }
-
-        // Deduplicate item mutations: keep only the latest mutation per
-        // (mutation_type, item_id) pair; discard ItemAdd for items already present.
-        let existing_ids: Vec<uuid::Uuid> = self.items.with_untracked(|items| items.iter().map(|i| i.id).collect());
-        let deduped = shared::dedup_item_mutations(item_mutations, &existing_ids);
-
-        log_debug!("  Applying {} unique item mutations", deduped.len());
-
-        // Apply the deduplicated item mutations (LWW-guarded for update variants)
-        for mutation in deduped {
-            // For update mutations, skip if local item has a newer or equal timestamp.
-            if !self
-                .items
-                .with_untracked(|items| wins_over_local(&mutation, &[], items))
-            {
-                log_debug!(
-                    "⏭️  Skipping stale server item mutation (local is newer): {}",
-                    mutation.mutation_type()
-                );
-                continue;
             }
-
-            log_debug!("  Applying: {:?}", mutation);
-
-            // Apply to local state (use tracked update to notify UI)
-            self.items.update(|items| {
-                mutation.apply_to_items(items);
-            });
-
-            // Persist to database
-            self.db.with_value(|db| match &mutation {
-                Mutation::ItemAdd(item) => {
-                    db.add(item.clone());
-                }
-                Mutation::ItemUpdateTitle { id, .. }
-                | Mutation::ItemSetComplete { id, .. }
-                | Mutation::ItemUpdatePosition { id, .. } => {
-                    if let Some(item) = self
-                        .items
-                        .with_untracked(|items| items.iter().find(|i| i.id == *id).cloned())
-                    {
-                        db.update(item);
+        });
+        // The merged lists, not the payloads: a replayed ListAdd may carry an older name.
+        let touched: HashSet<Uuid> = list_mutations.iter().map(|m| m.target_id()).collect();
+        self.lists.with_untracked(|lists| {
+            self.db.with_value(|db| {
+                for id in touched {
+                    match lists.iter().find(|l| l.id == id) {
+                        Some(list) => db.update_list(list.clone()),
+                        None => db.delete_list(id),
                     }
                 }
-                Mutation::ItemDelete { id, .. } => {
-                    db.delete(*id);
+            });
+        });
+        if !item_mutations.is_empty() {
+            self.items.update(|items| {
+                for mutation in &item_mutations {
+                    mutation.apply_to_items(items);
                 }
-                _ => {} // List mutations don't persist to items DB
+            });
+            let touched: HashSet<Uuid> = item_mutations.iter().map(|m| m.target_id()).collect();
+            self.items.with_untracked(|items| {
+                self.db.with_value(|db| {
+                    for id in touched {
+                        match items.iter().find(|i| i.id == id) {
+                            Some(item) => db.update(item.clone()),
+                            None => db.delete(id),
+                        }
+                    }
+                });
             });
         }
 
@@ -818,7 +771,7 @@ impl ItemStore {
         self.run_sync("startup", SyncScope::AllKnownLists);
     }
 
-    /// Merge the server's current state for one list: LWW per entity, and drop local items of
+    /// Merge the server's current state for one list: LWW per item field, and drop local items of
     /// that list the server no longer has unless a pending mutation still references them.
     fn apply_snapshot(&self, snapshot: shared::Snapshot) {
         let list_id = snapshot.list.id;
@@ -1023,14 +976,7 @@ impl ItemStore {
         let title = sanitize_text(&title);
         let position = self.items.with(|items| shared::next_item_position(items, list_id));
 
-        let item = Item {
-            id: Uuid::now_v7(),
-            list_id,
-            title,
-            completed: false,
-            position,
-            updated_at: self.stamp(0),
-        };
+        let item = Item::new_with_timestamp(list_id, title, position, self.stamp(0));
         self.apply_unified_mutation(Mutation::ItemAdd(item));
     }
 
@@ -1266,7 +1212,8 @@ impl ItemStore {
                     // For item update mutations, find the item and check its list_id
                     Mutation::ItemUpdateTitle { id, .. }
                     | Mutation::ItemSetComplete { id, .. }
-                    | Mutation::ItemUpdatePosition { id, .. } => {
+                    | Mutation::ItemUpdatePosition { id, .. }
+                    | Mutation::ItemUpdateNotes { id, .. } => {
                         items_snapshot
                             .iter()
                             .find(|item| item.id == *id)
@@ -1433,19 +1380,10 @@ fn read_pending_journal() -> Vec<Mutation> {
         .unwrap_or_default()
 }
 
-/// Whether a mutation from the server should be applied over what this device holds: updates
-/// must be strictly newer than the local entity. Without this, the echo of an earlier edit
-/// would briefly undo a later one the server has not confirmed yet.
-fn wins_over_local(mutation: &Mutation, lists: &[List], items: &[Item]) -> bool {
-    let id = mutation.target_id();
-    shared::list_mutation_wins_lww(mutation, lists.iter().find(|l| l.id == id).map(|l| l.updated_at))
-        && shared::item_mutation_wins_lww(mutation, items.iter().find(|i| i.id == id).map(|i| i.updated_at))
-}
-
-/// Drop the pending mutation the server just confirmed. The match is exact: a newer edit of
-/// the same kind to the same target is still unconfirmed and must stay queued.
+/// Drop the pending mutation the server just confirmed. A newer edit of the same kind to the
+/// same target is still unconfirmed and must stay queued.
 fn confirm_pending(pending: &mut Vec<Mutation>, confirmed: &Mutation) {
-    pending.retain(|m| m != confirmed);
+    pending.retain(|m| !confirmed.settles(m));
 }
 
 fn group_by_list(mutations: Vec<Mutation>) -> BTreeMap<Uuid, Vec<Mutation>> {
@@ -1481,17 +1419,15 @@ mod tests {
             updated_at,
         };
         let (earlier, later) = (set_complete(true, 10), set_complete(false, 20));
-        let items = vec![Item {
+        let edited = Item {
             id,
-            list_id,
-            title: "Milk".to_string(),
-            completed: false,
-            position: "a0".to_string(),
-            updated_at: 20,
-        }];
-
-        assert!(!super::wins_over_local(&earlier, &[], &items));
-        assert!(super::wins_over_local(&set_complete(true, 30), &[], &items));
+            ..Item::new_with_timestamp(list_id, "Milk", "a0", 20)
+        };
+        let mut items = vec![edited.clone()];
+        earlier.apply_to_items(&mut items);
+        assert_eq!(items, vec![edited]);
+        set_complete(true, 30).apply_to_items(&mut items);
+        assert!(items[0].completed);
 
         let mut pending = vec![later.clone()];
         super::confirm_pending(&mut pending, &earlier);
@@ -1567,7 +1503,9 @@ mod tests {
             title: "Original".to_string(),
             completed: false,
             position: "a0".to_string(),
+            notes: String::new(),
             updated_at: 100,
+            field_times: shared::FieldTimes::all(100),
         })];
 
         // New mutation for same item (should replace the old one)
@@ -1577,7 +1515,9 @@ mod tests {
             title: "Updated".to_string(),
             completed: true,
             position: "a1".to_string(),
+            notes: String::new(),
             updated_at: 200,
+            field_times: shared::FieldTimes::all(200),
         });
 
         // Simulate deduplication logic
@@ -1609,7 +1549,9 @@ mod tests {
                 title: "Item".to_string(),
                 completed: false,
                 position: "a0".to_string(),
+                notes: String::new(),
                 updated_at: 100,
+                field_times: shared::FieldTimes::all(100),
             }),
             Mutation::ItemUpdateTitle {
                 id: item_id,
@@ -1680,7 +1622,9 @@ mod tests {
             title: "Milk".to_string(),
             completed: false,
             position: "a0".to_string(),
+            notes: String::new(),
             updated_at: 100,
+            field_times: shared::FieldTimes::all(100),
         });
 
         pending.retain(|m: &Mutation| !m.equals_for_dedup(&mutation1));
@@ -1695,7 +1639,9 @@ mod tests {
             title: "Bread".to_string(),
             completed: false,
             position: "a1".to_string(),
+            notes: String::new(),
             updated_at: 101,
+            field_times: shared::FieldTimes::all(101),
         });
 
         pending.retain(|m: &Mutation| !m.equals_for_dedup(&mutation2));
@@ -1922,7 +1868,9 @@ mod tests {
                 title: "Item".to_string(),
                 completed: false,
                 position: "a0".to_string(),
+                notes: String::new(),
                 updated_at: now,
+                field_times: shared::FieldTimes::all(now),
             }),
             Mutation::ListUpdatePosition {
                 id: list_id,
@@ -2038,7 +1986,9 @@ mod tests {
             title: "Milk".to_string(),
             completed: false,
             position: "a0".to_string(),
+            notes: String::new(),
             updated_at: now,
+            field_times: shared::FieldTimes::all(now),
         };
 
         // --- Simulate old create_list: direct push without dedup ---
@@ -2056,7 +2006,8 @@ mod tests {
             Mutation::ItemAdd(i) => i.list_id != list_id,
             Mutation::ItemUpdateTitle { id, .. }
             | Mutation::ItemSetComplete { id, .. }
-            | Mutation::ItemUpdatePosition { id, .. } => items_snapshot
+            | Mutation::ItemUpdatePosition { id, .. }
+            | Mutation::ItemUpdateNotes { id, .. } => items_snapshot
                 .iter()
                 .find(|i| i.id == *id)
                 .map(|i| i.list_id != list_id)
@@ -2079,7 +2030,8 @@ mod tests {
             Mutation::ItemAdd(i) => i.list_id != list_id,
             Mutation::ItemUpdateTitle { id, .. }
             | Mutation::ItemSetComplete { id, .. }
-            | Mutation::ItemUpdatePosition { id, .. } => items_snapshot
+            | Mutation::ItemUpdatePosition { id, .. }
+            | Mutation::ItemUpdateNotes { id, .. } => items_snapshot
                 .iter()
                 .find(|i| i.id == *id)
                 .map(|i| i.list_id != list_id)
@@ -2136,7 +2088,9 @@ mod wasm_tests {
             title: "Item".to_string(),
             completed: false,
             position: "a0".to_string(),
+            notes: String::new(),
             updated_at: 100,
+            field_times: shared::FieldTimes::all(100),
         });
 
         let mutation2 = Mutation::ItemAdd(Item {
@@ -2145,7 +2099,9 @@ mod wasm_tests {
             title: "Item Modified".to_string(),
             completed: true,
             position: "a1".to_string(),
+            notes: String::new(),
             updated_at: 200,
+            field_times: shared::FieldTimes::all(200),
         });
 
         assert!(
@@ -2166,7 +2122,9 @@ mod wasm_tests {
                 title: "Item".to_string(),
                 completed: false,
                 position: "a0".to_string(),
+                notes: String::new(),
                 updated_at: 100,
+                field_times: shared::FieldTimes::all(100),
             }),
             Mutation::ListAdd(List {
                 id: list_id,

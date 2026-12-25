@@ -5,9 +5,11 @@ info:
   description: |
     Local-first, real-time sync API for managing lists and items. State changes are
     expressed as an operation-based, idempotent mutation log; concurrent edits to the
-    same field are resolved last-write-wins on the mutation's `updated_at` timestamp; the
-    server applies an update only when it is strictly newer than the stored row, exactly as
-    clients do, so stale updates are logged but never regress state.
+    same field are resolved last-write-wins on the mutation's `updated_at` timestamp. An
+    item's title, completion, notes and position resolve independently (`field_times`), so
+    edits to different fields never overwrite each other; a list resolves as a whole. The
+    server applies an update only when it is strictly newer than the last write to that
+    field, exactly as clients do, so stale updates are logged but never regress state.
     This is not a CRDT.
 
     ## Features
@@ -184,7 +186,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/VersionsResponse'
               example:
-                protocol: 1
+                protocol: 2
                 server: "0.1.0"
 
   /api/items:
@@ -222,7 +224,8 @@ paths:
         frame (`device_id: "api"`) to WebSocket clients subscribed to that list.
 
         Returns 400 if `title` fails validation (over 1000 chars or contains control
-        characters), or when the server runs with `BOOTSTRAP_AUTH=off` (there is then no
+        characters) or `notes` do (over 10,000 chars, or control characters other than
+        newline and tab), or when the server runs with `BOOTSTRAP_AUTH=off` (there is then no
         list-scoped token to pick the target list; use `/api/sync` with an `ItemAdd`).
 
         For full control over item properties (client-generated ID, explicit position),
@@ -243,7 +246,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/DbItem'
         '400':
-          description: "Invalid title, or `BOOTSTRAP_AUTH=off` (`errcode: BAD_REQUEST`)"
+          description: "Invalid title or notes, or `BOOTSTRAP_AUTH=off` (`errcode: BAD_REQUEST`)"
           content:
             application/json:
               schema:
@@ -269,13 +272,13 @@ paths:
       summary: Update an item
       description: |
         Updates one or more fields of an existing item. All fields are optional. A
-        provided `title` always produces an `ItemUpdateTitle`; `completed` and `position`
-        produce `ItemSetComplete` / `ItemUpdatePosition` only when the value actually
-        changes. Each mutation is logged with the list's next `list_seq` and broadcast as a
+        provided `title` always produces an `ItemUpdateTitle`; `completed`, `position` and
+        `notes` produce `ItemSetComplete` / `ItemUpdatePosition` / `ItemUpdateNotes` only
+        when the value actually changes. Each mutation is logged with the list's next `list_seq` and broadcast as a
         `Mutated` frame (`device_id: "api"`) to WebSocket clients subscribed to the item's
         list.
 
-        Requires a `write` token. Returns 400 if `title` fails validation or `position` is
+        Requires a `write` token. Returns 400 if `title` or `notes` fail validation or `position` is
         not a valid order key (see `OrderKey`), 404 if the item does not exist, and 403 if
         the item belongs to a list other than the one the token grants access to.
       tags:
@@ -302,7 +305,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/DbItem'
         '400':
-          description: "Invalid title or `position` is not a valid order key (`errcode: BAD_REQUEST`)"
+          description: "Invalid title or notes, or `position` is not a valid order key (`errcode: BAD_REQUEST`)"
           content:
             application/json:
               schema:
@@ -487,8 +490,9 @@ paths:
         **Log compaction.** A background task runs `compact` every
         `COMPACTION_INTERVAL_SECS` (default 3600; 0 disables it):
         - Superseded updates (`ItemUpdateTitle`, `ItemSetComplete`, `ItemUpdatePosition`,
-          `ListUpdateName`, `ListUpdatePosition`) older than 10 minutes are dropped when a
-          newer mutation of the same type exists for the same target; the newest is kept.
+          `ItemUpdateNotes`, `ListUpdateName`, `ListUpdatePosition`) older than 10 minutes
+          are dropped when a mutation of the same type for the same target beats them; the
+          one with the latest `updated_at` (the first logged, on a tie) is kept.
         - Operations on deleted items/lists older than 10 minutes are dropped; the
           `ItemDelete` / `ListDelete` tombstone is kept.
         - Rows older than `MUTATION_RETENTION_DAYS` (default 30; 0 keeps everything) are
@@ -516,7 +520,7 @@ paths:
                   mutations: []
                   since: null
                   device_id: "frontend-abc123"
-                  protocol: 1
+                  protocol: 2
               offlineSync:
                 summary: Offline sync (pending mutations plus the previous cursor)
                 value:
@@ -535,7 +539,7 @@ paths:
                         updated_at: 1703001601000
                   since: 41
                   device_id: "frontend-abc123"
-                  protocol: 1
+                  protocol: 2
       responses:
         '200':
           description: Sync successful
@@ -568,7 +572,7 @@ paths:
                     cursor: 44
                     snapshot: null
                     reset: false
-                    protocol: 1
+                    protocol: 2
                 nothingNew:
                   summary: Nothing after the cursor (cursor echoes since)
                   value:
@@ -576,7 +580,7 @@ paths:
                     cursor: 44
                     snapshot: null
                     reset: false
-                    protocol: 1
+                    protocol: 2
                 snapshot:
                   summary: Snapshot (since was null)
                   value:
@@ -598,7 +602,7 @@ paths:
                           position: "a1"
                           updated_at: 1703001700000
                     reset: false
-                    protocol: 1
+                    protocol: 2
                 reset:
                   summary: Cursor older than the compaction floor (client must replace local state)
                   value:
@@ -614,7 +618,7 @@ paths:
                         is_default: false
                       items: []
                     reset: true
-                    protocol: 1
+                    protocol: 2
         '400':
           description: |
             A mutation failed validation (text too long, control characters, invalid order
@@ -638,7 +642,7 @@ paths:
                 protocolUnsupported:
                   value:
                     errcode: PROTOCOL_UNSUPPORTED
-                    error: "client protocol 2 is newer than server protocol 1"
+                    error: "client protocol 3 is newer than server protocol 2"
         '403':
           description: |
             Missing/invalid token (`TOKEN_UNKNOWN`, `TOKEN_REVOKED`, `TOKEN_EXPIRED`), a
@@ -960,7 +964,7 @@ paths:
         **Auth handshake (required unless `BOOTSTRAP_AUTH=off`):**
         1. Client performs the WebSocket upgrade.
         2. Within **5 seconds** the client must send a text frame
-           `{"type":"Auth","tokens":["<raw token>", ...],"protocol":1}` containing one or
+           `{"type":"Auth","tokens":["<raw token>", ...],"protocol":2}` containing one or
            more raw (un-hashed) capability tokens and, optionally, the client's
            `shared::PROTOCOL_VERSION` (`protocol`, treated as 0 when absent). Other frames
            received during this window are ignored. If no `Auth` frame arrives in time,
@@ -969,7 +973,7 @@ paths:
            skipped (logged server-side). The set of `list_id`s from the valid tokens becomes
            the connection's subscription set.
         4. The server replies
-           `{"type":"AuthAck","subscribed_lists":["<uuid>", ...],"protocol":1}`. The
+           `{"type":"AuthAck","subscribed_lists":["<uuid>", ...],"protocol":2}`. The
            array may be empty if no token was valid; the connection stays open but will
            receive and accept nothing. `protocol` is the server's `PROTOCOL_VERSION`. If
            the client's `protocol` differs the server logs a warning but still acks;
@@ -1073,8 +1077,52 @@ components:
         updated_at:
           type: integer
           format: int64
-          description: Last update timestamp (used for Last-Write-Wins conflict resolution)
+          description: The latest of `field_times`
           example: 1703001700000
+        notes:
+          $ref: '#/components/schemas/Notes'
+        field_times:
+          $ref: '#/components/schemas/FieldTimes'
+
+    Notes:
+      type: string
+      description: |
+        Free-form, multi-line detail; empty when there is none. No control characters other
+        than newline and tab. Optional on input (default empty), always present on output.
+      maxLength: 10000
+      default: ""
+      example: "2 litres\nsemi-skimmed"
+
+    FieldTimes:
+      type: object
+      description: |
+        When each field of the item was last written (milliseconds since Unix epoch); an
+        update applies only if its `updated_at` is strictly later than its field's time.
+        Optional on input (every field then takes the item's `updated_at`), always present
+        on output.
+      required:
+        - title
+        - completed
+        - notes
+        - position
+      properties:
+        title:
+          type: integer
+          format: int64
+        completed:
+          type: integer
+          format: int64
+        notes:
+          type: integer
+          format: int64
+        position:
+          type: integer
+          format: int64
+      example:
+        title: 1703001600000
+        completed: 1703001700000
+        notes: 1703001600000
+        position: 1703001600000
 
     DbList:
       type: object
@@ -1123,6 +1171,8 @@ components:
           description: Item title
           example: Buy milk
           minLength: 1
+        notes:
+          $ref: '#/components/schemas/Notes'
 
     UpdateItemRequest:
       type: object
@@ -1137,6 +1187,8 @@ components:
           description: New completion status
         position:
           $ref: '#/components/schemas/OrderKey'
+        notes:
+          $ref: '#/components/schemas/Notes'
 
     CreateListRequest:
       type: object
@@ -1307,6 +1359,7 @@ components:
         - `{"ItemUpdateTitle": {"id": "...", "list_id": "...", "title": "Oat milk", "updated_at": 1703001700000}}`
         - `{"ItemSetComplete": {"id": "...", "list_id": "...", "completed": true, "updated_at": 1703001700000}}`
         - `{"ItemUpdatePosition": {"id": "...", "list_id": "...", "position": "a1V", "updated_at": 1703001700000}}`
+        - `{"ItemUpdateNotes": {"id": "...", "list_id": "...", "notes": "2 litres\nsemi-skimmed", "updated_at": 1703001700000}}`
         - `{"ItemDelete": {"id": "...", "list_id": "..."}}`
 
         Every item mutation carries `list_id` so the server can authorize and route it
@@ -1315,7 +1368,8 @@ components:
 
         **Validation** (`Mutation::validate`, applied by `POST /api/sync` with 400 and by the
         WebSocket path by ignoring the frame): text fields at most 1000 chars with no
-        control characters other than tab; `position` fields must be valid order keys.
+        control characters other than tab; `notes` at most 10,000 chars with no control
+        characters other than newline and tab; `position` fields must be valid order keys.
 
         **Idempotency:**
         - `Add` mutations check if the entity exists before adding
@@ -1327,7 +1381,7 @@ components:
         1. ListAdd
         2. ListUpdateName, ListUpdatePosition
         3. ItemAdd
-        4. ItemUpdateTitle, ItemSetComplete, ItemUpdatePosition
+        4. ItemUpdateTitle, ItemSetComplete, ItemUpdatePosition, ItemUpdateNotes
         5. ItemDelete, then ListDelete
       oneOf:
         - $ref: '#/components/schemas/ListAdd'
@@ -1338,6 +1392,7 @@ components:
         - $ref: '#/components/schemas/ItemUpdateTitle'
         - $ref: '#/components/schemas/ItemSetComplete'
         - $ref: '#/components/schemas/ItemUpdatePosition'
+        - $ref: '#/components/schemas/ItemUpdateNotes'
         - $ref: '#/components/schemas/ItemDelete'
 
     ListAdd:
@@ -1563,6 +1618,42 @@ components:
           position: "a1V"
           updated_at: 1703001700000
 
+    ItemUpdateNotes:
+      type: object
+      description: Replace item notes
+      required:
+        - ItemUpdateNotes
+      additionalProperties: false
+      properties:
+        ItemUpdateNotes:
+          type: object
+          required:
+            - id
+            - list_id
+            - notes
+            - updated_at
+          properties:
+            id:
+              type: string
+              format: uuid
+            list_id:
+              type: string
+              format: uuid
+              description: Parent list ID (used for authorization and broadcast routing)
+            notes:
+              $ref: '#/components/schemas/Notes'
+            updated_at:
+              type: integer
+              format: int64
+              description: Timestamp for LWW conflict resolution (milliseconds since Unix epoch)
+              example: 1703001700000
+      example:
+        ItemUpdateNotes:
+          id: "550e8400-e29b-41d4-a716-446655440000"
+          list_id: "660e8400-e29b-41d4-a716-446655440000"
+          notes: "2 litres\nsemi-skimmed"
+          updated_at: 1703001700000
+
     ItemDelete:
       type: object
       description: Delete an item
@@ -1648,8 +1739,13 @@ components:
         updated_at:
           type: integer
           format: int64
-          description: Last update timestamp (for conflict resolution)
+          description: |
+            The latest of `field_times`; ignored on input when `field_times` is present
           example: 1703001600000
+        notes:
+          $ref: '#/components/schemas/Notes'
+        field_times:
+          $ref: '#/components/schemas/FieldTimes'
 
     WsMessage:
       description: |
@@ -1704,7 +1800,7 @@ components:
       example:
         type: Auth
         tokens: ["Zm9vYmFyYmF6cXV4MTIzNDU2"]
-        protocol: 1
+        protocol: 2
 
     WsAuthAck:
       type: object
@@ -1736,7 +1832,7 @@ components:
       example:
         type: AuthAck
         subscribed_lists: ["660e8400-e29b-41d4-a716-446655440000"]
-        protocol: 1
+        protocol: 2
 
     WsMutate:
       type: object
@@ -2016,7 +2112,7 @@ components:
           nullable: true
           description: Commit SHA of a CI release build; null for other builds.
       example:
-        protocol: 1
+        protocol: 2
         server: "0.1.0"
 
     ErrorBody:

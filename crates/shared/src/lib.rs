@@ -46,16 +46,78 @@ impl std::str::FromStr for Permission {
     }
 }
 
+/// When each independently resolved field of an [`Item`] was last written (ms since the
+/// Unix epoch). Conflicts are last-write-wins per field, so completing an item on one
+/// device and editing its notes on another keeps both.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FieldTimes {
+    pub title: i64,
+    pub completed: i64,
+    pub notes: i64,
+    pub position: i64,
+}
+
+impl FieldTimes {
+    pub fn all(at: i64) -> Self {
+        Self {
+            title: at,
+            completed: at,
+            notes: at,
+            position: at,
+        }
+    }
+
+    pub fn latest(&self) -> i64 {
+        self.title.max(self.completed).max(self.notes).max(self.position)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(from = "StoredItem")]
 pub struct Item {
     pub id: Uuid,
     pub list_id: Uuid, // Required, non-null
     pub title: String,
     pub completed: bool,
     pub position: String,
-    /// Timestamp of last update in milliseconds since Unix epoch
-    /// Used for Last-Write-Wins conflict resolution
+    /// Free-form, multi-line detail; empty when there is none.
+    pub notes: String,
+    /// The latest of `field_times`; new edits are stamped after it (see [`next_updated_at`]).
     pub updated_at: i64,
+    pub field_times: FieldTimes,
+}
+
+/// What an [`Item`] is read from. Items written before notes and per-field times existed
+/// (IndexedDB, queued mutations, the server's log) have neither; every field of such an
+/// item was last written at `updated_at`.
+#[derive(Deserialize)]
+struct StoredItem {
+    id: Uuid,
+    list_id: Uuid,
+    title: String,
+    completed: bool,
+    position: String,
+    #[serde(default)]
+    notes: String,
+    updated_at: i64,
+    #[serde(default)]
+    field_times: Option<FieldTimes>,
+}
+
+impl From<StoredItem> for Item {
+    fn from(stored: StoredItem) -> Self {
+        let field_times = stored.field_times.unwrap_or_else(|| FieldTimes::all(stored.updated_at));
+        Self {
+            id: stored.id,
+            list_id: stored.list_id,
+            title: stored.title,
+            completed: stored.completed,
+            position: stored.position,
+            notes: stored.notes,
+            updated_at: field_times.latest(),
+            field_times,
+        }
+    }
 }
 
 impl Item {
@@ -75,8 +137,31 @@ impl Item {
             title: title.into(),
             completed: false,
             position: position.into(),
+            notes: String::new(),
             updated_at,
+            field_times: FieldTimes::all(updated_at),
         }
+    }
+
+    /// Take each field of `other` that was written strictly later than ours; ties keep ours.
+    pub fn merge_newer_fields(&mut self, other: Item) {
+        if other.field_times.title > self.field_times.title {
+            self.title = other.title;
+            self.field_times.title = other.field_times.title;
+        }
+        if other.field_times.completed > self.field_times.completed {
+            self.completed = other.completed;
+            self.field_times.completed = other.field_times.completed;
+        }
+        if other.field_times.notes > self.field_times.notes {
+            self.notes = other.notes;
+            self.field_times.notes = other.field_times.notes;
+        }
+        if other.field_times.position > self.field_times.position {
+            self.position = other.position;
+            self.field_times.position = other.field_times.position;
+        }
+        self.updated_at = self.field_times.latest();
     }
 }
 
@@ -168,6 +253,12 @@ pub enum Mutation {
         position: String,
         updated_at: i64,
     },
+    ItemUpdateNotes {
+        id: Uuid,
+        list_id: Uuid,
+        notes: String,
+        updated_at: i64,
+    },
     ItemDelete {
         id: Uuid,
         list_id: Uuid,
@@ -175,7 +266,8 @@ pub enum Mutation {
 }
 
 impl Mutation {
-    /// Apply mutation to in-memory list state (idempotent)
+    /// Apply mutation to in-memory list state (idempotent). An update only takes effect if it
+    /// is strictly newer than the list, the same rule the server applies.
     pub fn apply_to_lists(&self, lists: &mut Vec<List>) {
         match self {
             Mutation::ListAdd(list) if !lists.iter().any(|l| l.id == list.id) => {
@@ -184,7 +276,7 @@ impl Mutation {
                 lists.sort_by(|a, b| a.position.cmp(&b.position));
             }
             Mutation::ListUpdateName { id, name, updated_at } => {
-                if let Some(list) = lists.iter_mut().find(|l| l.id == *id) {
+                if let Some(list) = lists.iter_mut().find(|l| l.id == *id && l.updated_at < *updated_at) {
                     list.name = name.clone();
                     list.updated_at = *updated_at;
                 }
@@ -194,7 +286,7 @@ impl Mutation {
                 position,
                 updated_at,
             } => {
-                if let Some(list) = lists.iter_mut().find(|l| l.id == *id) {
+                if let Some(list) = lists.iter_mut().find(|l| l.id == *id && l.updated_at < *updated_at) {
                     list.position = position.clone();
                     list.updated_at = *updated_at;
                     // Re-sort by position
@@ -208,7 +300,9 @@ impl Mutation {
         }
     }
 
-    /// Apply mutation to in-memory item state (idempotent)
+    /// Apply mutation to in-memory item state (idempotent). An update only takes effect if it
+    /// is strictly newer than the last write to the same field, and updates and deletes only
+    /// reach an item of the mutation's own list: the same rules the server applies.
     pub fn apply_to_items(&self, items: &mut Vec<Item>) {
         match self {
             Mutation::ItemAdd(item) if !items.iter().any(|i| i.id == item.id) => {
@@ -217,39 +311,69 @@ impl Mutation {
                 items.sort_by(|a, b| a.position.cmp(&b.position));
             }
             Mutation::ItemUpdateTitle {
-                id, title, updated_at, ..
+                id,
+                list_id,
+                title,
+                updated_at,
             } => {
-                if let Some(item) = items.iter_mut().find(|i| i.id == *id) {
+                if let Some(item) = items
+                    .iter_mut()
+                    .find(|i| i.id == *id && i.list_id == *list_id && i.field_times.title < *updated_at)
+                {
                     item.title = title.clone();
-                    item.updated_at = *updated_at;
+                    item.field_times.title = *updated_at;
+                    item.updated_at = item.field_times.latest();
                 }
             }
             Mutation::ItemSetComplete {
                 id,
+                list_id,
                 completed,
                 updated_at,
-                ..
             } => {
-                if let Some(item) = items.iter_mut().find(|i| i.id == *id) {
+                if let Some(item) = items
+                    .iter_mut()
+                    .find(|i| i.id == *id && i.list_id == *list_id && i.field_times.completed < *updated_at)
+                {
                     item.completed = *completed;
-                    item.updated_at = *updated_at;
+                    item.field_times.completed = *updated_at;
+                    item.updated_at = item.field_times.latest();
                 }
             }
             Mutation::ItemUpdatePosition {
                 id,
+                list_id,
                 position,
                 updated_at,
-                ..
             } => {
-                if let Some(item) = items.iter_mut().find(|i| i.id == *id) {
+                if let Some(item) = items
+                    .iter_mut()
+                    .find(|i| i.id == *id && i.list_id == *list_id && i.field_times.position < *updated_at)
+                {
                     item.position = position.clone();
-                    item.updated_at = *updated_at;
+                    item.field_times.position = *updated_at;
+                    item.updated_at = item.field_times.latest();
                     // Re-sort by position
                     items.sort_by(|a, b| a.position.cmp(&b.position));
                 }
             }
-            Mutation::ItemDelete { id, .. } => {
-                items.retain(|i| i.id != *id);
+            Mutation::ItemUpdateNotes {
+                id,
+                list_id,
+                notes,
+                updated_at,
+            } => {
+                if let Some(item) = items
+                    .iter_mut()
+                    .find(|i| i.id == *id && i.list_id == *list_id && i.field_times.notes < *updated_at)
+                {
+                    item.notes = notes.clone();
+                    item.field_times.notes = *updated_at;
+                    item.updated_at = item.field_times.latest();
+                }
+            }
+            Mutation::ItemDelete { id, list_id } => {
+                items.retain(|i| i.id != *id || i.list_id != *list_id);
             }
             _ => {} // List mutations don't affect items
         }
@@ -266,6 +390,7 @@ impl Mutation {
             Mutation::ItemUpdateTitle { id, .. } => *id,
             Mutation::ItemSetComplete { id, .. } => *id,
             Mutation::ItemUpdatePosition { id, .. } => *id,
+            Mutation::ItemUpdateNotes { id, .. } => *id,
             Mutation::ItemDelete { id, .. } => *id,
         }
     }
@@ -282,6 +407,7 @@ impl Mutation {
             Mutation::ItemUpdateTitle { list_id, .. } => *list_id,
             Mutation::ItemSetComplete { list_id, .. } => *list_id,
             Mutation::ItemUpdatePosition { list_id, .. } => *list_id,
+            Mutation::ItemUpdateNotes { list_id, .. } => *list_id,
             Mutation::ItemDelete { list_id, .. } => *list_id,
         }
     }
@@ -297,6 +423,7 @@ impl Mutation {
             Mutation::ItemUpdateTitle { .. } => "ItemUpdateTitle",
             Mutation::ItemSetComplete { .. } => "ItemSetComplete",
             Mutation::ItemUpdatePosition { .. } => "ItemUpdatePosition",
+            Mutation::ItemUpdateNotes { .. } => "ItemUpdateNotes",
             Mutation::ItemDelete { .. } => "ItemDelete",
         }
     }
@@ -326,6 +453,7 @@ impl Mutation {
             Mutation::ItemUpdateTitle { .. } => (3, 0),
             Mutation::ItemSetComplete { .. } => (3, 1),
             Mutation::ItemUpdatePosition { .. } => (3, 2),
+            Mutation::ItemUpdateNotes { .. } => (3, 3),
 
             // Priority 4: Deletions (last - cleanup operations)
             Mutation::ItemDelete { .. } => (4, 0),
@@ -353,83 +481,31 @@ impl Mutation {
             (ItemUpdateTitle { id: id_a, .. }, ItemUpdateTitle { id: id_b, .. }) => id_a == id_b,
             (ItemSetComplete { id: id_a, .. }, ItemSetComplete { id: id_b, .. }) => id_a == id_b,
             (ItemUpdatePosition { id: id_a, .. }, ItemUpdatePosition { id: id_b, .. }) => id_a == id_b,
+            (ItemUpdateNotes { id: id_a, .. }, ItemUpdateNotes { id: id_b, .. }) => id_a == id_b,
             (ItemDelete { id: id_a, .. }, ItemDelete { id: id_b, .. }) => id_a == id_b,
 
             // Different types are not equal
             _ => false,
         }
     }
-}
 
-/// Deduplicate a batch of item mutations received from the server.
-///
-/// For each `(mutation_type, item_id)` pair, only the last mutation in the
-/// input is kept, so duplicate position-updates or title-updates for the same
-/// item do not fire twice.  `ItemAdd` mutations for items already present in
-/// `existing_item_ids` are discarded.
-///
-/// Returns the surviving mutations in an unspecified order; callers that need a
-/// stable order should sort the result themselves.
-pub fn dedup_item_mutations(mutations: Vec<Mutation>, existing_item_ids: &[Uuid]) -> Vec<Mutation> {
-    // Key: (mutation_type_str, item_id) — uniquely identifies one field of one item.
-    // This ensures that an `ItemUpdateTitle` and an `ItemSetComplete` for the same
-    // item are treated as distinct entries (different fields), while two
-    // `ItemUpdateTitle` mutations for the same item correctly collapse to one
-    // (last-write-wins within the batch).
-    let mut latest: std::collections::HashMap<(&'static str, Uuid), Mutation> = std::collections::HashMap::new();
-
-    for mutation in mutations {
-        match &mutation {
-            Mutation::ItemAdd(item) => {
-                if !existing_item_ids.contains(&item.id) {
-                    latest.insert((mutation.mutation_type(), item.id), mutation);
-                }
-            }
-            _ => {
-                latest.insert((mutation.mutation_type(), mutation.target_id()), mutation);
-            }
+    /// The timestamp an update carries for conflict resolution; `None` for adds and deletes.
+    pub fn updated_at(&self) -> Option<i64> {
+        match self {
+            Mutation::ListUpdateName { updated_at, .. }
+            | Mutation::ListUpdatePosition { updated_at, .. }
+            | Mutation::ItemUpdateTitle { updated_at, .. }
+            | Mutation::ItemSetComplete { updated_at, .. }
+            | Mutation::ItemUpdatePosition { updated_at, .. }
+            | Mutation::ItemUpdateNotes { updated_at, .. } => Some(*updated_at),
+            Mutation::ListAdd(_) | Mutation::ListDelete(_) | Mutation::ItemAdd(_) | Mutation::ItemDelete { .. } => None,
         }
     }
 
-    latest.into_values().collect()
-}
-
-/// Returns `true` if a server-originating item mutation should be applied
-/// given the local item's current `updated_at`.
-///
-/// Pass `None` when the item does not exist locally — the mutation will no-op
-/// anyway, so `true` is safe.
-///
-/// Only the three update variants are gated. `ItemAdd` and `ItemDelete` always
-/// return `true`; they have their own idempotency guards elsewhere.
-///
-/// Ties (equal timestamps) return `false` so that local state is preserved,
-/// consistent with [`merge_items_lww`].
-pub fn item_mutation_wins_lww(mutation: &Mutation, local_updated_at: Option<i64>) -> bool {
-    let Some(local_ts) = local_updated_at else {
-        return true;
-    };
-    match mutation {
-        Mutation::ItemUpdateTitle { updated_at, .. }
-        | Mutation::ItemSetComplete { updated_at, .. }
-        | Mutation::ItemUpdatePosition { updated_at, .. } => *updated_at > local_ts,
-        _ => true,
-    }
-}
-
-/// Returns `true` if a server-originating list mutation should be applied
-/// given the local list's current `updated_at`.
-///
-/// Same rules as [`item_mutation_wins_lww`] but for lists.
-pub fn list_mutation_wins_lww(mutation: &Mutation, local_updated_at: Option<i64>) -> bool {
-    let Some(local_ts) = local_updated_at else {
-        return true;
-    };
-    match mutation {
-        Mutation::ListUpdateName { updated_at, .. } | Mutation::ListUpdatePosition { updated_at, .. } => {
-            *updated_at > local_ts
-        }
-        _ => true,
+    /// Whether the server having applied `self` means the queued mutation `pending` no longer
+    /// needs sending: it is the same operation on the same target, and not a newer edit.
+    pub fn settles(&self, pending: &Mutation) -> bool {
+        self.equals_for_dedup(pending) && pending.updated_at() <= self.updated_at()
     }
 }
 
@@ -437,17 +513,14 @@ pub fn list_mutation_wins_lww(mutation: &Mutation, local_updated_at: Option<i64>
 ///
 /// - Items present **only on the server**: added to the result.
 /// - Items present **only locally** (e.g. created offline): kept in the result.
-/// - Items present on **both sides**: the version with the later `updated_at`
-///   wins. Equal timestamps keep the local version (no-op preference).
+/// - Items present on **both sides**: each field takes the later write
+///   ([`Item::merge_newer_fields`]). Equal timestamps keep the local value.
 ///
 /// The result is sorted ascending by `position`.
 pub fn merge_items_lww(mut local: Vec<Item>, server: Vec<Item>) -> Vec<Item> {
     for server_item in server {
         if let Some(local_item) = local.iter_mut().find(|i| i.id == server_item.id) {
-            if server_item.updated_at > local_item.updated_at {
-                *local_item = server_item;
-            }
-            // else: local is newer or equal — keep it unchanged
+            local_item.merge_newer_fields(server_item);
         } else {
             local.push(server_item);
         }
@@ -458,7 +531,7 @@ pub fn merge_items_lww(mut local: Vec<Item>, server: Vec<Item>) -> Vec<Item> {
 
 /// Merge local and server lists using Last-Write-Wins (LWW) semantics.
 ///
-/// Same rules as [`merge_items_lww`] but for lists.
+/// Like [`merge_items_lww`], but a list resolves as a whole on its `updated_at`.
 pub fn merge_lists_lww(mut local: Vec<List>, server: Vec<List>) -> Vec<List> {
     for server_list in server {
         if let Some(local_list) = local.iter_mut().find(|l| l.id == server_list.id) {
@@ -575,7 +648,7 @@ pub enum WsMessage {
 
 /// The wire-protocol version this build speaks. Bump it on any change to the sync or
 /// WebSocket message shapes; clients that see a newer server version reload themselves.
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 2;
 
 /// How a client at `client` relates to a server at `server`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -641,6 +714,34 @@ pub fn validate_text(field: &str, value: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Maximum length of an item's notes, in chars. At four bytes each this is 40 KB, well inside
+/// the server's sync body and WebSocket frame limits.
+pub const MAX_NOTES_LEN: usize = 10_000;
+
+/// Notes are multi-line: newlines and tabs are allowed, other control characters are not.
+pub fn validate_notes(value: &str) -> Result<(), String> {
+    let len = value.chars().count();
+    if len > MAX_NOTES_LEN {
+        return Err(format!("item notes are too long ({len} chars, max {MAX_NOTES_LEN})"));
+    }
+    if value.chars().any(|c| c.is_control() && c != '\t' && c != '\n') {
+        return Err("item notes contain control characters".to_string());
+    }
+    Ok(())
+}
+
+/// Turn typed or pasted text into notes that pass [`validate_notes`]: CRLF and lone CR become
+/// newlines, other control characters are dropped, and the result is cut to [`MAX_NOTES_LEN`].
+pub fn sanitize_notes(input: &str) -> String {
+    input
+        .replace("\r\n", "\n")
+        .replace('\r', "\n")
+        .chars()
+        .filter(|c| !c.is_control() || matches!(c, '\t' | '\n'))
+        .take(MAX_NOTES_LEN)
+        .collect()
+}
+
 pub fn validate_position(field: &str, value: &str) -> Result<(), String> {
     if fractional::is_valid_key(value) {
         Ok(())
@@ -661,11 +762,13 @@ impl Mutation {
             Mutation::ListDelete(_) => Ok(()),
             Mutation::ItemAdd(item) => {
                 validate_text("item title", &item.title)?;
+                validate_notes(&item.notes)?;
                 validate_position("item position", &item.position)
             }
             Mutation::ItemUpdateTitle { title, .. } => validate_text("item title", title),
             Mutation::ItemSetComplete { .. } => Ok(()),
             Mutation::ItemUpdatePosition { position, .. } => validate_position("item position", position),
+            Mutation::ItemUpdateNotes { notes, .. } => validate_notes(notes),
             Mutation::ItemDelete { .. } => Ok(()),
         }
     }
@@ -695,7 +798,9 @@ mod tests {
                 title: "Item 1".to_string(),
                 completed: false,
                 position: key(1.0),
+                notes: String::new(),
                 updated_at: 100,
+                field_times: FieldTimes::all(100),
             }),
             Mutation::ItemSetComplete {
                 id: item1_id,
@@ -728,7 +833,9 @@ mod tests {
                 title: "Item 2".to_string(),
                 completed: false,
                 position: key(2.0),
+                notes: String::new(),
                 updated_at: 100,
+                field_times: FieldTimes::all(100),
             }),
             // List updates (should be after list add, before items)
             Mutation::ListUpdateName {
@@ -790,7 +897,9 @@ mod tests {
                 title: "Item".to_string(),
                 completed: false,
                 position: key(1.0),
+                notes: String::new(),
                 updated_at: 100,
+                field_times: FieldTimes::all(100),
             }),
             Mutation::ListAdd(List {
                 id: list_id,
@@ -857,7 +966,9 @@ mod tests {
                 title: "Item 1".to_string(),
                 completed: false,
                 position: key(1.0),
+                notes: String::new(),
                 updated_at: 100,
+                field_times: FieldTimes::all(100),
             }),
             Mutation::ItemAdd(Item {
                 id: item2_id,
@@ -865,7 +976,9 @@ mod tests {
                 title: "Item 2".to_string(),
                 completed: false,
                 position: key(2.0),
+                notes: String::new(),
                 updated_at: 100,
+                field_times: FieldTimes::all(100),
             }),
             Mutation::ItemAdd(Item {
                 id: item3_id,
@@ -873,7 +986,9 @@ mod tests {
                 title: "Item 3".to_string(),
                 completed: false,
                 position: key(3.0),
+                notes: String::new(),
                 updated_at: 100,
+                field_times: FieldTimes::all(100),
             }),
         ];
 
@@ -904,7 +1019,9 @@ mod tests {
             title: "Item".to_string(),
             completed: false,
             position: key(1.0),
+            notes: String::new(),
             updated_at: 100,
+            field_times: FieldTimes::all(100),
         });
 
         let mutation2 = Mutation::ItemAdd(Item {
@@ -913,7 +1030,9 @@ mod tests {
             title: "Item".to_string(), // Same item, even with same data
             completed: false,
             position: key(1.0),
+            notes: String::new(),
             updated_at: 100,
+            field_times: FieldTimes::all(100),
         });
 
         assert!(
@@ -934,7 +1053,9 @@ mod tests {
             title: "Item 1".to_string(),
             completed: false,
             position: key(1.0),
+            notes: String::new(),
             updated_at: 100,
+            field_times: FieldTimes::all(100),
         });
 
         let mutation2 = Mutation::ItemAdd(Item {
@@ -943,7 +1064,9 @@ mod tests {
             title: "Item 2".to_string(),
             completed: false,
             position: key(2.0),
+            notes: String::new(),
             updated_at: 100,
+            field_times: FieldTimes::all(100),
         });
 
         assert!(
@@ -1038,233 +1161,6 @@ mod tests {
         );
     }
 
-    // ── dedup_item_mutations ──────────────────────────────────────────────────
-
-    /// Builds a minimal Item for use in dedup tests.
-    fn make_item_for_dedup(id: Uuid, list_id: Uuid) -> Item {
-        Item {
-            id,
-            list_id,
-            title: "item".to_string(),
-            completed: false,
-            position: key(1.0),
-            updated_at: 0,
-        }
-    }
-
-    /// When the server sends `ItemUpdateTitle` for one item and `ItemSetComplete`
-    /// for a *different* item in the same batch, both mutations must survive.
-    ///
-    /// This is the canonical reproduction of the bug: with the old HashMap key
-    /// scheme (`None` for everything that isn't `ItemAdd` or `ItemUpdatePosition`),
-    /// the second mutation silently overwrites the first because they share the
-    /// same `None` key.
-    #[test]
-    fn test_dedup_two_different_items_different_types_both_survive() {
-        let item_a = Uuid::now_v7();
-        let item_b = Uuid::now_v7();
-        let list_id = Uuid::now_v7();
-
-        let mutations = vec![
-            Mutation::ItemUpdateTitle {
-                id: item_a,
-                list_id,
-                title: "Updated A".to_string(),
-                updated_at: 100,
-            },
-            Mutation::ItemSetComplete {
-                id: item_b,
-                list_id,
-                completed: true,
-                updated_at: 100,
-            },
-        ];
-
-        let result = dedup_item_mutations(mutations, &[]);
-
-        // BUG: old code returns len=1 because both map to None key.
-        assert_eq!(
-            result.len(),
-            2,
-            "ItemUpdateTitle for item A and ItemSetComplete for item B must both survive \
-             deduplication — they target different items"
-        );
-    }
-
-    /// A batch with ItemUpdateTitle + ItemSetComplete + ItemDelete, each for a
-    /// *different* item, should produce three survivors.  The old `None`-key code
-    /// would collapse all three to one.
-    #[test]
-    fn test_dedup_three_different_items_different_types_all_survive() {
-        let item_a = Uuid::now_v7();
-        let item_b = Uuid::now_v7();
-        let item_c = Uuid::now_v7();
-        let list_id = Uuid::now_v7();
-
-        let mutations = vec![
-            Mutation::ItemUpdateTitle {
-                id: item_a,
-                list_id,
-                title: "A title".to_string(),
-                updated_at: 100,
-            },
-            Mutation::ItemSetComplete {
-                id: item_b,
-                list_id,
-                completed: true,
-                updated_at: 100,
-            },
-            Mutation::ItemDelete { id: item_c, list_id },
-        ];
-
-        let result = dedup_item_mutations(mutations, &[]);
-
-        assert_eq!(
-            result.len(),
-            3,
-            "Three mutations each targeting a different item must all survive"
-        );
-    }
-
-    /// Two `ItemUpdateTitle` mutations for the *same* item: only the last should
-    /// survive (last-write-wins dedup within a batch).
-    #[test]
-    fn test_dedup_same_type_same_item_keeps_last() {
-        let item_id = Uuid::now_v7();
-        let list_id = Uuid::now_v7();
-
-        let mutations = vec![
-            Mutation::ItemUpdateTitle {
-                id: item_id,
-                list_id,
-                title: "First title".to_string(),
-                updated_at: 100,
-            },
-            Mutation::ItemUpdateTitle {
-                id: item_id,
-                list_id,
-                title: "Second title".to_string(),
-                updated_at: 200,
-            },
-        ];
-
-        let result = dedup_item_mutations(mutations, &[]);
-
-        assert_eq!(
-            result.len(),
-            1,
-            "Two title updates for the same item should collapse to one"
-        );
-        match &result[0] {
-            Mutation::ItemUpdateTitle { title, .. } => {
-                assert_eq!(title, "Second title", "Last mutation wins within a batch");
-            }
-            other => panic!("Expected ItemUpdateTitle, got {:?}", other),
-        }
-    }
-
-    /// `ItemUpdateTitle` and `ItemSetComplete` for the *same* item are different
-    /// mutation types and must both be kept — they update independent fields.
-    #[test]
-    fn test_dedup_different_types_same_item_both_survive() {
-        let item_id = Uuid::now_v7();
-        let list_id = Uuid::now_v7();
-
-        let mutations = vec![
-            Mutation::ItemUpdateTitle {
-                id: item_id,
-                list_id,
-                title: "Title".to_string(),
-                updated_at: 100,
-            },
-            Mutation::ItemSetComplete {
-                id: item_id,
-                list_id,
-                completed: true,
-                updated_at: 100,
-            },
-        ];
-
-        let result = dedup_item_mutations(mutations, &[]);
-
-        assert_eq!(
-            result.len(),
-            2,
-            "Title update and complete update for the same item target different fields \
-             and must both survive"
-        );
-    }
-
-    /// `ItemAdd` for an item that already exists locally should be filtered out.
-    #[test]
-    fn test_dedup_item_add_existing_filtered() {
-        let list_id = Uuid::now_v7();
-        let existing_id = Uuid::now_v7();
-
-        let mutations = vec![Mutation::ItemAdd(make_item_for_dedup(existing_id, list_id))];
-
-        let result = dedup_item_mutations(mutations, &[existing_id]);
-
-        assert_eq!(result.len(), 0, "ItemAdd for already-present item must be filtered out");
-    }
-
-    /// `ItemAdd` for a new item (not in existing_item_ids) should be kept.
-    #[test]
-    fn test_dedup_item_add_new_kept() {
-        let list_id = Uuid::now_v7();
-        let new_id = Uuid::now_v7();
-
-        let mutations = vec![Mutation::ItemAdd(make_item_for_dedup(new_id, list_id))];
-
-        let result = dedup_item_mutations(mutations, &[]);
-
-        assert_eq!(result.len(), 1, "ItemAdd for a new item should be kept");
-    }
-
-    /// Multiple `ItemUpdatePosition` mutations for the same item: only the last
-    /// should survive.
-    #[test]
-    fn test_dedup_position_updates_same_item_keeps_last() {
-        let item_id = Uuid::now_v7();
-        let list_id = Uuid::now_v7();
-
-        let mutations = vec![
-            Mutation::ItemUpdatePosition {
-                id: item_id,
-                list_id,
-                position: key(1.0),
-                updated_at: 100,
-            },
-            Mutation::ItemUpdatePosition {
-                id: item_id,
-                list_id,
-                position: key(5.0),
-                updated_at: 200,
-            },
-        ];
-
-        let result = dedup_item_mutations(mutations, &[]);
-
-        assert_eq!(
-            result.len(),
-            1,
-            "Duplicate position updates for same item collapse to one"
-        );
-        match &result[0] {
-            Mutation::ItemUpdatePosition { position, .. } => {
-                assert_eq!(*position, key(5.0), "Last position update wins");
-            }
-            other => panic!("Expected ItemUpdatePosition, got {:?}", other),
-        }
-    }
-
-    /// An empty input yields an empty output.
-    #[test]
-    fn test_dedup_empty_input() {
-        let result = dedup_item_mutations(vec![], &[]);
-        assert_eq!(result.len(), 0);
-    }
-
     // ── apply_to_items / apply_to_lists: timestamp preservation ──────────────
     //
     // Before fix: apply_to_items and apply_to_lists called current_timestamp_ms()
@@ -1288,7 +1184,9 @@ mod tests {
             title: "Old".to_string(),
             completed: false,
             position: key(1.0),
+            notes: String::new(),
             updated_at: 1_000,
+            field_times: FieldTimes::all(1_000),
         }];
 
         Mutation::ItemUpdateTitle {
@@ -1317,7 +1215,9 @@ mod tests {
             title: "Task".to_string(),
             completed: false,
             position: key(1.0),
+            notes: String::new(),
             updated_at: 1_000,
+            field_times: FieldTimes::all(1_000),
         }];
 
         Mutation::ItemSetComplete {
@@ -1346,7 +1246,9 @@ mod tests {
             title: "Item".to_string(),
             completed: false,
             position: key(1.0),
+            notes: String::new(),
             updated_at: 1_000,
+            field_times: FieldTimes::all(1_000),
         }];
 
         Mutation::ItemUpdatePosition {
@@ -1494,7 +1396,9 @@ mod tests {
             title: format!("item-{position}"),
             completed: false,
             position: position_key,
+            notes: String::new(),
             updated_at: 0,
+            field_times: FieldTimes::all(0),
         }
     }
 
@@ -1715,7 +1619,9 @@ mod tests {
             title: title.to_string(),
             completed: false,
             position: key(position),
+            notes: String::new(),
             updated_at,
+            field_times: FieldTimes::all(updated_at),
         }
     }
 
@@ -1911,176 +1817,176 @@ mod tests {
         assert_eq!(result[0].id, local_id);
     }
 
-    // ── item_mutation_wins_lww ────────────────────────────────────────────────
-    //
-    // Before fix: apply_server_mutations applied all incoming update mutations
-    // unconditionally. If the local item had been updated offline (newer
-    // updated_at), the server's stale mutation would overwrite it.
-    //
-    // After fix: apply_server_mutations calls item_mutation_wins_lww before
-    // calling apply_to_items. The function returns false for stale mutations
-    // (mutation.updated_at <= local.updated_at), causing them to be skipped.
-    //
-    // These tests drive the guard function's logic directly.
+    // ── Per-field last-write-wins ─────────────────────────────────────────────
 
-    /// Key regression: server mutation is older — must be skipped.
+    fn title_update(item: &Item, title: &str, updated_at: i64) -> Mutation {
+        Mutation::ItemUpdateTitle {
+            id: item.id,
+            list_id: item.list_id,
+            title: title.to_string(),
+            updated_at,
+        }
+    }
+
+    fn notes_update(item: &Item, notes: &str, updated_at: i64) -> Mutation {
+        Mutation::ItemUpdateNotes {
+            id: item.id,
+            list_id: item.list_id,
+            notes: notes.to_string(),
+            updated_at,
+        }
+    }
+
+    fn completion(item: &Item, completed: bool, updated_at: i64) -> Mutation {
+        Mutation::ItemSetComplete {
+            id: item.id,
+            list_id: item.list_id,
+            completed,
+            updated_at,
+        }
+    }
+
+    fn move_to(item: &Item, position: String, updated_at: i64) -> Mutation {
+        Mutation::ItemUpdatePosition {
+            id: item.id,
+            list_id: item.list_id,
+            position,
+            updated_at,
+        }
+    }
+
     #[test]
-    fn test_item_mutation_wins_server_older_skipped() {
-        let item_id = Uuid::now_v7();
-        let list_id = Uuid::now_v7();
-        let stale = Mutation::ItemUpdateTitle {
-            id: item_id,
-            list_id,
-            title: "stale".to_string(),
-            updated_at: 100,
-        };
-        // Local item is newer (200 > 100) — mutation must NOT be applied.
+    fn test_updates_to_different_fields_survive_in_any_order() {
+        let base = Item::new_with_timestamp(Uuid::now_v7(), "Milk", key(1.0), 100);
+        let edits = [
+            title_update(&base, "Oat milk", 110),
+            completion(&base, true, 140),
+            notes_update(&base, "2 litres", 120),
+            move_to(&base, key(3.0), 130),
+        ];
+        let mut forwards = vec![base.clone()];
+        edits.iter().for_each(|m| m.apply_to_items(&mut forwards));
+        let mut backwards = vec![base];
+        edits.iter().rev().for_each(|m| m.apply_to_items(&mut backwards));
+
+        assert_eq!(forwards, backwards);
+        let item = &forwards[0];
+        assert_eq!((item.title.as_str(), item.completed), ("Oat milk", true));
+        assert_eq!((item.notes.as_str(), &item.position), ("2 litres", &key(3.0)));
+        assert_eq!(item.updated_at, 140, "the latest field write");
+    }
+
+    #[test]
+    fn test_a_stale_or_tied_update_never_replaces_its_field() {
+        let base = Item::new_with_timestamp(Uuid::now_v7(), "Milk", key(1.0), 100);
+        for at in [99, 100] {
+            let mut items = vec![base.clone()];
+            title_update(&base, "x", at).apply_to_items(&mut items);
+            notes_update(&base, "x", at).apply_to_items(&mut items);
+            completion(&base, true, at).apply_to_items(&mut items);
+            move_to(&base, key(3.0), at).apply_to_items(&mut items);
+            assert_eq!(items, vec![base.clone()], "updated_at {at}");
+        }
+    }
+
+    #[test]
+    fn test_a_stale_or_tied_list_update_is_ignored() {
+        let list = make_merge_list(Uuid::now_v7(), "Groceries", 100, 1.0);
+        for at in [99, 100] {
+            let mut lists = vec![list.clone()];
+            Mutation::ListUpdateName {
+                id: list.id,
+                name: "x".into(),
+                updated_at: at,
+            }
+            .apply_to_lists(&mut lists);
+            Mutation::ListUpdatePosition {
+                id: list.id,
+                position: key(3.0),
+                updated_at: at,
+            }
+            .apply_to_lists(&mut lists);
+            assert_eq!(lists, vec![list.clone()], "updated_at {at}");
+        }
+    }
+
+    #[test]
+    fn test_snapshot_merge_resolves_each_field_like_the_mutations_would() {
+        let base = Item::new_with_timestamp(Uuid::now_v7(), "Milk", key(1.0), 100);
+        let mine = [notes_update(&base, "mine", 130), title_update(&base, "mine", 110)];
+        let theirs = [completion(&base, true, 120), title_update(&base, "theirs", 115)];
+
+        let mut local = vec![base.clone()];
+        mine.iter().for_each(|m| m.apply_to_items(&mut local));
+        let mut server = vec![base.clone()];
+        theirs.iter().for_each(|m| m.apply_to_items(&mut server));
+        let merged = merge_items_lww(local, server);
+
+        let mut replayed = vec![base];
+        mine.iter().chain(&theirs).for_each(|m| m.apply_to_items(&mut replayed));
+        assert_eq!(merged, replayed);
+        assert_eq!((merged[0].title.as_str(), merged[0].notes.as_str()), ("theirs", "mine"));
+        assert!(merged[0].completed);
+        assert_eq!(merged[0].updated_at, 130);
+    }
+
+    #[test]
+    fn test_an_echo_settles_only_pending_edits_it_covers() {
+        let item = Item::new_with_timestamp(Uuid::now_v7(), "Milk", key(1.0), 100);
+        let older = notes_update(&item, "a", 200);
+        let newer = notes_update(&item, "ab", 201);
+        assert!(older.settles(&older));
+        assert!(newer.settles(&older), "a newer write beats the queued one");
         assert!(
-            !item_mutation_wins_lww(&stale, Some(200)),
-            "stale server mutation must be skipped when local is newer"
+            !older.settles(&newer),
+            "the queued edit is newer and must still be sent"
         );
+        assert!(!newer.settles(&title_update(&item, "x", 1)));
+        let delete = Mutation::ItemDelete {
+            id: item.id,
+            list_id: item.list_id,
+        };
+        assert!(delete.settles(&delete));
     }
 
-    /// Server mutation is newer — must be applied.
     #[test]
-    fn test_item_mutation_wins_server_newer_applied() {
-        let item_id = Uuid::now_v7();
-        let list_id = Uuid::now_v7();
-        let fresh = Mutation::ItemUpdateTitle {
-            id: item_id,
-            list_id,
-            title: "fresh".to_string(),
-            updated_at: 200,
-        };
-        assert!(
-            item_mutation_wins_lww(&fresh, Some(100)),
-            "fresh server mutation must be applied when server is newer"
+    fn test_items_stored_before_notes_existed_still_load() {
+        let old = format!(
+            r#"{{"id":"{}","list_id":"{}","title":"Milk","completed":true,"position":"a0","updated_at":42}}"#,
+            Uuid::now_v7(),
+            Uuid::now_v7()
         );
+        let item: Item = serde_json::from_str(&old).unwrap();
+        assert_eq!(item.notes, "");
+        assert_eq!(item.updated_at, 42);
+        assert_eq!(item.field_times, FieldTimes::all(42));
+        let round_tripped: Item = serde_json::from_str(&serde_json::to_string(&item).unwrap()).unwrap();
+        assert_eq!(round_tripped, item);
     }
 
-    /// Equal timestamps: skip (ties keep local, consistent with merge_items_lww).
     #[test]
-    fn test_item_mutation_wins_equal_timestamp_skipped() {
-        let item_id = Uuid::now_v7();
-        let list_id = Uuid::now_v7();
-        let m = Mutation::ItemSetComplete {
-            id: item_id,
-            list_id,
-            completed: true,
-            updated_at: 100,
+    fn test_notes_allow_newlines_and_tabs_only() {
+        assert!(validate_notes("").is_ok());
+        assert!(validate_notes("one\n\ttwo").is_ok());
+        assert!(validate_notes(&"\u{1F95B}".repeat(MAX_NOTES_LEN)).is_ok());
+        assert!(validate_notes(&"x".repeat(MAX_NOTES_LEN + 1)).is_err());
+        for bad in ["a\rb", "a\0b", "a\u{7f}b", "a\u{85}b"] {
+            assert!(validate_notes(bad).is_err(), "{bad:?}");
+        }
+        let item = Item {
+            notes: "a\0b".into(),
+            ..Item::new_with_timestamp(Uuid::now_v7(), "Milk", key(1.0), 1)
         };
-        assert!(
-            !item_mutation_wins_lww(&m, Some(100)),
-            "equal timestamp must skip the server mutation (local wins ties)"
-        );
+        assert!(notes_update(&item, "a\0b", 2).validate().is_err());
+        assert!(Mutation::ItemAdd(item).validate().is_err());
     }
 
-    /// No local item (None): always apply (will be a no-op in apply_to_items).
     #[test]
-    fn test_item_mutation_wins_no_local_item_always_applies() {
-        let item_id = Uuid::now_v7();
-        let list_id = Uuid::now_v7();
-        let m = Mutation::ItemUpdateTitle {
-            id: item_id,
-            list_id,
-            title: "title".to_string(),
-            updated_at: 1,
-        };
-        assert!(
-            item_mutation_wins_lww(&m, None),
-            "None local means item absent — mutation should be attempted"
-        );
-    }
-
-    /// ItemAdd always returns true regardless of local timestamp.
-    #[test]
-    fn test_item_mutation_wins_item_add_always_applies() {
-        let list_id = Uuid::now_v7();
-        let m = Mutation::ItemAdd(Item {
-            id: Uuid::now_v7(),
-            list_id,
-            title: "new".to_string(),
-            completed: false,
-            position: key(1.0),
-            updated_at: 1,
-        });
-        // Even with a very high local_updated_at the add is always permitted.
-        assert!(item_mutation_wins_lww(&m, Some(i64::MAX)));
-    }
-
-    /// ItemDelete always returns true regardless of local timestamp.
-    #[test]
-    fn test_item_mutation_wins_item_delete_always_applies() {
-        let m = Mutation::ItemDelete {
-            id: Uuid::now_v7(),
-            list_id: Uuid::now_v7(),
-        };
-        assert!(item_mutation_wins_lww(&m, Some(i64::MAX)));
-    }
-
-    // ── list_mutation_wins_lww ────────────────────────────────────────────────
-
-    /// Key regression: server list mutation is older — must be skipped.
-    #[test]
-    fn test_list_mutation_wins_server_older_skipped() {
-        let list_id = Uuid::now_v7();
-        let stale = Mutation::ListUpdateName {
-            id: list_id,
-            name: "stale".to_string(),
-            updated_at: 100,
-        };
-        assert!(
-            !list_mutation_wins_lww(&stale, Some(200)),
-            "stale server list mutation must be skipped when local is newer"
-        );
-    }
-
-    /// Server list mutation is newer — must be applied.
-    #[test]
-    fn test_list_mutation_wins_server_newer_applied() {
-        let list_id = Uuid::now_v7();
-        let fresh = Mutation::ListUpdateName {
-            id: list_id,
-            name: "fresh".to_string(),
-            updated_at: 200,
-        };
-        assert!(
-            list_mutation_wins_lww(&fresh, Some(100)),
-            "fresh server list mutation must be applied when server is newer"
-        );
-    }
-
-    /// Equal timestamps: skip.
-    #[test]
-    fn test_list_mutation_wins_equal_timestamp_skipped() {
-        let list_id = Uuid::now_v7();
-        let m = Mutation::ListUpdatePosition {
-            id: list_id,
-            position: key(5.0),
-            updated_at: 100,
-        };
-        assert!(!list_mutation_wins_lww(&m, Some(100)));
-    }
-
-    /// ListAdd always returns true.
-    #[test]
-    fn test_list_mutation_wins_list_add_always_applies() {
-        let m = Mutation::ListAdd(List {
-            id: Uuid::now_v7(),
-            name: "new".to_string(),
-            created_at: 0,
-            updated_at: 1,
-            position: key(1.0),
-            is_default: false,
-        });
-        assert!(list_mutation_wins_lww(&m, Some(i64::MAX)));
-    }
-
-    /// ListDelete always returns true.
-    #[test]
-    fn test_list_mutation_wins_list_delete_always_applies() {
-        let m = Mutation::ListDelete(Uuid::now_v7());
-        assert!(list_mutation_wins_lww(&m, Some(i64::MAX)));
+    fn test_sanitize_notes_normalises_pasted_text() {
+        assert_eq!(sanitize_notes("a\r\nb\rc\n\td\0\u{7}"), "a\nb\nc\n\td");
+        let long = sanitize_notes(&"é\r\n".repeat(MAX_NOTES_LEN));
+        assert_eq!(long.chars().count(), MAX_NOTES_LEN);
+        assert!(validate_notes(&long).is_ok());
     }
 
     // ---- WsMessage wire format ----
@@ -2257,15 +2163,6 @@ mod tests {
             future + 1,
             "a lagging clock still produces a newer stamp"
         );
-        assert!(item_mutation_wins_lww(
-            &Mutation::ItemSetComplete {
-                id: Uuid::now_v7(),
-                list_id: Uuid::now_v7(),
-                completed: true,
-                updated_at: next_updated_at(future),
-            },
-            Some(future)
-        ));
         assert_eq!(next_updated_at(i64::MAX), i64::MAX);
     }
 }

@@ -413,7 +413,9 @@ async fn test_sync_returns_only_mutations_for_token_list() {
         title: "B item".to_string(),
         completed: false,
         position: "a0".to_string(),
+        notes: String::new(),
         updated_at: 2000,
+        field_times: shared::FieldTimes::all(2000),
     };
     let b_mutation = shared::Mutation::ItemAdd(item_b);
     let body_b = serde_json::json!({

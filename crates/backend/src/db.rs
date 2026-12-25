@@ -86,6 +86,11 @@ impl Database {
                 position TEXT NOT NULL,
                 created_at INTEGER NOT NULL,
                 updated_at INTEGER NOT NULL,
+                notes TEXT NOT NULL DEFAULT '',
+                title_updated_at INTEGER NOT NULL DEFAULT 0,
+                completed_updated_at INTEGER NOT NULL DEFAULT 0,
+                notes_updated_at INTEGER NOT NULL DEFAULT 0,
+                position_updated_at INTEGER NOT NULL DEFAULT 0,
                 FOREIGN KEY (list_id) REFERENCES lists(id) ON DELETE CASCADE
             )
             "#,
@@ -161,6 +166,7 @@ impl Database {
         .execute(&self.pool)
         .await?;
 
+        self.add_notes_and_field_times().await?;
         self.convert_numeric_positions_to_keys().await?;
         self.detach_share_tokens_from_lists().await?;
 
@@ -236,6 +242,40 @@ impl Database {
             .execute(&self.pool)
             .await?;
         }
+        Ok(())
+    }
+
+    /// Items used to have no notes and a single `updated_at` for the whole row. Add the columns
+    /// and date every field of an existing item to that `updated_at`.
+    ///
+    /// The log still holds updates the old whole-row rule rejected, which a client replaying
+    /// them field by field would accept, so clients that are behind are made to resync from a
+    /// snapshot instead. Everything happens in one transaction: a crash part-way leaves the
+    /// old schema, and the next start tries again.
+    async fn add_notes_and_field_times(&self) -> Result<()> {
+        let mut tx = self.pool.begin().await?;
+        let (migrated,): (i64,) =
+            sqlx::query_as("SELECT COUNT(*) FROM pragma_table_info('items') WHERE name = 'title_updated_at'")
+                .fetch_one(&mut *tx)
+                .await?;
+        if migrated > 0 {
+            return Ok(());
+        }
+        for statement in [
+            "ALTER TABLE items ADD COLUMN notes TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE items ADD COLUMN title_updated_at INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE items ADD COLUMN completed_updated_at INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE items ADD COLUMN notes_updated_at INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE items ADD COLUMN position_updated_at INTEGER NOT NULL DEFAULT 0",
+            "UPDATE items SET title_updated_at = updated_at, completed_updated_at = updated_at,
+                              notes_updated_at = updated_at, position_updated_at = updated_at",
+            "UPDATE lists SET compaction_floor = MAX(compaction_floor,
+                 (SELECT COALESCE(MAX(list_seq), 0) FROM mutations WHERE list_id = lists.id))",
+        ] {
+            sqlx::query(statement).execute(&mut *tx).await?;
+        }
+        tx.commit().await?;
+        tracing::info!("Migrated items to per-field timestamps and notes");
         Ok(())
     }
 
@@ -351,7 +391,8 @@ impl Database {
     pub async fn get_item(&self, id: Uuid) -> Result<Option<DbItem>> {
         let item = sqlx::query_as::<_, DbItem>(
             r#"
-            SELECT id, list_id, title, completed, position, created_at, updated_at
+            SELECT id, list_id, title, completed, position, notes, created_at, updated_at,
+                   title_updated_at, completed_updated_at, notes_updated_at, position_updated_at
             FROM items
             WHERE id = ?
             "#,
@@ -371,8 +412,9 @@ impl Database {
 
         sqlx::query(
             r#"
-            INSERT INTO items (id, list_id, title, completed, position, created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO items (id, list_id, title, completed, position, notes, created_at, updated_at,
+                               title_updated_at, completed_updated_at, notes_updated_at, position_updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             "#,
         )
         .bind(item.id.to_string())
@@ -380,27 +422,13 @@ impl Database {
         .bind(&item.title)
         .bind(item.completed as i64)
         .bind(&item.position)
+        .bind(&item.notes)
         .bind(item.created_at)
         .bind(item.updated_at)
-        .execute(&self.pool)
-        .await?;
-
-        Ok(())
-    }
-
-    pub async fn update_item(&self, item: &DbItem) -> Result<()> {
-        sqlx::query(
-            r#"
-            UPDATE items
-            SET title = ?, completed = ?, position = ?, updated_at = ?
-            WHERE id = ?
-            "#,
-        )
-        .bind(&item.title)
-        .bind(item.completed as i64)
-        .bind(&item.position)
-        .bind(item.updated_at)
-        .bind(item.id.to_string())
+        .bind(item.field_times.title)
+        .bind(item.field_times.completed)
+        .bind(item.field_times.notes)
+        .bind(item.field_times.position)
         .execute(&self.pool)
         .await?;
 
@@ -495,7 +523,8 @@ impl Database {
     pub async fn get_all_items(&self) -> Result<Vec<DbItem>> {
         let items = sqlx::query_as::<_, DbItem>(
             r#"
-            SELECT id, list_id, title, completed, position, created_at, updated_at
+            SELECT id, list_id, title, completed, position, notes, created_at, updated_at,
+                   title_updated_at, completed_updated_at, notes_updated_at, position_updated_at
             FROM items
             ORDER BY position ASC
             "#,
@@ -509,7 +538,8 @@ impl Database {
     pub async fn get_items_for_list(&self, list_id: Uuid) -> Result<Vec<DbItem>> {
         let items = sqlx::query_as::<_, DbItem>(
             r#"
-            SELECT id, list_id, title, completed, position, created_at, updated_at
+            SELECT id, list_id, title, completed, position, notes, created_at, updated_at,
+                   title_updated_at, completed_updated_at, notes_updated_at, position_updated_at
             FROM items
             WHERE list_id = ?
             ORDER BY position ASC
@@ -524,9 +554,10 @@ impl Database {
 
     /// Apply a unified mutation with proper logging, cascade deletes, and tombstone checking
     /// Applies `mutation` and appends it to the log; returns its per-list sequence number.
-    /// Updates only take effect when their `updated_at` is newer than the row's (last write
-    /// wins, ties keep the row), matching the client-side rule, so a late-arriving stale
-    /// update can never regress the state that snapshots are built from.
+    /// Updates only take effect when their `updated_at` is newer than the last write to the
+    /// same item field, or to the list (last write wins, ties keep the row). This matches
+    /// `Mutation::apply_to_items` / `apply_to_lists`, so a late-arriving stale update can never
+    /// regress the state that snapshots are built from.
     pub async fn apply_mutation(
         &self,
         mutation: &Mutation,
@@ -675,8 +706,10 @@ impl Database {
                 // Insert item (idempotent: OR IGNORE on duplicate ID)
                 sqlx::query(
                     r#"
-                    INSERT OR IGNORE INTO items (id, list_id, title, completed, position, created_at, updated_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    INSERT OR IGNORE INTO items (id, list_id, title, completed, position, notes, created_at, updated_at,
+                                                 title_updated_at, completed_updated_at, notes_updated_at,
+                                                 position_updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     "#,
                 )
                 .bind(item.id.to_string())
@@ -684,75 +717,105 @@ impl Database {
                 .bind(&item.title)
                 .bind(item.completed as i64)
                 .bind(&item.position)
+                .bind(&item.notes)
                 .bind(shared::current_timestamp_ms())
                 .bind(item.updated_at)
+                .bind(item.field_times.title)
+                .bind(item.field_times.completed)
+                .bind(item.field_times.notes)
+                .bind(item.field_times.position)
                 .execute(&mut *tx)
                 .await?;
             }
 
             Mutation::ItemUpdateTitle {
-                id, title, updated_at, ..
+                id,
+                list_id,
+                title,
+                updated_at,
             } => {
                 sqlx::query(
                     r#"
                     UPDATE items
-                    SET title = ?, updated_at = ?
-                    WHERE id = ? AND updated_at < ?
+                    SET title = ?1, title_updated_at = ?2, updated_at = MAX(updated_at, ?2)
+                    WHERE id = ?3 AND list_id = ?4 AND title_updated_at < ?2
                     "#,
                 )
                 .bind(title)
                 .bind(updated_at)
                 .bind(id.to_string())
-                .bind(updated_at)
+                .bind(list_id.to_string())
                 .execute(&mut *tx)
                 .await?;
             }
 
             Mutation::ItemSetComplete {
                 id,
+                list_id,
                 completed,
                 updated_at,
-                ..
             } => {
                 sqlx::query(
                     r#"
                     UPDATE items
-                    SET completed = ?, updated_at = ?
-                    WHERE id = ? AND updated_at < ?
+                    SET completed = ?1, completed_updated_at = ?2, updated_at = MAX(updated_at, ?2)
+                    WHERE id = ?3 AND list_id = ?4 AND completed_updated_at < ?2
                     "#,
                 )
                 .bind(*completed as i64)
                 .bind(updated_at)
                 .bind(id.to_string())
-                .bind(updated_at)
+                .bind(list_id.to_string())
                 .execute(&mut *tx)
                 .await?;
             }
 
             Mutation::ItemUpdatePosition {
                 id,
+                list_id,
                 position,
                 updated_at,
-                ..
             } => {
                 sqlx::query(
                     r#"
                     UPDATE items
-                    SET position = ?, updated_at = ?
-                    WHERE id = ? AND updated_at < ?
+                    SET position = ?1, position_updated_at = ?2, updated_at = MAX(updated_at, ?2)
+                    WHERE id = ?3 AND list_id = ?4 AND position_updated_at < ?2
                     "#,
                 )
                 .bind(position)
                 .bind(updated_at)
                 .bind(id.to_string())
-                .bind(updated_at)
+                .bind(list_id.to_string())
                 .execute(&mut *tx)
                 .await?;
             }
 
-            Mutation::ItemDelete { id, .. } => {
-                sqlx::query("DELETE FROM items WHERE id = ?")
+            Mutation::ItemUpdateNotes {
+                id,
+                list_id,
+                notes,
+                updated_at,
+            } => {
+                sqlx::query(
+                    r#"
+                    UPDATE items
+                    SET notes = ?1, notes_updated_at = ?2, updated_at = MAX(updated_at, ?2)
+                    WHERE id = ?3 AND list_id = ?4 AND notes_updated_at < ?2
+                    "#,
+                )
+                .bind(notes)
+                .bind(updated_at)
+                .bind(id.to_string())
+                .bind(list_id.to_string())
+                .execute(&mut *tx)
+                .await?;
+            }
+
+            Mutation::ItemDelete { id, list_id } => {
+                sqlx::query("DELETE FROM items WHERE id = ? AND list_id = ?")
                     .bind(id.to_string())
+                    .bind(list_id.to_string())
                     .execute(&mut *tx)
                     .await?;
             }
@@ -898,7 +961,8 @@ impl Database {
         };
         let items = sqlx::query_as::<_, DbItem>(
             r#"
-            SELECT id, list_id, title, completed, position, created_at, updated_at
+            SELECT id, list_id, title, completed, position, notes, created_at, updated_at,
+                   title_updated_at, completed_updated_at, notes_updated_at, position_updated_at
             FROM items
             WHERE list_id = ?
             ORDER BY position ASC
@@ -923,7 +987,7 @@ impl Database {
         )))
     }
 
-    /// Shrinks the mutation log: superseded updates and operations on deleted targets older
+    /// Shrinks the mutation log: updates beaten by another update of the same field, and operations on deleted targets older
     /// than `compact_after_ms` are dropped outright; everything older than `retention_ms`
     /// is dropped and the affected lists' `compaction_floor` raised so stale clients resync
     /// from a snapshot. `retention_ms == 0` disables retention pruning.
@@ -936,12 +1000,14 @@ impl Database {
             DELETE FROM mutations
             WHERE timestamp < ?
               AND mutation_type IN ('ItemUpdateTitle', 'ItemSetComplete', 'ItemUpdatePosition',
-                                    'ListUpdateName', 'ListUpdatePosition')
+                                    'ItemUpdateNotes', 'ListUpdateName', 'ListUpdatePosition')
               AND EXISTS (
-                  SELECT 1 FROM mutations newer
-                  WHERE newer.target_id = mutations.target_id
-                    AND newer.mutation_type = mutations.mutation_type
-                    AND newer.id > mutations.id
+                  SELECT 1 FROM mutations winner
+                  WHERE winner.target_id = mutations.target_id
+                    AND winner.list_id = mutations.list_id
+                    AND winner.mutation_type = mutations.mutation_type
+                    AND (json_extract(winner.data, '$.' || winner.mutation_type || '.updated_at'), -winner.id)
+                      > (json_extract(mutations.data, '$.' || mutations.mutation_type || '.updated_at'), -mutations.id)
               )
             "#,
         )
@@ -957,7 +1023,7 @@ impl Database {
               AND mutation_type NOT IN ('ItemDelete', 'ListDelete')
               AND list_seq < (SELECT MAX(list_seq) FROM mutations newest WHERE newest.list_id = mutations.list_id)
               AND (
-                  target_id IN (SELECT target_id FROM mutations WHERE mutation_type = 'ItemDelete')
+                  (target_id, list_id) IN (SELECT target_id, list_id FROM mutations WHERE mutation_type = 'ItemDelete')
                   OR list_id IN (SELECT target_id FROM mutations WHERE mutation_type = 'ListDelete')
               )
             "#,
@@ -1036,7 +1102,9 @@ mod tests {
             title: "Item".to_string(),
             completed: false,
             position: "a0".to_string(),
+            notes: String::new(),
             updated_at: 100,
+            field_times: shared::FieldTimes::all(100),
         });
 
         let result = db.apply_mutation(&item_mutation, 100, "test-device", 0).await;
@@ -1077,7 +1145,9 @@ mod tests {
                 title: "Milk".to_string(),
                 completed: false,
                 position: "a0".to_string(),
+                notes: String::new(),
                 updated_at: 101,
+                field_times: shared::FieldTimes::all(101),
             }),
             Mutation::ItemAdd(Item {
                 id: item2_id,
@@ -1085,7 +1155,9 @@ mod tests {
                 title: "Eggs".to_string(),
                 completed: false,
                 position: "a1".to_string(),
+                notes: String::new(),
                 updated_at: 102,
+                field_times: shared::FieldTimes::all(102),
             }),
             // Step 3: Update items
             Mutation::ItemSetComplete {
@@ -1151,7 +1223,9 @@ mod tests {
             title: "Milk".to_string(),
             completed: false,
             position: "a0".to_string(),
+            notes: String::new(),
             updated_at: 100,
+            field_times: shared::FieldTimes::all(100),
         });
 
         // Apply item BEFORE list exists - should FAIL
@@ -1228,7 +1302,9 @@ mod tests {
                 title: "Milk".to_string(),
                 completed: false,
                 position: "a0".to_string(),
+                notes: String::new(),
                 updated_at: 100,
+                field_times: shared::FieldTimes::all(100),
             }),
         ];
 

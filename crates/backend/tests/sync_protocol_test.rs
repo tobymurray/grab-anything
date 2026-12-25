@@ -45,7 +45,9 @@ fn item(list_id: Uuid, title: &str, position: &str, updated_at: i64) -> Item {
         title: title.to_string(),
         completed: false,
         position: position.to_string(),
+        notes: String::new(),
         updated_at,
+        field_times: shared::FieldTimes::all(updated_at),
     }
 }
 
@@ -365,7 +367,7 @@ async fn numeric_positions_in_an_old_database_become_ordered_keys() {
 }
 
 #[tokio::test]
-async fn server_applies_an_update_only_when_it_is_newer_than_the_row() {
+async fn server_applies_an_update_only_when_it_is_newer_than_the_field() {
     let (_, state) = build_app().await;
     let db = &state.db;
     let list_id = Uuid::new_v4();
@@ -409,7 +411,7 @@ async fn server_applies_an_update_only_when_it_is_newer_than_the_row() {
             id: milk.id,
             list_id,
             completed: true,
-            updated_at: 250,
+            updated_at: 100,
         },
         6,
         "slow-device",
@@ -426,7 +428,7 @@ async fn server_applies_an_update_only_when_it_is_newer_than_the_row() {
             id: milk.id,
             list_id,
             position: "a1".to_string(),
-            updated_at: 250,
+            updated_at: 100,
         },
         7,
         "slow-device",
@@ -539,10 +541,7 @@ async fn replaying_the_log_with_the_client_rule_matches_the_server_state() {
 
     let mut replayed: Vec<Item> = Vec::new();
     for (m, _) in db.mutations_after(list_id, 0).await.unwrap() {
-        let local = replayed.iter().find(|i| i.id == m.target_id()).map(|i| i.updated_at);
-        if shared::item_mutation_wins_lww(&m, local) {
-            m.apply_to_items(&mut replayed);
-        }
+        m.apply_to_items(&mut replayed);
     }
     let server = db.snapshot(list_id).await.unwrap().unwrap().0.items;
     assert_eq!(replayed, server);

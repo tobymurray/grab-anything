@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use shared::{Item, List};
+use shared::{FieldTimes, Item, List};
 use uuid::Uuid;
 
 /// Database representation of a list
@@ -55,8 +55,10 @@ pub struct DbItem {
     pub title: String,
     pub completed: bool,
     pub position: String,
+    pub notes: String,
     pub created_at: i64,
     pub updated_at: i64,
+    pub field_times: FieldTimes,
 }
 
 // Manual FromRow implementation to handle UUID as TEXT
@@ -78,8 +80,15 @@ impl<'r> sqlx::FromRow<'r, sqlx::sqlite::SqliteRow> for DbItem {
             title: row.try_get("title")?,
             completed: completed_int != 0,
             position: row.try_get("position")?,
+            notes: row.try_get("notes")?,
             created_at: row.try_get("created_at")?,
             updated_at: row.try_get("updated_at")?,
+            field_times: FieldTimes {
+                title: row.try_get("title_updated_at")?,
+                completed: row.try_get("completed_updated_at")?,
+                notes: row.try_get("notes_updated_at")?,
+                position: row.try_get("position_updated_at")?,
+            },
         })
     }
 }
@@ -92,20 +101,9 @@ impl DbItem {
             title: self.title.clone(),
             completed: self.completed,
             position: self.position.clone(),
+            notes: self.notes.clone(),
             updated_at: self.updated_at,
-        }
-    }
-
-    pub fn from_item(item: Item) -> Self {
-        let now = chrono::Utc::now().timestamp_millis();
-        Self {
-            id: item.id,
-            list_id: item.list_id,
-            title: item.title,
-            completed: item.completed,
-            position: item.position,
-            created_at: now,
-            updated_at: item.updated_at, // Use the timestamp from the item
+            field_times: self.field_times,
         }
     }
 }
@@ -114,6 +112,8 @@ impl DbItem {
 #[derive(Debug, Deserialize)]
 pub struct CreateItemRequest {
     pub title: String,
+    #[serde(default)]
+    pub notes: String,
 }
 
 /// Request to update an item
@@ -122,6 +122,7 @@ pub struct UpdateItemRequest {
     pub title: Option<String>,
     pub completed: Option<bool>,
     pub position: Option<String>,
+    pub notes: Option<String>,
 }
 
 /// Request to create a new list
