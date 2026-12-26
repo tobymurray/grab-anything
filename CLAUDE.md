@@ -248,7 +248,7 @@ visible whatever the filter, so a remote tick cannot remove an editor in use.
   - `store`: Item objects with `id` as key path
   - `lists`: List objects with `id` as key path
   - `pending_mutations`: Queued mutations for offline support
-  - `tokens`: Capability tokens for list access
+  - `tokens`: Capability tokens, one record per list with `list_id` as key path
 - Schema version 6 (bumping it clears items, lists and the pending queue; v6 introduced
   string positions). Adding a field does not need a bump: `Item` is deserialised through
   `StoredItem`, which fills in `notes` and `field_times` for items stored before they existed
@@ -287,8 +287,9 @@ visible whatever the filter, so a remote tick cannot remove an editor in use.
   body `{ "errcode", "error" }`: `TOKEN_UNKNOWN` / `TOKEN_REVOKED` / `TOKEN_EXPIRED` /
   `INSUFFICIENT_PERMISSION` (403) and `LIST_DELETED` (410). Tokens are **not** deleted
   with their list, so a device that was offline during a deletion learns "gone" rather
-  than "forbidden" and drops the list (`ItemStore::forget_list`); a revoked token keeps
-  the local copy but stops syncing that list (`revoked_lists`)
+  than "forbidden" and drops the list (`ItemStore::forget_list`); a refused token
+  makes the client use the list's next best one, and when none is left the client keeps
+  the local copy, read-only, and stops syncing it
 - Enforced on: `GET/POST /api/items`, `POST/DELETE /api/items/{id}`, `GET /api/lists`,
   `POST /api/sync` (writes additionally call `require_write`). `POST /api/sync` compares
   every mutation's `list_id()` against the token's list; a read token may call it to pull,
@@ -302,8 +303,11 @@ visible whatever the filter, so a remote tick cannot remove an editor in use.
   gets `INSUFFICIENT_PERMISSION` as `SyncError::ReadOnly`, distinct from a revocation.
   `ItemStore::is_read_only` hides editing in the UI and `apply_unified_mutation` refuses
   the mutation. Dashboard "Remove" forgets the list on this device only. Snapshots replace
-  the local copy. `import_token` keeps a valid held token unless the link grants more
-  (write beats read, then later expiry)
+  the local copy. A device keeps every token it is given for a list
+  (`list_tokens.rs`) and uses the best one the server has not refused (write beats read, then
+  later expiry). A list with no entry in `ItemStore::tokens` was made here and is writable; an
+  entry without a usable token is neither. Expiry is the server's call: past `expires_at` the
+  client asks it at every periodic sync until it refuses the token
 - Bootstrap: `POST /api/lists` needs no `Authorization`; the client generates the list's
   first write token and sends it in the body, and `Database::register_list` stores list and
   token in one transaction. The same id with any other token gets 409 `LIST_TAKEN`. More
@@ -313,8 +317,9 @@ visible whatever the filter, so a remote tick cannot remove an editor in use.
   that list. The list view's "Access" button (`access_panel.rs`) is the UI for it
 - `auth_required` defaults to **true** (`config.rs`). `BOOTSTRAP_AUTH=off` bypasses all
   checks and logs a warning. CI deploys run with it on (`deployment/grab-anything.env`)
-- Frontend stores tokens in the IndexedDB `tokens` store (keyed by `list_id`), presents
-  all of them in the WS handshake, and sends the per-list token as an `Authorization`
+- Frontend stores tokens in the IndexedDB `tokens` store (one record per list with all its
+  tokens, changed in one transaction because tabs share it), presents
+  all usable ones in the WS handshake, and sends the list's best token as an `Authorization`
   header on every HTTP call (never in the URL — the request span logs the path only)
 - Abuse limits: per-client rate limiting (`rate_limit.rs`; `RATE_LIMIT_PER_MINUTE`,
   `RATE_LIMIT_UNAUTH_PER_MINUTE`, `TRUST_PROXY_HEADERS`), 16 KiB / 64 KiB (`/api/items`) / 2 MiB
@@ -496,8 +501,8 @@ pub enum DbRequest {
     SaveLists(Vec<List>),
     SavePendingMutations(Vec<Mutation>),
     LoadPendingMutations(mpsc::UnboundedSender<Vec<Mutation>>),
-    SaveToken(StoredToken),
-    LoadToken(Uuid, mpsc::UnboundedSender<Option<StoredToken>>),
+    ChangeTokens(Uuid, TokenChange),
+    LoadTokens(Uuid, oneshot::Sender<ListTokens>),
     // ...
 }
 ```

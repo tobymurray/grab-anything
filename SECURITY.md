@@ -49,7 +49,8 @@ onboarding friction and no identity data on the server.
 - Database: `apply_mutation` matches items on `id` **and** `list_id`, because the checks
   above only vouch for the `list_id` a mutation names, not for where its item really lives.
 - Client: a list held with a read token is shown as "Read only", offers no edits, and
-  `ItemStore` refuses to queue changes to it. This is convenience, not enforcement.
+  `ItemStore` refuses to queue changes to it. The same goes for a list whose tokens have all
+  been refused. This is convenience, not enforcement.
 - Tests: `tests/auth_integration_test.rs`, `tests/ws_auth_test.rs`, `tests/read_only_test.rs`,
   `e2e/tests/read-only.spec.ts`.
 
@@ -60,7 +61,7 @@ onboarding friction and no identity data on the server.
 | Scope | one list × {`read`, `write`} |
 | Expiry | `expires_at` per token; a past value is rejected at mint time. The dashboard's one-click share link expires after 7 days; the Access panel offers 1 hour to 30 days or never. Bootstrap (device) tokens do not expire |
 | Rotation | none |
-| Revocation | Any holder of a **write** token can list the list's tokens (`GET /api/lists/{id}/tokens`, metadata only, with `is_current` marking their own) and revoke any of them by id (`DELETE /api/lists/{id}/tokens/{token_id}`); the "Access" panel in the list view does this. `DELETE /api/tokens/revoke` (bearer header) still revokes the token presented. Revoked holders get `TOKEN_REVOKED` and keep a read-only local copy. Deleting the list keeps its token rows (marked by the list tombstone) so holders receive `LIST_DELETED` rather than an indistinguishable 403. |
+| Revocation | Any holder of a **write** token can list the list's tokens (`GET /api/lists/{id}/tokens`, metadata only, with `is_current` marking their own) and revoke any of them by id (`DELETE /api/lists/{id}/tokens/{token_id}`); the "Access" panel in the list view does this. `DELETE /api/tokens/revoke` (bearer header) still revokes the token presented. Revoked holders get `TOKEN_REVOKED` and keep a read-only local copy, unless they hold another valid token for the list: a device keeps every link it accepts, so removing someone means revoking each token they were given. Deleting the list keeps its token rows (marked by the list tombstone) so holders receive `LIST_DELETED` rather than an indistinguishable 403. |
 | Bootstrap | `POST /api/lists` creates the list together with its first write token, which the client generates and sends in the body. The server stores both in one transaction. A write token is required to mint more. |
 
 ## Threats and their status
