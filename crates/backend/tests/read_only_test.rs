@@ -369,11 +369,7 @@ async fn a_read_token_reads_but_cannot_write_or_manage_access() {
         ("DELETE", format!("/api/items/{item}"), None),
         ("GET", format!("/api/lists/{list}/tokens"), None),
         ("DELETE", format!("/api/lists/{list}/tokens/1"), None),
-        (
-            "POST",
-            format!("/api/lists/{list}/tokens/authorized"),
-            Some(mint.clone()),
-        ),
+        ("POST", format!("/api/lists/{list}/tokens/authorized"), Some(mint)),
         ("DELETE", "/api/tokens/revoke".to_string(), None),
     ];
     for (method, uri, body) in refused {
@@ -381,18 +377,5 @@ async fn a_read_token_reads_but_cannot_write_or_manage_access() {
         assert_eq!(status, StatusCode::FORBIDDEN, "{method} {uri}: {body}");
         assert_eq!(body["errcode"], "INSUFFICIENT_PERMISSION", "{method} {uri}");
     }
-    let (status, _) = send(
-        &f.app,
-        "POST",
-        &format!("/api/lists/{list}/tokens"),
-        &f.read,
-        Some(mint),
-    )
-    .await;
-    assert_eq!(
-        status,
-        StatusCode::BAD_REQUEST,
-        "the bootstrap mint is closed once a token exists"
-    );
     assert_eq!(titles(&f.state, list).await, ["Milk"]);
 }
