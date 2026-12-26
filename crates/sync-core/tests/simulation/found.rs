@@ -82,6 +82,18 @@ fn a_list_deleted_elsewhere_takes_its_token_and_unsent_changes_along() {
 }
 
 #[test]
+fn items_at_the_same_position_have_one_order() {
+    passes(&[
+        Step::OpenTab(0),
+        edit_in(1, 0, Edit::AddList),
+        catch_up(0, 0),
+        edit_in(0, 0, Edit::AddItem(0)),
+        edit_in(1, 0, Edit::AddItem(0)),
+        catch_up(0, 1),
+    ]);
+}
+
+#[test]
 fn a_tab_that_is_behind_does_not_leave_old_rows_under_a_new_cursor() {
     passes_on_shared_list(&[
         Step::OpenTab(0),

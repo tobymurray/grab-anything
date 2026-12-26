@@ -419,6 +419,9 @@ impl SyncCore {
     /// What storage and the UI need to follow, read off the resulting state: a change that lost
     /// against a newer one must not be stored either.
     fn effects(&mut self, touched: Touched) -> Effects {
+        // Two devices can give the same position; the ids make them agree on the order.
+        self.lists.sort_by(|a, b| (&a.position, a.id).cmp(&(&b.position, b.id)));
+        self.items.sort_by(|a, b| (&a.position, a.id).cmp(&(&b.position, b.id)));
         let mut effects = Effects::default();
         let mut lists: BTreeSet<Uuid> = touched.iter().map(|(list_id, _)| *list_id).collect();
         for (_, id) in touched {
