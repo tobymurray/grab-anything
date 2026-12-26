@@ -471,3 +471,73 @@ async fn test_sync_returns_only_mutations_for_token_list() {
         );
     }
 }
+
+#[tokio::test]
+async fn test_sync_rejects_changes_to_an_item_in_another_list() {
+    let (app, state) = build_test_app().await;
+    let (own, other) = (Uuid::new_v4(), Uuid::new_v4());
+    create_list(app.clone(), own).await;
+    create_list(app.clone(), other).await;
+    let token = bootstrap_token(app.clone(), own, "write").await;
+
+    let item = shared::Item {
+        id: Uuid::new_v4(),
+        list_id: other,
+        title: "milk".into(),
+        completed: false,
+        position: "a0".into(),
+        updated_at: 1,
+    };
+    let add = shared::Mutation::ItemAdd(item.clone());
+    state.db.apply_mutation(&add, 1, "owner", 0).await.unwrap();
+
+    let id = item.id;
+    let attempts = [
+        shared::Mutation::ItemUpdateTitle {
+            id,
+            list_id: own,
+            title: "changed".into(),
+            updated_at: 2,
+        },
+        shared::Mutation::ItemSetComplete {
+            id,
+            list_id: own,
+            completed: true,
+            updated_at: 2,
+        },
+        shared::Mutation::ItemUpdatePosition {
+            id,
+            list_id: own,
+            position: "a1".into(),
+            updated_at: 2,
+        },
+        shared::Mutation::ItemDelete { id, list_id: own },
+    ];
+    let mut broadcasts = state.subscribe_mutations();
+    for mutation in attempts {
+        let kind = mutation.mutation_type();
+        let body = serde_json::json!({ "mutations": [mutation], "since": 0, "device_id": "d" });
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/sync")
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(serde_json::to_vec(&body).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{kind}");
+
+        let row = state.db.get_item(id).await.unwrap().expect(kind);
+        assert_eq!(
+            (row.title.as_str(), row.completed, row.position.as_str(), row.updated_at),
+            ("milk", false, "a0", 1),
+            "{kind}"
+        );
+    }
+    assert!(broadcasts.try_recv().is_err(), "a rejected change reaches no device");
+}

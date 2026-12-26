@@ -540,7 +540,17 @@ impl Database {
             .log_unified_mutation_tx(&mut tx, mutation, timestamp, device_id, sequence_number)
             .await?;
 
-        // Apply mutation to appropriate table
+        // `list_id` comes from the client, and is all that its token was checked against.
+        let item_is_in_another_list: bool =
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM items WHERE id = ? AND list_id != ?)")
+                .bind(mutation.target_id().to_string())
+                .bind(mutation.list_id().to_string())
+                .fetch_one(&mut *tx)
+                .await?;
+        if item_is_in_another_list {
+            return Err(anyhow::anyhow!("The item is not in list {}", mutation.list_id()));
+        }
+
         match mutation {
             Mutation::ListAdd(list) => {
                 sqlx::query(
