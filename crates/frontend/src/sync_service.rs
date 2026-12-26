@@ -1,7 +1,7 @@
 use crate::app_config::FrontendConfig;
 use crate::log_debug;
-use serde::{Deserialize, Serialize};
-use shared::{List, Mutation, SyncRequest, SyncResponse};
+use serde::Deserialize;
+use shared::{CreateListRequest, List, Mutation, SyncRequest, SyncResponse};
 use uuid::Uuid;
 use web_sys::console;
 
@@ -172,14 +172,6 @@ impl std::fmt::Display for SyncError {
     }
 }
 
-#[derive(Debug, Serialize)]
-struct CreateListPayload<'a> {
-    id: Uuid,
-    name: &'a str,
-    position: &'a str,
-    is_default: bool,
-}
-
 #[derive(Debug, Clone, Deserialize)]
 pub struct TokenResponse {
     pub token: String,
@@ -233,36 +225,22 @@ impl SyncService {
             .map_err(|e| SyncError::SerializationError(format!("JSON parse error: {:?}", e)))
     }
 
-    pub async fn register_list(&self, list: &List) -> Result<(), SyncError> {
+    /// Safe to repeat with the same token.
+    pub async fn register_list(&self, list: &List, token: &str) -> Result<(), SyncError> {
         let url = FrontendConfig::get().api_endpoint("lists");
-        let payload = CreateListPayload {
-            id: list.id,
-            name: &list.name,
-            position: &list.position,
+        let payload = CreateListRequest {
+            list_id: list.id,
+            name: list.name.clone(),
+            position: list.position.clone(),
             is_default: list.is_default,
+            token: token.to_string(),
+            device_id: Some(crate::device_id::get_or_create_device_id()),
         };
         let request = gloo_net::http::Request::post(&url)
             .json(&payload)
             .map_err(|e| SyncError::SerializationError(format!("JSON serialize error: {:?}", e)))?;
         ok_or_error(request.send().await, "Failed to register list").await?;
         Ok(())
-    }
-
-    pub async fn mint_bootstrap_token(&self, list_id: Uuid) -> Result<TokenResponse, SyncError> {
-        let url = format!("{}/api/lists/{}/tokens", FrontendConfig::get().api_url, list_id);
-        let payload = serde_json::json!({
-            "permission": "write",
-            "expires_at": null,
-            "device_id": crate::device_id::get_or_create_device_id()
-        });
-        let request = gloo_net::http::Request::post(&url)
-            .json(&payload)
-            .map_err(|e| SyncError::SerializationError(format!("JSON serialize error: {:?}", e)))?;
-        let response = ok_or_error(request.send().await, "Failed to mint bootstrap token").await?;
-        response
-            .json()
-            .await
-            .map_err(|e| SyncError::SerializationError(format!("JSON parse error: {:?}", e)))
     }
 
     pub async fn mint_share_token(

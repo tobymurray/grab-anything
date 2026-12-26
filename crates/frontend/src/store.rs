@@ -45,6 +45,8 @@ pub struct ItemStore {
     gap_detected: RwSignal<u64>,
     sync_in_flight: StoredValue<bool>,
     unclaimable_lists: StoredValue<HashSet<Uuid>>,
+    /// First tokens generated for this device's lists, until they are safely in IndexedDB.
+    claims: StoredValue<HashMap<Uuid, String>>,
     /// Lists whose token the server rejected; kept locally but no longer synced.
     revoked_lists: StoredValue<HashSet<Uuid>>,
     /// Highest `updated_at` this device has stamped, so stamps never go backwards.
@@ -211,6 +213,7 @@ impl ItemStore {
             gap_detected,
             sync_in_flight: StoredValue::new(false),
             unclaimable_lists: StoredValue::new(HashSet::new()),
+            claims: StoredValue::new(HashMap::new()),
             revoked_lists: StoredValue::new(HashSet::new()),
             last_stamp: StoredValue::new(0),
             newer_server_protocol: RwSignal::new(None),
@@ -350,6 +353,9 @@ impl ItemStore {
                             flat.push(t.token);
                         }
                         log_debug!("🔑 Seeded {} token(s) from IndexedDB", flat.len());
+                        for id in by_list.keys() {
+                            store.drop_claim(*id);
+                        }
                         store.tokens_by_list.set(by_list);
                         store.known_tokens.set(flat);
                         store.storage_ready.set_value(true);
@@ -711,6 +717,7 @@ impl ItemStore {
             c.remove(&list_id);
         });
         cursors_write(&self.cursors.get_value());
+        self.drop_claim(list_id);
         if self.current_list_id.get_untracked() == list_id {
             self.current_list_id.set(Uuid::nil());
         }
@@ -758,30 +765,54 @@ impl ItemStore {
         }
         let list = self.list_from_state_or_pending_add(list_id)?;
 
-        log_debug!("🪪 Registering list {} with the server and minting its token", list_id);
-        if let Err(_e) = self.sync.register_list(&list).await {
-            log_debug!("⚠️  Could not register list {}: {}", list_id, _e);
-            return None;
-        }
-        match self.sync.mint_bootstrap_token(list_id).await {
-            Ok(minted) => {
-                self.remember_token(list_id, minted.token.clone(), minted.permission);
-                Some(minted.token)
+        // Saved before the request: if the response is lost, the retry must present the same token.
+        let token = claim_read(list_id)
+            .or_else(|| self.claims.with_value(|c| c.get(&list_id).cloned()))
+            .unwrap_or_else(|| {
+                let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+                claim_write(list_id, &token);
+                token
+            });
+        // Kept in memory too, for a browser that refuses to store it.
+        self.claims.update_value(|c| {
+            c.insert(list_id, token.clone());
+        });
+
+        log_debug!("🪪 Registering list {} with the server", list_id);
+        match self.sync.register_list(&list, &token).await {
+            Ok(()) => {
+                // The claim stays until the token is seen in IndexedDB: that write may not finish.
+                self.remember_token(list_id, token.clone(), "write".to_string());
+                Some(token)
+            }
+            Err(SyncError::ListDeleted) => {
+                self.forget_list(list_id);
+                None
             }
             Err(e) => {
                 if list_already_claimed(&e) {
-                    log_debug!(
-                        "🔒 List {} already has tokens on the server; not ours to claim",
-                        list_id
-                    );
+                    log_debug!("🔒 List {} belongs to another device; not ours to claim", list_id);
                     self.unclaimable_lists.update_value(|u| {
                         u.insert(list_id);
                     });
+                } else if matches!(e, SyncError::TokenAuthenticationFailed { .. }) {
+                    self.revoked_lists.update_value(|r| {
+                        r.insert(list_id);
+                    });
                 } else {
-                    log_debug!("⚠️  Could not mint bootstrap token for {}: {}", list_id, e);
+                    log_debug!("⚠️  Could not register list {}: {}", list_id, e);
                 }
                 None
             }
+        }
+    }
+
+    fn drop_claim(&self, list_id: Uuid) {
+        self.claims.update_value(|c| {
+            c.remove(&list_id);
+        });
+        if let Some(storage) = local_storage() {
+            let _ = storage.remove_item(&claim_key(list_id));
         }
     }
 
@@ -940,9 +971,23 @@ impl ItemStore {
         let sync_interval = self.config.sync_interval_ms;
 
         leptos::task::spawn_local(async move {
+            let mut rounds_offline = 0;
             loop {
                 gloo_timers::future::TimeoutFuture::new(sync_interval).await;
-                store_copy.run_sync("periodic", SyncScope::PendingOnly);
+                // Without a socket nothing else brings in other people's edits. That is one request per
+                // list, so not every round: the server limits requests per address.
+                let scope = if store_copy.ws.connected_signal().get_untracked() {
+                    rounds_offline = 0;
+                    SyncScope::PendingOnly
+                } else {
+                    rounds_offline += 1;
+                    if rounds_offline % 4 == 1 {
+                        SyncScope::AllKnownLists
+                    } else {
+                        SyncScope::PendingOnly
+                    }
+                };
+                store_copy.run_sync("periodic", scope);
             }
         });
     }
@@ -1223,6 +1268,9 @@ impl ItemStore {
     }
 
     pub fn import_token(&self, list_id: Uuid, token: String, permission: String) {
+        self.revoked_lists.update_value(|r| {
+            r.remove(&list_id);
+        });
         self.remember_token(list_id, token.clone(), permission);
         self.run_sync("join", SyncScope::AllKnownLists);
     }
@@ -1343,7 +1391,7 @@ enum SyncScope {
 }
 
 fn list_already_claimed(e: &SyncError) -> bool {
-    matches!(e, SyncError::ClientError { status: 400, .. })
+    matches!(e, SyncError::ClientError { status: 409, .. })
 }
 
 fn reconnect_ws_when_tokens_change(known_tokens: RwSignal<Vec<String>>, ws: WebSocketService) {
@@ -1393,19 +1441,37 @@ async fn refresh_service_worker() {
 /// `v1` cursors can be higher than the list's numbering, which would hide edits.
 const CURSORS_KEY: &str = "sync_cursors:v2";
 
+fn local_storage() -> Option<web_sys::Storage> {
+    web_sys::window().and_then(|w| w.local_storage().ok().flatten())
+}
+
 fn cursors_read() -> HashMap<Uuid, i64> {
-    web_sys::window()
-        .and_then(|w| w.local_storage().ok().flatten())
+    local_storage()
         .and_then(|s| s.get_item(CURSORS_KEY).ok().flatten())
         .and_then(|json| serde_json::from_str(&json).ok())
         .unwrap_or_default()
 }
 
 fn cursors_write(cursors: &HashMap<Uuid, i64>) {
-    if let Some(storage) = web_sys::window().and_then(|w| w.local_storage().ok().flatten())
+    if let Some(storage) = local_storage()
         && let Ok(json) = serde_json::to_string(cursors)
     {
         let _ = storage.set_item(CURSORS_KEY, &json);
+    }
+}
+
+/// One key per list, so two tabs registering lists cannot erase each other's.
+fn claim_key(list_id: Uuid) -> String {
+    format!("list_claim:v1:{list_id}")
+}
+
+fn claim_read(list_id: Uuid) -> Option<String> {
+    local_storage()?.get_item(&claim_key(list_id)).ok().flatten()
+}
+
+fn claim_write(list_id: Uuid, token: &str) {
+    if let Some(storage) = local_storage() {
+        let _ = storage.set_item(&claim_key(list_id), token);
     }
 }
 

@@ -12,7 +12,7 @@ use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 use backend::{
     config::Config,
     db::Database,
-    rate_limit::{RateLimiter, RateLimits},
+    rate_limit::{ConnectionLimiter, RateLimiter, RateLimits},
     router::{RouterOptions, build_router, loggable_uri},
     state::AppState,
 };
@@ -105,6 +105,7 @@ async fn main() -> anyhow::Result<()> {
     let rate_limits = RateLimits {
         general: RateLimiter::per_minute(config.rate_limit_per_minute),
         unauthenticated: RateLimiter::per_minute(config.rate_limit_unauth_per_minute),
+        ws_connections: ConnectionLimiter::new(config.ws_max_connections_per_client),
         trust_proxy_headers: config.trust_proxy_headers,
     };
 

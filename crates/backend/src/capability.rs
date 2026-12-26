@@ -97,7 +97,7 @@ impl CapabilityToken {
 
 /// Hash a token using SHA-256
 /// This is what gets stored in the database
-fn hash_token(token: &str) -> String {
+pub(crate) fn hash_token(token: &str) -> String {
     use sha2::{Digest, Sha256};
     let mut hasher = Sha256::new();
     hasher.update(token.as_bytes());
@@ -208,38 +208,6 @@ pub async fn create_token(
     .context("Failed to create token")?;
 
     Ok(token)
-}
-
-/// Returns `None` when the list already has a token.
-pub async fn create_bootstrap_token_if_none(
-    pool: &SqlitePool,
-    list_id: Uuid,
-    permission: Permission,
-    expires_at: Option<i64>,
-    device_id: Option<String>,
-) -> Result<Option<CapabilityToken>> {
-    let token = CapabilityToken::generate();
-    let now = chrono::Utc::now().timestamp_millis();
-
-    let result = sqlx::query(
-        r#"
-        INSERT INTO share_tokens (token_hash, list_id, permission, created_at, expires_at, created_by_device_id)
-        SELECT ?, ?, ?, ?, ?, ?
-        WHERE NOT EXISTS (SELECT 1 FROM share_tokens WHERE list_id = ?)
-        "#,
-    )
-    .bind(&token.token_hash)
-    .bind(list_id.to_string())
-    .bind(permission.as_str())
-    .bind(now)
-    .bind(expires_at)
-    .bind(device_id)
-    .bind(list_id.to_string())
-    .execute(pool)
-    .await
-    .context("Failed to create bootstrap token")?;
-
-    Ok((result.rows_affected() > 0).then_some(token))
 }
 
 /// Revokes token `token_id` of `list_id`; `Ok(false)` if no such live token exists for that list.

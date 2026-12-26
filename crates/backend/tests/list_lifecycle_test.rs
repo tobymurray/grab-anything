@@ -28,8 +28,7 @@ async fn build_app() -> (Router, AppState) {
 }
 
 async fn create_list(app: &Router, id: Uuid) {
-    let body =
-        serde_json::json!({ "id": id, "name": "Groceries", "position": fractional::first_key(), "is_default": false });
+    let body = serde_json::json!({ "list_id": id, "name": "Groceries", "position": fractional::first_key(), "is_default": false, "token": Uuid::new_v4().simple().to_string() });
     let resp = app
         .clone()
         .oneshot(
@@ -236,7 +235,7 @@ async fn a_write_token_can_list_and_revoke_the_lists_other_tokens() {
     let (status, body) = request(&app, "GET", &format!("/api/lists/{list_id}/tokens"), &owner).await;
     assert_eq!(status, StatusCode::OK);
     let rows = body.as_array().unwrap();
-    assert_eq!(rows.len(), 2);
+    assert_eq!(rows.len(), 3, "the token it was created with, phone and friend: {body}");
     assert!(
         rows.iter()
             .all(|r| r.get("token").is_none() && r.get("token_hash").is_none()),
@@ -246,7 +245,7 @@ async fn a_write_token_can_list_and_revoke_the_lists_other_tokens() {
     assert_eq!(current.len(), 1);
     assert_eq!(current[0]["permission"], "write");
     assert_eq!(current[0]["created_by_device_id"], "phone");
-    let friend_row = rows.iter().find(|r| r["is_current"] == false).unwrap();
+    let friend_row = rows.iter().find(|r| r["permission"] == "read").unwrap();
     let friend_id = friend_row["id"].as_i64().unwrap();
 
     let (status, _) = request(

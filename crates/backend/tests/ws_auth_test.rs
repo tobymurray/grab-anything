@@ -293,3 +293,75 @@ async fn test_ws_rejects_mutation_for_unauthorized_list() {
     let in_db = state.db.get_list(list_b).await.unwrap();
     assert!(in_db.is_none(), "Unauthorized mutation must not be persisted in the DB");
 }
+
+/// Unlike `start_ws_server`, runs the middleware too.
+async fn start_full_server(state: AppState, max_connections: u32) -> String {
+    use backend::rate_limit::{ConnectionLimiter, RateLimits};
+    use backend::router::{RouterOptions, build_router};
+
+    let app = build_router(
+        state,
+        RouterOptions {
+            rate_limits: RateLimits {
+                ws_connections: ConnectionLimiter::new(max_connections),
+                ..RateLimits::disabled()
+            },
+            static_files_path: None,
+        },
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await
+        .unwrap();
+    });
+    format!("ws://127.0.0.1:{port}/api/ws")
+}
+
+#[tokio::test]
+async fn a_client_cannot_exceed_its_connection_cap_until_one_closes() {
+    let state = build_test_state().await;
+    let ws_url = start_full_server(state, 2).await;
+    let first = connect_and_auth(&ws_url, vec![]).await;
+    let _second = connect_and_auth(&ws_url, vec![]).await;
+
+    match tokio_tungstenite::connect_async(&ws_url).await {
+        Err(tokio_tungstenite::tungstenite::Error::Http(resp)) => {
+            assert_eq!(resp.status(), 429);
+            assert!(resp.headers().contains_key("retry-after"));
+        }
+        other => panic!("expected 429, got {other:?}"),
+    }
+
+    drop(first);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio_tungstenite::connect_async(&ws_url).await.is_err() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the closed connection's slot was never freed"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[tokio::test]
+async fn a_connection_that_stops_answering_pings_is_closed_and_others_are_kept() {
+    let mut state = build_test_state().await;
+    state.ws_idle_timeout = Duration::from_millis(600);
+    let clients = state.ws_client_count.clone();
+    let ws_url = start_full_server(state, 0).await;
+
+    // Reading is what makes tungstenite answer pings, so the first client never does.
+    let _silent = connect_and_auth(&ws_url, vec![]).await;
+    let (_tx, mut rx, _) = connect_and_auth(&ws_url, vec![]).await;
+    let ended = tokio::time::timeout(Duration::from_secs(2), async {
+        while let Some(Ok(_)) = rx.next().await {}
+    })
+    .await;
+    assert!(ended.is_err(), "a client that answers pings must stay connected");
+    assert_eq!(clients.load(std::sync::atomic::Ordering::Relaxed), 1);
+}

@@ -50,8 +50,7 @@ async fn versions_endpoint_reports_the_protocol_without_a_token() {
 async fn sync_echoes_the_protocol_and_rejects_a_newer_client() {
     let (app, state) = build_app().await;
     let list_id = Uuid::new_v4();
-    let body =
-        serde_json::json!({ "id": list_id, "name": "L", "position": fractional::first_key(), "is_default": false });
+    let body = serde_json::json!({ "list_id": list_id, "name": "L", "position": fractional::first_key(), "is_default": false, "token": Uuid::new_v4().simple().to_string() });
     let resp = app
         .clone()
         .oneshot(

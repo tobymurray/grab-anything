@@ -64,8 +64,7 @@ info:
     The server never returns 401.
 
     The only unauthenticated write is `POST /api/lists`, which bootstraps a new list.
-    The intended flow is: create the list, then mint its first token with
-    `POST /api/lists/{list_id}/tokens` (works only while the list has zero tokens).
+    The client generates the list's first write token and sends it with that request.
 
     Setting the server environment variable `BOOTSTRAP_AUTH=off` disables all token
     checks (the server logs a warning). It is intended only for bootstrapping an existing
@@ -184,7 +183,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/VersionsResponse'
               example:
-                protocol: 1
+                protocol: 2
                 server: "0.1.0"
 
   /api/items:
@@ -379,16 +378,16 @@ paths:
       description: |
         Creates a new list with a client-generated ID. **No capability token is required**;
         this is the only unauthenticated write in the API and is the bootstrap step for a
-        brand-new list. After creating a list, mint its first token with
-        `POST /api/lists/{list_id}/tokens`.
+        brand-new list. The client also generates the list's first `write` token; the server
+        stores both in one transaction, so a list never exists without a token.
 
-        Idempotent on `id`: if a list with the given ID already exists, the existing list
-        is returned unchanged. The server sets `created_at` and `updated_at`.
+        Idempotent: repeating the request with the same `id` and `token` returns the existing
+        list unchanged. If the ID is taken and `token` is not a valid token of that list, the
+        answer is 409 `LIST_TAKEN`. The server sets `created_at` and `updated_at`.
 
         `name` must be at most 1000 chars with no control characters and `position` must be
-        a valid order key (see `OrderKey`); either failing yields 400. If the ID carries a
-        deletion tombstone (the list was deleted earlier) the request is rejected with 400
-        `List <id> was deleted`; deleted lists cannot be resurrected.
+        a valid order key (see `OrderKey`); either failing yields 400. Deleted lists
+        cannot be resurrected: the list's own token gets 410, any other token 409.
 
         Creating the list applies and logs a `ListAdd` mutation, which becomes sequence
         number 1 of the new list, and broadcasts it as a `Mutated` frame
@@ -410,7 +409,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/DbList'
         '400':
-          description: "Invalid name or position, or the list ID has a deletion tombstone (`errcode: BAD_REQUEST`)"
+          description: "Invalid name, position or token (`errcode: BAD_REQUEST`)"
           content:
             application/json:
               schema:
@@ -420,10 +419,21 @@ paths:
                   value:
                     errcode: BAD_REQUEST
                     error: 'list position is not a valid order key: "2.0"'
-                tombstoned:
+                invalidToken:
                   value:
                     errcode: BAD_REQUEST
-                    error: "List 660e8400-e29b-41d4-a716-446655440000 was deleted"
+                    error: "token must be 22 to 64 characters"
+        '409':
+          description: "The list ID is in use and the token is not one of that list's (`errcode: LIST_TAKEN`)"
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+              example:
+                errcode: LIST_TAKEN
+                error: "This list id is already in use with a different token"
+        '410':
+          $ref: '#/components/responses/Gone'
         '500':
           $ref: '#/components/responses/DatabaseError'
 
@@ -516,7 +526,7 @@ paths:
                   mutations: []
                   since: null
                   device_id: "frontend-abc123"
-                  protocol: 1
+                  protocol: 2
               offlineSync:
                 summary: Offline sync (pending mutations plus the previous cursor)
                 value:
@@ -535,7 +545,7 @@ paths:
                         updated_at: 1703001601000
                   since: 41
                   device_id: "frontend-abc123"
-                  protocol: 1
+                  protocol: 2
       responses:
         '200':
           description: Sync successful
@@ -568,7 +578,7 @@ paths:
                     cursor: 44
                     snapshot: null
                     reset: false
-                    protocol: 1
+                    protocol: 2
                 nothingNew:
                   summary: Nothing after the cursor (cursor echoes since)
                   value:
@@ -576,7 +586,7 @@ paths:
                     cursor: 44
                     snapshot: null
                     reset: false
-                    protocol: 1
+                    protocol: 2
                 snapshot:
                   summary: Snapshot (since was null)
                   value:
@@ -598,7 +608,7 @@ paths:
                           position: "a1"
                           updated_at: 1703001700000
                     reset: false
-                    protocol: 1
+                    protocol: 2
                 reset:
                   summary: Cursor older than the compaction floor (client must replace local state)
                   value:
@@ -614,7 +624,7 @@ paths:
                         is_default: false
                       items: []
                     reset: true
-                    protocol: 1
+                    protocol: 2
         '400':
           description: |
             A mutation failed validation (text too long, control characters, invalid order
@@ -743,59 +753,6 @@ paths:
           $ref: '#/components/responses/Forbidden'
         '410':
           $ref: '#/components/responses/Gone'
-        '500':
-          $ref: '#/components/responses/DatabaseError'
-    post:
-      summary: Create a capability token (bootstrap)
-      description: |
-        Creates the **first** capability token for a list. No authentication is required,
-        but this works only while the list has zero tokens. Once any token exists the
-        endpoint returns 400 `Tokens already exist. Use authenticated endpoint with write
-        permission.` and you must use `/api/lists/{list_id}/tokens/authorized` instead.
-
-        Returns 404 if the list does not exist, and 400 `Invalid permission` if
-        `permission` is not `read` or `write`.
-      tags:
-        - tokens
-      security: []
-      parameters:
-        - name: list_id
-          in: path
-          required: true
-          schema:
-            type: string
-            format: uuid
-          description: List UUID
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              $ref: '#/components/schemas/CreateTokenRequest'
-      responses:
-        '200':
-          description: Token created successfully
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/CreateTokenResponse'
-        '400':
-          description: "Tokens already exist for this list, or the permission string is invalid (`errcode: BAD_REQUEST`)"
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ErrorBody'
-              examples:
-                tokensExist:
-                  value:
-                    errcode: BAD_REQUEST
-                    error: "Tokens already exist. Use authenticated endpoint with write permission."
-                invalidPermission:
-                  value:
-                    errcode: BAD_REQUEST
-                    error: "Invalid permission"
-        '404':
-          $ref: '#/components/responses/NotFound'
         '500':
           $ref: '#/components/responses/DatabaseError'
 
@@ -1142,12 +1099,13 @@ components:
       type: object
       description: Request to create a new list (unauthenticated bootstrap)
       required:
-        - id
+        - list_id
         - name
         - position
         - is_default
+        - token
       properties:
-        id:
+        list_id:
           type: string
           format: uuid
           description: Client-generated list ID (for idempotency)
@@ -1162,6 +1120,19 @@ components:
           type: boolean
           description: Whether this should be the default list
           default: false
+        token:
+          type: string
+          description: |
+            The list's first write token, generated by the client from a cryptographic random
+            source (at least 128 bits). Only its SHA-256 hash is stored.
+          minLength: 22
+          maxLength: 64
+          pattern: '^[A-Za-z0-9_-]+$'
+          example: 5f0c4b1e9d7a4c38a2b6e1f09c3d7a55
+        device_id:
+          type: string
+          nullable: true
+          description: Recorded as the token's `created_by_device_id`
 
     SyncRequest:
       type: object
@@ -1206,7 +1177,7 @@ components:
             32-bit). Optional; clients from before versioning omit it and are treated as
             `0`. A value **greater** than the server's version is rejected with 400
             `PROTOCOL_UNSUPPORTED`; a lower value is served normally.
-          example: 1
+          example: 2
 
     SyncResponse:
       type: object
@@ -1257,7 +1228,7 @@ components:
             The server's wire-protocol version (`shared::PROTOCOL_VERSION`, unsigned
             32-bit). A client that sees a value greater than its own is outdated and
             should update itself (see "Protocol versioning").
-          example: 1
+          example: 2
 
     Snapshot:
       type: object
@@ -1700,11 +1671,11 @@ components:
             The client's wire-protocol version (`shared::PROTOCOL_VERSION`, unsigned
             32-bit). Optional; clients from before versioning omit it and are treated as
             `0`. The server logs a mismatch but always replies `AuthAck`.
-          example: 1
+          example: 2
       example:
         type: Auth
         tokens: ["Zm9vYmFyYmF6cXV4MTIzNDU2"]
-        protocol: 1
+        protocol: 2
 
     WsAuthAck:
       type: object
@@ -1732,11 +1703,11 @@ components:
             The server's wire-protocol version (`shared::PROTOCOL_VERSION`, unsigned
             32-bit). A client that sees a value greater than its own is outdated and
             should update itself (see "Protocol versioning").
-          example: 1
+          example: 2
       example:
         type: AuthAck
         subscribed_lists: ["660e8400-e29b-41d4-a716-446655440000"]
-        protocol: 1
+        protocol: 2
 
     WsMutate:
       type: object
@@ -2004,7 +1975,7 @@ components:
           type: integer
           minimum: 0
           description: Wire-protocol version this server speaks (unsigned 32-bit).
-          example: 1
+          example: 2
         server:
           type: string
           description: |
@@ -2016,7 +1987,7 @@ components:
           nullable: true
           description: Commit SHA of a CI release build; null for other builds.
       example:
-        protocol: 1
+        protocol: 2
         server: "0.1.0"
 
     ErrorBody:
