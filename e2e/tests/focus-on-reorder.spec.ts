@@ -18,19 +18,19 @@ async function peer(...mutations: unknown[]) {
   const res = await fetch(backendUrl("sync"), {
     method: "POST",
     headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
-    body: JSON.stringify({ mutations, since: 0, device_id: "peer", protocol: 2 }),
+    body: JSON.stringify({ mutations, since: 0, device_id: "peer", protocol: 3 }),
   });
   expect(res.status).toBe(200);
 }
 
 const move = (title: string, position: string) => ({
-  ItemUpdatePosition: { id: ids[title], list_id: listId, position, updated_at: Date.now() },
+  ItemSet: { id: ids[title], list_id: listId, field: { Position: position }, updated_at: Date.now() },
 });
 const add = (title: string, position: string) => ({
   ItemAdd: { id: (ids[title] = uuidv4()), list_id: listId, title, completed: false, position, updated_at: Date.now() },
 });
 const tick = (title: string) => ({
-  ItemSetComplete: { id: ids[title], list_id: listId, completed: true, updated_at: Date.now() },
+  ItemSet: { id: ids[title], list_id: listId, field: { Completed: true }, updated_at: Date.now() },
 });
 const remove = (title: string) => ({ ItemDelete: { id: ids[title], list_id: listId } });
 

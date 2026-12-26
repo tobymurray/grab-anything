@@ -162,8 +162,8 @@ test.describe("Read-only share links", () => {
     const [milk] = (await (
       await fetch(backendUrl("items"), { headers: { Authorization: `Bearer ${owner}` } })
     ).json()) as Array<{ id: string }>;
-    const note = { id: milk.id, list_id: listId, notes: "Oat, two of them", updated_at: Date.now() + 1000 };
-    expect((await post("sync", owner, { mutations: [{ ItemUpdateNotes: note }], since: 0 })).status).toBe(200);
+    const note = { id: milk.id, list_id: listId, field: { Notes: "Oat, two of them" }, updated_at: Date.now() + 1000 };
+    expect((await post("sync", owner, { mutations: [{ ItemSet: note }], since: 0 })).status).toBe(200);
     await acceptLink(page, `/join#${await mint(listId, owner, "read")}`);
     await expect(item(page, "Milk")).toBeVisible({ timeout: 15_000 });
 
@@ -336,7 +336,7 @@ test.describe("Read-only share links", () => {
     await expect.poll(() => isStored(other, listId)).toBe(false);
 
     // The tab that still shows the list saves it again.
-    const rename = { ListUpdateName: { id: listId, name: "Renamed", updated_at: Date.now() + 1000 } };
+    const rename = { ListSet: { id: listId, field: { Name: "Renamed" }, updated_at: Date.now() + 1000 } };
     expect((await post("sync", owner, { mutations: [rename], since: 0 })).status).toBe(200);
     await expect(open.locator(".header h1")).toHaveText("Renamed", { timeout: 10_000 });
     await expect.poll(() => isStored(open, listId)).toBe(true);
