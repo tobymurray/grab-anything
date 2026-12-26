@@ -280,6 +280,9 @@ impl ItemStore {
         }
         if self.holds_read_only(mutation.list_id()) {
             log_debug!("⛔ Rejected {} on a read-only list", mutation.mutation_type());
+            // The list can become read-only while something typed is not saved yet.
+            self.failed_mutations
+                .update(|failed| failed.push((mutation, SyncError::ReadOnly)));
             return;
         }
 
@@ -685,13 +688,10 @@ impl ItemStore {
                         e,
                         e.is_retriable()
                     );
-                    if let SyncError::TokenAuthenticationFailed { permanent, .. } = e {
-                        self.reject_token(list_id, token.clone(), permanent).await;
-                        if self.best_token(list_id).is_some() {
-                            groups.insert(list_id, group);
-                            targets.push_front(list_id);
-                            continue;
-                        }
+                    if self.reject_token(list_id, &token, &e).await && self.best_token(list_id).is_some() {
+                        groups.insert(list_id, group);
+                        targets.push_front(list_id);
+                        continue;
                     }
                     if matches!(e, SyncError::ReadOnly) {
                         self.add_token(list_id, token, Permission::Read, None);
@@ -700,7 +700,8 @@ impl ItemStore {
                             self.full_round_owed.set_value(true);
                         }
                     }
-                    if e.is_retriable() {
+                    // The server may never recognise a token again, so that must not keep every list syncing.
+                    if e.is_retriable() && !matches!(e, SyncError::TokenNotRecognised { .. }) {
                         self.full_round_owed.set_value(true);
                     }
                     if !e.is_retriable() && !group.is_empty() {
@@ -880,21 +881,47 @@ impl ItemStore {
         self.db.with_value(|db| db.change_tokens(list_id, change));
     }
 
-    /// Stop using a token the server refused; the list's next best one takes over.
-    async fn reject_token(&self, list_id: Uuid, token: String, permanent: bool) {
+    /// Stop using a token if `error` shows that the server refused it; the list's next best one
+    /// takes over. Returns whether it was refused.
+    async fn reject_token(&self, list_id: Uuid, token: &str, error: &SyncError) -> bool {
+        let unrecognised = matches!(error, SyncError::TokenNotRecognised { .. });
+        if !unrecognised && !matches!(error, SyncError::TokenAuthenticationFailed { .. }) {
+            return false;
+        }
         let stored = self.stored_tokens(list_id).await;
         if !self.tokens.with_untracked(|t| t.contains_key(&list_id)) {
             // Forgotten in the meantime; what was read from storage must not bring it back.
-            return;
+            return false;
         }
-        let change = TokenChange::Reject(token);
-        self.update_tokens(list_id, |held| {
-            held.merge(stored);
-            held.apply(change.clone());
+        self.update_tokens(list_id, |held| held.merge(stored));
+        if unrecognised && !self.server_knows_another_token(list_id, token).await {
+            return false;
+        }
+        let change = TokenChange::Reject(token.to_string());
+        self.tokens.update(|t| {
+            if let Some(held) = t.get_mut(&list_id) {
+                held.apply(change.clone());
+            }
         });
-        if permanent {
-            self.db.with_value(|db| db.change_tokens(list_id, change));
+        self.db.with_value(|db| db.change_tokens(list_id, change));
+        true
+    }
+
+    /// Tells a token that is gone for good from a server running with the wrong database.
+    async fn server_knows_another_token(&self, list_id: Uuid, token: &str) -> bool {
+        let others: Vec<String> = self.tokens.with_untracked(|t| {
+            let usable = t.get(&list_id).into_iter().flat_map(ListTokens::usable);
+            usable.map(|t| t.token.clone()).filter(|t| t != token).collect()
+        });
+        for other in others {
+            if matches!(
+                self.sync.token_info(&other).await,
+                Ok(_) | Err(SyncError::TokenAuthenticationFailed { .. } | SyncError::ListDeleted)
+            ) {
+                return true;
+            }
         }
+        false
     }
 
     /// Includes tokens that other tabs added since this one loaded.
@@ -912,11 +939,13 @@ impl ItemStore {
         let mut error = "Could not obtain a token for this list".to_string();
         while let Some(token) = self.ensure_token(list_id).await {
             match request(&token).await {
-                Err(e @ SyncError::TokenAuthenticationFailed { permanent, .. }) => {
+                Err(e) => {
                     error = e.to_string();
-                    self.reject_token(list_id, token, permanent).await;
+                    if !self.reject_token(list_id, &token, &e).await {
+                        break;
+                    }
                 }
-                result => return result.map_err(|e| e.to_string()),
+                Ok(value) => return Ok(value),
             }
         }
         Err(error)

@@ -50,7 +50,7 @@ onboarding friction and no identity data on the server.
   above only vouch for the `list_id` a mutation names, not for where its item really lives.
 - Client: a list held with a read token is shown as "Read only", offers no edits, and
   `ItemStore` refuses to queue changes to it. The same goes for a list whose tokens have all
-  been refused. This is convenience, not enforcement.
+  been revoked or have expired. This is convenience, not enforcement.
 - Tests: `tests/auth_integration_test.rs`, `tests/ws_auth_test.rs`, `tests/read_only_test.rs`,
   `e2e/tests/read-only.spec.ts`.
 

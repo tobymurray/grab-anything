@@ -36,14 +36,12 @@ pub enum SyncError {
         missing_list_id: Option<Uuid>,
     },
 
-    /// Token authentication failure (revoked, expired, or invalid)
-    /// Sync will fail but local operations continue
-    TokenAuthenticationFailed {
-        message: String,
-        /// Revoked or expired, so never valid again. An unknown token may only mean that the
-        /// server is running with the wrong database.
-        permanent: bool,
-    },
+    /// The token was revoked or has expired, so it will never work again.
+    TokenAuthenticationFailed { message: String },
+
+    /// The token may still be good: the server may be running with the wrong database, or
+    /// something in front of it may have answered.
+    TokenNotRecognised { message: String },
 
     /// The token is valid but only grants read access, so the changes sent with it were refused.
     ReadOnly,
@@ -68,6 +66,7 @@ impl SyncError {
             SyncError::ForeignKeyViolation { .. } => false,
             // Token auth failures are NOT retriable - user needs new token
             SyncError::TokenAuthenticationFailed { .. } => false,
+            SyncError::TokenNotRecognised { .. } => true,
             SyncError::ReadOnly => false,
             SyncError::ListDeleted => false,
             SyncError::ServerOutdated => true,
@@ -88,11 +87,14 @@ impl SyncError {
             SyncError::ForeignKeyViolation { message, .. } => {
                 format!("Sync conflict: {}", message)
             }
-            SyncError::TokenAuthenticationFailed { message, .. } => {
+            SyncError::TokenAuthenticationFailed { message } => {
                 format!(
                     "Access to this list was removed ({}). Your copy stays on this device but no longer syncs; ask for a new share link.",
                     message
                 )
+            }
+            SyncError::TokenNotRecognised { message } => {
+                format!("The server did not accept this device's access: {message}")
             }
             SyncError::ReadOnly => {
                 "This list is shared with you as read only, so your changes to it were not saved.".to_string()
@@ -115,14 +117,11 @@ impl SyncError {
             return SyncError::ReadOnly;
         }
         if status == 403 {
-            return SyncError::TokenAuthenticationFailed {
-                message: if message.is_empty() {
-                    "Token revoked or expired".to_string()
-                } else {
-                    message
-                },
-                permanent: matches!(errcode.as_deref(), Some("TOKEN_REVOKED" | "TOKEN_EXPIRED")),
-            };
+            match errcode.as_deref() {
+                Some("TOKEN_REVOKED" | "TOKEN_EXPIRED") => return SyncError::TokenAuthenticationFailed { message },
+                Some("TOKEN_UNKNOWN") | None => return SyncError::TokenNotRecognised { message },
+                Some(_) => {}
+            }
         }
         let body = message;
 
@@ -296,6 +295,16 @@ impl SyncService {
             .map_err(|e| SyncError::SerializationError(format!("JSON parse error: {:?}", e)))
     }
 
+    pub async fn token_info(&self, token: &str) -> Result<TokenInfo, SyncError> {
+        let url = FrontendConfig::get().api_endpoint("tokens/info");
+        let request = gloo_net::http::Request::get(&url).header("Authorization", &format!("Bearer {token}"));
+        let response = ok_or_error(request.send().await, "Failed to look up token").await?;
+        response
+            .json()
+            .await
+            .map_err(|e| SyncError::SerializationError(format!("JSON parse error: {:?}", e)))
+    }
+
     /// Returns every token minted for the list, oldest last.
     pub async fn list_tokens(&self, list_id: Uuid, token: &str) -> Result<Vec<TokenSummary>, SyncError> {
         let url = format!("{}/api/lists/{}/tokens", FrontendConfig::get().api_url, list_id);
@@ -387,7 +396,6 @@ mod tests {
     fn test_token_auth_failed_not_retriable() {
         let err = SyncError::TokenAuthenticationFailed {
             message: "revoked".to_string(),
-            permanent: true,
         };
         assert!(!err.is_retriable());
     }
@@ -411,35 +419,22 @@ mod tests {
     // --- SyncError::from_http_error ---
 
     #[test]
-    fn test_from_http_error_403_is_token_auth_failed() {
-        let err = SyncError::from_http_error(403, "Token revoked".to_string());
-        assert!(
-            matches!(err, SyncError::TokenAuthenticationFailed { .. }),
-            "403 should produce TokenAuthenticationFailed"
-        );
-    }
-
-    #[test]
-    fn test_from_http_error_separates_read_only_from_revoked() {
+    fn test_from_http_error_tells_refusals_apart() {
         let body = |errcode: &str| format!(r#"{{"errcode":"{errcode}","error":"no"}}"#);
         let read_only = SyncError::from_http_error(403, body("INSUFFICIENT_PERMISSION"));
         assert!(matches!(read_only, SyncError::ReadOnly));
         assert!(!read_only.is_retriable());
-        for errcode in ["TOKEN_REVOKED", "TOKEN_EXPIRED", "TOKEN_UNKNOWN"] {
+        for errcode in ["TOKEN_REVOKED", "TOKEN_EXPIRED"] {
             let err = SyncError::from_http_error(403, body(errcode));
             assert!(matches!(err, SyncError::TokenAuthenticationFailed { .. }), "{errcode}");
         }
-    }
-
-    #[test]
-    fn test_from_http_error_403_empty_body_uses_default_message() {
-        let err = SyncError::from_http_error(403, "".to_string());
-        match err {
-            SyncError::TokenAuthenticationFailed { message, .. } => {
-                assert_eq!(message, "Token revoked or expired");
-            }
-            _ => panic!("expected TokenAuthenticationFailed"),
+        for body in [body("TOKEN_UNKNOWN"), String::new(), "<h1>Forbidden</h1>".to_string()] {
+            let err = SyncError::from_http_error(403, body.clone());
+            assert!(matches!(err, SyncError::TokenNotRecognised { .. }), "{body}");
+            assert!(err.is_retriable(), "{body}");
         }
+        let forbidden = SyncError::from_http_error(403, body("FORBIDDEN"));
+        assert!(matches!(forbidden, SyncError::ClientError { retriable: false, .. }));
     }
 
     #[test]
@@ -603,7 +598,7 @@ mod tests {
 
         let revoked = SyncError::from_http_error(403, r#"{"errcode":"TOKEN_REVOKED","error":"revoked"}"#.into());
         match revoked {
-            SyncError::TokenAuthenticationFailed { message, .. } => assert_eq!(message, "revoked"),
+            SyncError::TokenAuthenticationFailed { message } => assert_eq!(message, "revoked"),
             other => panic!("unexpected {other:?}"),
         }
 
@@ -612,8 +607,5 @@ mod tests {
             SyncError::ClientError { message, .. } => assert_eq!(message, "nope"),
             other => panic!("unexpected {other:?}"),
         }
-
-        let plain = SyncError::from_http_error(403, "plain text".into());
-        assert!(matches!(plain, SyncError::TokenAuthenticationFailed { .. }));
     }
 }

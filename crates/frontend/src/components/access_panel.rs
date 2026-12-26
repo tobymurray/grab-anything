@@ -70,7 +70,7 @@ pub fn AccessPanel(store: ItemStore, list_id: Signal<Uuid>, announce: WriteSigna
         <section class="access-panel" aria-label="Who has access">
             <h2 class="access-panel-title">"Who has access"</h2>
             <p class="access-panel-help">
-                "Anyone holding one of these tokens can open this list. Revoking one stops that device or link immediately; the holder keeps a read-only copy."
+                "Anyone holding one of these tokens can open this list. Revoking one stops that device or link immediately; the holder keeps a read-only copy, or uses another link they accepted for this list."
             </p>
             <form class="access-share-form" on:submit=move |ev: web_sys::SubmitEvent| { ev.prevent_default(); create_link(()); }>
                 <label class="access-field">

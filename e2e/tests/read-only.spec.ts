@@ -477,6 +477,49 @@ test.describe("Several links for one list", () => {
     await expect(explanation).toBeHidden();
   });
 
+  test("a text still being typed when the write link expires is reported, not dropped silently", async ({ page }) => {
+    const { listId, owner } = await serverList();
+    const expiresAt = Date.now() + 12_000;
+    await acceptAll(page, [await mint(listId, owner, "read"), await mint(listId, owner, "write", expiresAt)]);
+    await item(page, "Milk").click();
+    const notes = page.locator("textarea.edit-notes");
+    await notes.fill("Oat, two of them");
+    await expect(page.locator(readOnlyBadge)).toBeVisible({ timeout: 25_000 });
+    await expect(page.locator(".error-banner")).not.toHaveClass(/visible/);
+
+    await notes.blur();
+    await expect(page.locator(".error-banner")).toContainText("read only");
+    await expect(notes).toHaveValue("");
+  });
+
+  test("a token the server has lost gives way to one it knows", async ({ page }) => {
+    const { listId, owner } = await serverList();
+    await acceptAll(page, [await mint(listId, owner, "read")]);
+    await page.evaluate(
+      (id) =>
+        new Promise<void>((resolve, reject) => {
+          const open = indexedDB.open("database");
+          open.onerror = () => reject(open.error);
+          open.onsuccess = () => {
+            const tx = open.result.transaction("tokens", "readwrite");
+            const get = tx.objectStore("tokens").get(id);
+            get.onsuccess = () => {
+              get.result.tokens.push({ token: "0".repeat(32), permission: "Write", expires_at: null, rejected: false });
+              tx.objectStore("tokens").put(get.result);
+            };
+            tx.oncomplete = () => (open.result.close(), resolve());
+            tx.onerror = () => reject(tx.error);
+          };
+        }),
+      listId
+    );
+    await page.reload();
+    await expect(page.locator(readOnlyBadge)).toBeVisible({ timeout: 15_000 });
+    await apiAddItem(owner, "Live");
+    await expect(item(page, "Live")).toBeVisible({ timeout: 15_000 });
+    await expect(page.locator(".access-lost")).toBeHidden();
+  });
+
   test("links accepted in two tabs are both kept", async ({ context }) => {
     const { listId, owner } = await serverList();
     const [first, second] = [await context.newPage(), await context.newPage()];
@@ -503,4 +546,42 @@ test.describe("Several links for one list", () => {
     await apiAddItem(owner, "After expiry");
     for (const tab of [first, second]) await expect(item(tab, "After expiry")).toBeVisible({ timeout: 15_000 });
   });
+});
+
+test("a server briefly running with the wrong database costs no access and no edits", async ({
+  page,
+  backendControl,
+}, testInfo) => {
+  const listId = await navigateToList(page, `Mine-${Date.now()}`);
+  await addItem(page, "Milk");
+  await expect.poll(() => pendingCount(page), { timeout: 15_000 }).toBe(0);
+  const token = (await getTokenForList(page, listId))!;
+
+  const unknown = page.waitForResponse((r) => r.url().endsWith("/api/sync") && r.status() === 403, {
+    timeout: 45_000,
+  });
+  await backendControl.stop();
+  await backendControl.start(testInfo.outputPath("other.db"));
+  expect(((await (await unknown).json()) as { errcode: string }).errcode).toBe("TOKEN_UNKNOWN");
+
+  // An access the server may never recognise again must not be asked about all the time.
+  await expect(page.locator('[data-ws-state="connected"], [data-ws-state="authenticated"]')).toBeVisible();
+  await page.waitForTimeout(2_000);
+  let syncs = 0;
+  page.on("request", (r) => {
+    if (r.url().endsWith("/api/sync")) syncs++;
+  });
+  await page.waitForTimeout(11_000);
+  expect(syncs).toBe(0);
+
+  await expectWritable(page);
+  await expect(page.locator(".access-lost")).toBeHidden();
+  await addItem(page, "Bread");
+  await expect.poll(() => syncs, { timeout: 15_000 }).toBeGreaterThan(0);
+
+  await backendControl.stop();
+  await backendControl.start();
+  await expect.poll(() => serverTitles(token).catch(() => []), { timeout: 45_000 }).toContain("Bread");
+  await expect(page.locator(".error-banner")).not.toHaveClass(/visible/);
+  await expectWritable(page);
 });

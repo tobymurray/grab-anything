@@ -289,7 +289,9 @@ visible whatever the filter, so a remote tick cannot remove an editor in use.
   with their list, so a device that was offline during a deletion learns "gone" rather
   than "forbidden" and drops the list (`ItemStore::forget_list`); a refused token
   makes the client use the list's next best one, and when none is left the client keeps
-  the local copy, read-only, and stops syncing it
+  the local copy, read-only, and stops syncing it. `TOKEN_UNKNOWN` is not a refusal unless the
+  server knows another of the list's tokens: it may be running with the wrong database, so the
+  list stays editable, its edits stay queued, and full sync rounds try again
 - Enforced on: `GET/POST /api/items`, `POST/DELETE /api/items/{id}`, `GET /api/lists`,
   `POST /api/sync` (writes additionally call `require_write`). `POST /api/sync` compares
   every mutation's `list_id()` against the token's list; a read token may call it to pull,
