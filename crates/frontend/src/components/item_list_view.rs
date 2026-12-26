@@ -37,6 +37,65 @@ fn visible_sorted_items(items: &[Item], list_id: Uuid, mode: Mode, open: &HashSe
     visible
 }
 
+/// `wanted` rearranged so that every row already in `current` keeps its index as far as
+/// possible: a new row takes the place of one that is gone, or goes last. Leptos's keyed `<For>`
+/// then only adds and removes rows. It never moves one, which would take the focus out of it.
+fn keep_rows_in_place(current: &[Item], wanted: &[Item]) -> Vec<Item> {
+    let mut new = wanted.iter().filter(|w| !current.iter().any(|c| c.id == w.id));
+    let mut rows: Vec<Item> = current
+        .iter()
+        .filter_map(|c| wanted.iter().find(|w| w.id == c.id).or_else(|| new.next()))
+        .cloned()
+        .collect();
+    rows.extend(new.cloned());
+    rows
+}
+
+/// Put the rows of `list` in the order of `ids` without moving the one that has the focus,
+/// since a browser takes the focus from any element that is moved. The others go around it.
+fn arrange_rows(list: &web_sys::Element, ids: &[Uuid]) {
+    let row = |id: &Uuid| {
+        list.query_selector(&format!(":scope > [data-id='{id}']"))
+            .ok()
+            .flatten()
+    };
+    let query = |selector: &str| list.query_selector(selector).ok().flatten();
+    let focused = query(":scope > :focus-within");
+    // Mid-drag, this row is where SortableJS put it.
+    let dragged = query(":scope > .sortable-ghost");
+    let after = |row: &web_sys::Element| {
+        let mut next = row.next_element_sibling();
+        if next.is_some() && next == dragged {
+            next = next.and_then(|n| n.next_element_sibling());
+        }
+        next
+    };
+
+    let mut next = list.first_element_child();
+    if next.is_some() && next == dragged {
+        next = next.and_then(|n| n.next_element_sibling());
+    }
+    for row in ids.iter().filter_map(row).filter(|row| Some(row) != dragged.as_ref()) {
+        if Some(&row) == focused.as_ref() {
+            while let Some(early) = next.filter(|n| *n != row) {
+                next = after(&early);
+                let _ = list.insert_before(&early, row.next_sibling().as_ref());
+            }
+            next = after(&row);
+        } else if next.as_ref() == Some(&row) {
+            next = after(&row);
+        } else {
+            let _ = list.insert_before(&row, next.as_deref());
+        }
+    }
+}
+
+/// How far down the screen the field being edited in an expanded item is.
+fn edited_field_top(list: &web_sys::Element) -> Option<f64> {
+    let field = list.query_selector(".details :focus").ok().flatten()?;
+    Some(field.get_bounding_client_rect().top())
+}
+
 fn step_index(len: usize, idx: usize, direction: MoveDirection) -> Option<usize> {
     match direction {
         MoveDirection::Up => idx.checked_sub(1),
@@ -63,6 +122,10 @@ fn refocus_move_button(item_id: Uuid, direction: MoveDirection) {
                 && let Some(html) = el.dyn_ref::<web_sys::HtmlElement>()
             {
                 let _ = html.focus();
+                // Focusing a button that still has the focus does not scroll to it.
+                let nearest = web_sys::ScrollIntoViewOptions::new();
+                nearest.set_block(web_sys::ScrollLogicalPosition::Nearest);
+                html.scroll_into_view_with_scroll_into_view_options(&nearest);
                 return;
             }
         }
@@ -141,12 +204,6 @@ pub fn ItemListView(store: ItemStore) -> impl IntoView {
         }
     };
 
-    // Filtered items for the current list
-    let filtered_items = move || {
-        let items = store.items().get();
-        open.with(|open| visible_sorted_items(&items, list_id(), mode.get(), open))
-    };
-
     let has_items = move || {
         let current_list_id = list_id();
         store
@@ -160,6 +217,45 @@ pub fn ItemListView(store: ItemStore) -> impl IntoView {
             .into_iter()
             .map(|i| i.id)
             .collect::<Vec<Uuid>>()
+    });
+
+    // What `<For>` renders. Its order is not the list's: `arrange_rows` sees to that.
+    let rows = RwSignal::new(Vec::<Item>::new());
+    let latest_change = StoredValue::new(0_u32);
+    // Where the edited field was before the changes that are not arranged yet.
+    let field_top = StoredValue::new(None::<f64>);
+    Effect::new(move || {
+        let ids = visible_ids.get();
+        let Some(list) = todo_list_ref.get() else {
+            return;
+        };
+        if field_top.get_value().is_none() {
+            field_top.set_value(edited_field_top(&list));
+        }
+        latest_change.update_value(|n| *n = n.wrapping_add(1));
+        let this_change = latest_change.get_value();
+        let items = store.items().get_untracked();
+        let wanted: Vec<Item> = ids
+            .iter()
+            .filter_map(|id| items.iter().find(|i| i.id == *id).cloned())
+            .collect();
+        rows.update(|rows| *rows = keep_rows_in_place(rows, &wanted));
+        leptos::task::spawn_local(async move {
+            // Until `<For>` has rendered, but before the browser paints.
+            leptos::task::tick().await;
+            // Overtaken by a later change, or the view is gone.
+            if latest_change.try_get_value() != Some(this_change) {
+                return;
+            }
+            arrange_rows(&list, &ids);
+            let before = field_top.get_value();
+            field_top.set_value(None);
+            if let (Some(before), Some(now)) = (before, edited_field_top(&list))
+                && before != now
+            {
+                window().scroll_by_with_x_and_y(0.0, now - before);
+            }
+        });
     });
 
     let list_name = move || {
@@ -269,25 +365,27 @@ pub fn ItemListView(store: ItemStore) -> impl IntoView {
             let list_id_for_drag = list_id;
             let mode_for_drag = mode;
             let on_end = Closure::<dyn Fn(JsValue)>::new(move |evt: JsValue| {
-                let old_index = js_sys::Reflect::get(&evt, &"oldIndex".into())
+                // By id: `oldIndex` is out of date if someone else changed the list mid-drag.
+                let dragged = js_sys::Reflect::get(&evt, &"item".into())
                     .ok()
-                    .and_then(|v| v.as_f64())
-                    .map(|f| f as usize);
+                    .and_then(|v| v.dyn_into::<web_sys::Element>().ok())
+                    .and_then(|row| Uuid::parse_str(&row.get_attribute("data-id")?).ok());
 
                 let new_index = js_sys::Reflect::get(&evt, &"newIndex".into())
                     .ok()
                     .and_then(|v| v.as_f64())
                     .map(|f| f as usize);
 
-                if let (Some(old_idx), Some(new_idx)) = (old_index, new_index)
-                    && old_idx != new_idx
-                {
+                if let (Some(dragged), Some(new_idx)) = (dragged, new_index) {
                     let items = store_clone.items().get();
                     let list_items = open.with_untracked(|open| {
                         visible_sorted_items(&items, list_id_for_drag(), mode_for_drag.get(), open)
                     });
 
-                    if let Some((item_id, new_position)) = calculate_reorder_position(&list_items, old_idx, new_idx) {
+                    if let Some(old_idx) = list_items.iter().position(|i| i.id == dragged)
+                        && old_idx != new_idx
+                        && let Some((item_id, new_position)) = calculate_reorder_position(&list_items, old_idx, new_idx)
+                    {
                         store_clone.update_position(item_id, new_position);
                     }
                 }
@@ -443,7 +541,7 @@ pub fn ItemListView(store: ItemStore) -> impl IntoView {
                 <section class="main" class:hidden=move || items_signal.get().is_empty()>
                     <ul class="todo-list" node_ref=todo_list_ref>
                         <For
-                            each=filtered_items
+                            each=move || rows.get()
                             key=|item| item.id
                             children=move |item| view! {
                                 <ItemView
@@ -499,5 +597,40 @@ pub fn ItemListView(store: ItemStore) -> impl IntoView {
                 </footer>
             </section>
         </main>
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn items(names: &str) -> Vec<Item> {
+        names
+            .chars()
+            .map(|c| Item {
+                id: Uuid::from_u128(c as u128),
+                ..Item::new(Uuid::nil(), c.to_string(), "a0".to_string())
+            })
+            .collect()
+    }
+
+    fn kept(current: &str, wanted: &str) -> String {
+        keep_rows_in_place(&items(current), &items(wanted))
+            .iter()
+            .map(|i| i.title.as_str())
+            .collect()
+    }
+
+    #[test]
+    fn rows_that_stay_are_never_reordered() {
+        assert_eq!(kept("", "abc"), "abc");
+        assert_eq!(kept("abc", "cab"), "abc", "moves");
+        assert_eq!(kept("abc", "xabc"), "abcx", "an add");
+        assert_eq!(kept("abc", "ca"), "ac", "a delete");
+        assert_eq!(kept("abc", "cxb"), "xbc", "an add takes the place of a delete");
+        assert_eq!(kept("abc", "xyzc"), "xycz", "more adds than deletes");
+        assert_eq!(kept("abcd", "dx"), "xd", "more deletes than adds");
+        assert_eq!(kept("abc", "xyz"), "xyz", "another list");
+        assert_eq!(kept("abc", ""), "");
     }
 }
