@@ -369,7 +369,7 @@ Drag-and-drop uses **SortableJS 1.15.7**, vendored at `public/vendor/Sortable.mi
 
 **Never let a row that has the focus move in the DOM**: the browser would drop the focus, and with it
 whatever is typed next. So the `rows` given to the item list's `<For>` keep their old order
-(`keep_rows_in_place`; the `<For>` only adds and removes), and `arrange_rows` then puts the DOM in the
+(`keep_rows_in_place`), and `arrange_rows` then puts the DOM in the
 list's order by moving the other rows around the focused one. Refocusing after a move is not
 enough: it saves the draft in Chromium and breaks an IME composition.
 

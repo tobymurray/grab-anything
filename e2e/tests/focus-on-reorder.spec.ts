@@ -113,7 +113,6 @@ for (const { what, mutations, order } of changes) {
   });
 }
 
-// A catch-up after a reconnect applies everything in one update, not one change at a time.
 test("typing goes on when changes made while offline arrive together", async ({ page }) => {
   const notes = await openNotes(page, "Cheese");
   await page.keyboard.type("before");
@@ -234,7 +233,6 @@ for (const control of ["button.summary", "input.toggle"]) {
     await peer(move("Dill", "Zy"));
     await expectOrder(page, ["Dill", "Cheese", "Apples", "Bread"]);
     await expect(target).toBeFocused();
-    // The document order is the order on screen.
     await page.keyboard.press("Shift+Tab");
     await expect(row(page, control === "input.toggle" ? "Dill" : "Cheese").locator(
       control === "input.toggle" ? "button.summary" : "input.toggle"
@@ -351,7 +349,7 @@ for (const { what, mutation, shown } of duringDrag) {
     const pointer = await holdDillOverBread(page);
     await peer(mutation());
     await expect(page.locator("li.item:not(.sortable-ghost) .summary-text")).toHaveText(shown, { timeout: 10_000 });
-    // Other rows are under the pointer now. Let SortableJS respond to that before looking.
+    // SortableJS only responds to the rows now under the pointer when the pointer moves.
     for (const nudge of [1, 0]) {
       await page.waitForTimeout(300);
       await page.mouse.move(pointer.x, pointer.y + nudge);

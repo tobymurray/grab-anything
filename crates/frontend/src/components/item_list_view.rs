@@ -37,9 +37,8 @@ fn visible_sorted_items(items: &[Item], list_id: Uuid, mode: Mode, open: &HashSe
     visible
 }
 
-/// `wanted` rearranged so that every row already in `current` keeps its index as far as
-/// possible: a new row takes the place of one that is gone, or goes last. Leptos's keyed `<For>`
-/// then only adds and removes rows. It never moves one, which would take the focus out of it.
+/// `wanted` with the rows already in `current` left in their old order, because a row that
+/// Leptos's keyed `<For>` moves loses the focus.
 fn keep_rows_in_place(current: &[Item], wanted: &[Item]) -> Vec<Item> {
     let mut new = wanted.iter().filter(|w| !current.iter().any(|c| c.id == w.id));
     let mut rows: Vec<Item> = current
@@ -51,15 +50,15 @@ fn keep_rows_in_place(current: &[Item], wanted: &[Item]) -> Vec<Item> {
     rows
 }
 
-/// The part of `list` matching `selector` that holds the focus. `:focus` would not do: Chromium
-/// matches it only while the page has the focus, but restores the focused element afterwards.
+/// The part of `list` matching `selector` that holds the focus, found without `:focus` because
+/// Chromium matches that only while the page itself has the focus.
 fn focused_within(list: &web_sys::Element, selector: &str) -> Option<web_sys::Element> {
     let found = document().active_element()?.closest(selector).ok().flatten()?;
     list.contains(Some(&found)).then_some(found)
 }
 
-/// Put the rows of `list` in the order of `ids` without moving the one that has the focus,
-/// since a browser takes the focus from any element that is moved. The others go around it.
+/// Put the rows of `list` in the order of `ids` by moving the others around the focused one,
+/// since a browser takes the focus from any element that is moved.
 fn arrange_rows(list: &web_sys::Element, ids: &[Uuid]) {
     let row = |id: &Uuid| {
         list.query_selector(&format!(":scope > [data-id='{id}']"))
@@ -96,7 +95,6 @@ fn arrange_rows(list: &web_sys::Element, ids: &[Uuid]) {
     }
 }
 
-/// How far down the screen the field being edited in an expanded item is.
 fn edited_field_top(list: &web_sys::Element) -> Option<f64> {
     focused_within(list, ".details")?;
     Some(document().active_element()?.get_bounding_client_rect().top())
@@ -230,7 +228,7 @@ pub fn ItemListView(store: ItemStore) -> impl IntoView {
             .collect::<Vec<Uuid>>()
     });
 
-    // What `<For>` renders. Its order is not the list's: `arrange_rows` sees to that.
+    // Not in the list's order, which `arrange_rows` gives the DOM.
     let rows = RwSignal::new(Vec::<Item>::new());
     let latest_change = StoredValue::new(0_u32);
     // Where the edited field was before the changes that are not arranged yet, if on screen:
