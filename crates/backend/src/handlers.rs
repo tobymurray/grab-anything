@@ -394,7 +394,9 @@ pub async fn sync_mutations(
     }
 
     let floor = state.db.compaction_floor(token.list_id).await?;
-    let resumable = req.since.filter(|since| *since >= floor);
+    let head = state.db.list_cursor(token.list_id).await?;
+    // Only a database that went back in time leaves a cursor past the head.
+    let resumable = req.since.filter(|since| (floor..=head).contains(since));
     let response = match resumable {
         Some(since) => {
             let rows = state.db.mutations_after(token.list_id, since).await?;

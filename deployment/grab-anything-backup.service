@@ -1,0 +1,17 @@
+[Unit]
+Description=Back up the Grab Anything database
+
+[Service]
+Type=oneshot
+User=grab-anything
+Group=grab-anything
+UMask=0007
+ExecStart=/usr/local/bin/grab-anything-backup
+
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateNetwork=yes
+ReadWritePaths=/srv/grab-anything/data
