@@ -263,12 +263,14 @@ impl ItemStore {
                         items.len(),
                         queue.len()
                     );
+                    let with_access = store.tokens.with_untracked(|t| t.keys().copied().collect());
                     store.feed(|core| {
                         core.restore(Stored {
                             lists,
                             items,
                             queue,
                             cursors: lower_cursors(&cursors_before, &cursors_read()),
+                            with_access,
                         })
                     });
                     store.pick_current_list();
@@ -1077,9 +1079,10 @@ impl ItemStore {
     }
 }
 
+/// A sync of a list that the same request deleted is answered with a 404.
 fn refusal(e: &SyncError) -> Refusal {
     match e {
-        SyncError::ListDeleted => Refusal::ListDeleted,
+        SyncError::ListDeleted | SyncError::ClientError { status: 404, .. } => Refusal::ListDeleted,
         SyncError::ReadOnly => Refusal::ReadOnly,
         SyncError::TokenNotRecognised { .. } => Refusal::NotRecognised,
         e if e.is_retriable() => Refusal::Retry,

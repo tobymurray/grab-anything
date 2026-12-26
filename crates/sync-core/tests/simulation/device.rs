@@ -145,6 +145,7 @@ impl Device {
             items: disk.items.values().cloned().collect(),
             queue,
             cursors: lower_cursors(cursors, &disk.cursors),
+            with_access: self.tokens.keys().copied().collect(),
         }
     }
 

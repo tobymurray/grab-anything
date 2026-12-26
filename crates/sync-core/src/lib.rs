@@ -21,6 +21,8 @@ pub struct Stored {
     pub queue: Vec<Mutation>,
     /// See [`lower_cursors`].
     pub cursors: Cursors,
+    /// The lists it holds a token for.
+    pub with_access: BTreeSet<Uuid>,
 }
 
 /// The cursors that hold for rows read in between: another tab may be saving meanwhile, which can
@@ -134,11 +136,24 @@ impl SyncCore {
         for m in self.queue.clone() {
             self.apply(&m, &mut touched);
         }
+        self.drop_leftovers(&stored.with_access, &mut touched);
         Effects {
             lists_changed: true,
             items_changed: true,
             ..self.effects(touched)
         }
+    }
+
+    /// Drop what a closed tab left behind of a list this device has lost since. A list it can still
+    /// reach may only be missing because saving it was interrupted.
+    fn drop_leftovers(&mut self, with_access: &BTreeSet<Uuid>, touched: &mut Touched) {
+        let deletions = self.queue.iter().filter(|m| matches!(m, Mutation::ListDelete(_)));
+        let mut known = with_access.clone();
+        known.extend(self.lists.iter().map(|l| l.id));
+        known.extend(deletions.map(Mutation::list_id));
+        self.queue.retain(|m| known.contains(&m.list_id()));
+        let lost = self.items.extract_if(.., |i| !known.contains(&i.list_id));
+        touched.extend(lost.map(|i| (i.list_id, i.id)));
     }
 
     /// The `updated_at` for a new change to the item or list `id`: newer than its current one and
@@ -199,6 +214,9 @@ impl SyncCore {
     /// A change the server announced over the WebSocket, as number `seq` of its list.
     pub fn announced(&mut self, mutation: &Mutation, seq: i64) -> Effects {
         let list_id = mutation.list_id();
+        if matches!(mutation, Mutation::ListDelete(_)) {
+            return self.forget_list(list_id);
+        }
         let cursor = self.cursors.get(&list_id).copied();
         if cursor.is_some_and(|c| seq == c + 1) {
             self.cursors.insert(list_id, seq);
@@ -235,13 +253,22 @@ impl SyncCore {
         self.round_running.then_some(targets)
     }
 
-    /// What to register with the server for a list this device has no token for.
+    /// What to register with the server for a list this device has no token for. A deleted list
+    /// has to be there to be deleted: an earlier registration may have got through unanswered.
     pub fn list_to_register(&self, list_id: Uuid) -> Option<List> {
-        let queued_add = self.queue.iter().find_map(|m| match m {
-            Mutation::ListAdd(l) if l.id == list_id => Some(l),
+        let queued = self.queue.iter().find_map(|m| match m {
+            Mutation::ListAdd(l) if l.id == list_id => Some(l.clone()),
+            Mutation::ListDelete(id) if *id == list_id => Some(List {
+                id: list_id,
+                name: String::new(),
+                created_at: 0,
+                updated_at: 0,
+                position: shared::fractional::first_key(),
+                is_default: false,
+            }),
             _ => None,
         });
-        self.lists.iter().find(|l| l.id == list_id).or(queued_add).cloned()
+        self.lists.iter().find(|l| l.id == list_id).cloned().or(queued)
     }
 
     pub fn end_round(&mut self) {
@@ -277,6 +304,7 @@ impl SyncCore {
     pub fn answered(&mut self, request: Request, answer: Result<SyncResponse, Refusal>, read_only: bool) -> Effects {
         let Request { list_id, mutations, .. } = request;
         match answer {
+            Ok(response) if response.mutations.contains(&Mutation::ListDelete(list_id)) => self.forget_list(list_id),
             Ok(response) => {
                 self.queue.retain(|m| !mutations.contains(m));
                 let mut touched = Touched::new();
@@ -421,6 +449,7 @@ mod tests {
         let mut core = SyncCore::default();
         let _ = core.restore(Stored {
             items: vec![item.clone()],
+            with_access: BTreeSet::from([item.list_id]),
             ..Stored::default()
         });
         core
@@ -511,6 +540,24 @@ mod tests {
         };
         let _ = core.announced(&Mutation::ItemAdd(elsewhere), 1);
         assert_eq!(core.items().len(), 1, "the id only counts in its own list");
+    }
+
+    #[test]
+    fn an_answer_that_ends_with_the_lists_deletion_ends_access_to_it() {
+        let list = Uuid::now_v7();
+        let mut core = SyncCore::default();
+        let _ = core.delete_list(list);
+        let (request, _) = core.request(list, false);
+        let answer = SyncResponse {
+            mutations: vec![Mutation::ListDelete(list)],
+            cursor: 5,
+            snapshot: None,
+            reset: false,
+            protocol: shared::PROTOCOL_VERSION,
+        };
+        let effects = core.answered(request, Ok(answer), false);
+        assert_eq!(effects.forgotten, Some(list));
+        assert!(core.queue().is_empty() && core.cursors().is_empty());
     }
 
     #[test]

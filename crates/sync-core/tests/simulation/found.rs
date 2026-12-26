@@ -54,6 +54,21 @@ fn passes_on_shared_list(steps: &[Step]) {
 }
 
 #[test]
+fn a_list_deleted_before_it_was_registered_leaves_the_queue() {
+    passes(&[edit(0, Edit::AddList), edit(0, Edit::DeleteList(0))]);
+}
+
+#[test]
+fn a_list_deleted_elsewhere_takes_its_token_and_unsent_changes_along() {
+    passes_on_shared_list(&[
+        break_connection(1, 0),
+        edit(1, Edit::AddItem(0)),
+        edit(0, Edit::DeleteList(0)),
+        catch_up(0, 0),
+    ]);
+}
+
+#[test]
 fn a_tab_that_is_behind_does_not_leave_old_rows_under_a_new_cursor() {
     passes_on_shared_list(&[
         Step::OpenTab(0),
@@ -81,6 +96,17 @@ fn a_reload_that_interrupts_saving_does_not_skip_changes() {
             tab: 0,
             saved: 0,
         },
+    ]);
+}
+
+#[test]
+fn an_edit_of_a_deleted_list_in_a_closed_tab_is_dropped() {
+    passes_on_shared_list(&[
+        Step::OpenTab(1),
+        edit(0, Edit::DeleteList(0)),
+        let_happen(1, 1, Wait::Load, 1),
+        edit_in(1, 1, Edit::AddItem(0)),
+        Step::CloseTab { device: 1, tab: 1 },
     ]);
 }
 
@@ -153,5 +179,16 @@ fn an_older_row_put_back_while_a_tab_starts_is_noticed() {
             saved: 1,
         },
         catch_up(0, 1),
+    ]);
+}
+
+#[test]
+fn a_list_deleted_while_a_device_reconnects_is_dropped() {
+    passes_on_shared_list(&[
+        break_connection(1, 0),
+        let_happen(1, 0, Wait::Connect, 1),
+        let_happen(1, 0, Wait::Timer, 1),
+        let_happen(1, 0, Wait::Request, 1),
+        edit(0, Edit::DeleteList(0)),
     ]);
 }
