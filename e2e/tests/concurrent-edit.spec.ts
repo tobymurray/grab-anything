@@ -43,7 +43,7 @@ function storedListName(page: Page): Promise<string | undefined> {
   return page.evaluate(
     (id) =>
       new Promise((resolve, reject) => {
-        const open = indexedDB.open("database", 6);
+        const open = indexedDB.open("database");
         open.onerror = () => reject(open.error);
         open.onsuccess = () => {
           const get = open.result.transaction("lists", "readonly").objectStore("lists").get(id);

@@ -34,7 +34,8 @@ The server never returns `401`. The full code list is in [Error Handling](#error
 **Tokens outlive their list.** Deleting a list does **not** delete its tokens (`share_tokens` has no foreign key to `lists`; databases created with the old cascading schema are rebuilt on startup by `Database::detach_share_tokens_from_lists`). Instead, `ListDelete` writes a tombstone to `deleted_lists`, and `verify_token` checks that table after the token itself passes: a valid token whose list is tombstoned is answered with `410 LIST_DELETED` on every protected endpoint. This lets a client that was offline while the list was deleted tell the two outcomes apart:
 
 - `LIST_DELETED` (`410`): the list is gone for everyone. Drop the local copy of the list (and its pending mutations, cursor and token).
-- `TOKEN_REVOKED` / `TOKEN_UNKNOWN` / `TOKEN_EXPIRED` (`403`): only *this* device's access was withdrawn. Keep the local copy read-only; do not delete the user's data.
+- `TOKEN_REVOKED` / `TOKEN_EXPIRED` (`403`): only *this* token stopped working. Use another one for the list; without one, keep the local copy read-only. Do not delete the user's data.
+- `TOKEN_UNKNOWN` (`403`): the token may still be good, since the server may be running with the wrong database. Keep the list editable and try again later.
 
 As in Matrix, loss of membership is delivered as data (the tombstone) rather than as an opaque auth failure, and every error carries an `errcode`.
 
@@ -309,7 +310,7 @@ Snapshot case (`since` was `null`, or below the list's compaction floor — then
 
 **Protocol check.** After the token check and before any mutation is examined, the server compares the request's `protocol` with its own `PROTOCOL_VERSION` (`check_protocol`). A client whose `protocol` is **greater** than the server's gets `400 PROTOCOL_UNSUPPORTED` (`client protocol 3 is newer than server protocol 2`) and nothing is applied; the frontend treats this as retriable (`SyncError::ServerOutdated`) and waits for the server to be updated. A client whose `protocol` is lower (including `0`) is served normally. The response always carries the server's `protocol`, which is how an outdated client learns it must update — see [Rolling upgrades](#rolling-upgrades).
 
-**Deleted lists.** If the token's list has a deletion tombstone, every sync for it — push or pull, with or without mutations — is `410 LIST_DELETED` (the token itself is still on file; see [Authentication](#authentication)). The client should drop the local list: the frontend maps `410` / `LIST_DELETED` to `SyncError::ListDeleted` and calls `forget_list`, discarding the list, its items, its pending mutations and its cursor. A `403` (`TOKEN_REVOKED`, `TOKEN_UNKNOWN`, `TOKEN_EXPIRED`) instead marks the list revoked and keeps it locally, read-only.
+**Deleted lists.** If the token's list has a deletion tombstone, every sync for it — push or pull, with or without mutations — is `410 LIST_DELETED` (the token itself is still on file; see [Authentication](#authentication)). The client should drop the local list: the frontend maps `410` / `LIST_DELETED` to `SyncError::ListDeleted` and calls `forget_list`, discarding the list, its items, its pending mutations and its cursor. After a `403` with `TOKEN_REVOKED` or `TOKEN_EXPIRED` it uses the list's next best token, and without one keeps the list locally, read-only.
 
 **Push (the request's `mutations`):**
 1. **Client** dependency-orders its pending mutations with `Mutation::sort_by_dependency` (ListAdd, ListUpdate\*, ItemAdd, ItemUpdate\*, then deletes) and sends them with `since` and `device_id`.
@@ -679,9 +680,11 @@ The frontend classifies sync errors for retry logic:
 | `ServerError` | Yes | 500, 502, 503 |
 | `ClientError` (408, 429) | Yes | Timeout, rate limited |
 | `ServerOutdated` | Yes | 400 `errcode: PROTOCOL_UNSUPPORTED`; this client speaks a newer protocol than the server — mutations stay queued until the server is updated |
-| `ClientError` (other) | No | 400 Bad Request (any `errcode` other than `PROTOCOL_UNSUPPORTED`) |
+| `ClientError` (other) | No | 403 `FORBIDDEN`, 400 Bad Request (any `errcode` other than `PROTOCOL_UNSUPPORTED`) |
 | `ForeignKeyViolation` | No | Item references nonexistent list |
-| `TokenAuthenticationFailed` | No | 403: `TOKEN_UNKNOWN`, `TOKEN_REVOKED`, `TOKEN_EXPIRED`, `INSUFFICIENT_PERMISSION`, `FORBIDDEN`; the list is kept locally, read-only |
+| `TokenNotRecognised` | Yes | 403: `TOKEN_UNKNOWN`, or no `errcode`; mutations stay queued |
+| `TokenAuthenticationFailed` | No | 403: `TOKEN_REVOKED`, `TOKEN_EXPIRED`; the list's next best token takes over, and without one the list is kept locally, read-only |
+| `ReadOnly` | No | 403: `INSUFFICIENT_PERMISSION` |
 | `ListDeleted` | No | 410 or `errcode: LIST_DELETED`; the list is dropped locally (`forget_list`) |
 | `SerializationError` | No | Malformed JSON |
 

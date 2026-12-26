@@ -12,7 +12,7 @@ export type ConsoleMessage = { type: string; text: string };
 export const test = base.extend<{
   consoleMessages: ConsoleMessage[];
   snap: (name: string) => Promise<void>;
-  backendControl: { stop(): Promise<void>; start(): Promise<void> };
+  backendControl: { stop(): Promise<void>; start(dbPath?: string): Promise<void> };
 }>({
   consoleMessages: [
     async ({ page }, use) => {
@@ -54,7 +54,7 @@ export const test = base.extend<{
 
       let stopped = false;
 
-      async function startBackend() {
+      async function startBackend(dbPath: string = state.dbPath) {
         const proc = spawn(
           path.join(repoRoot, "target/debug/backend"),
           [],
@@ -63,7 +63,7 @@ export const test = base.extend<{
             env: {
               ...process.env,
               BIND_ADDRESS: `0.0.0.0:${state.backendPort}`,
-              DATABASE_URL: `sqlite:${state.dbPath}`,
+              DATABASE_URL: `sqlite:${dbPath}`,
               CORS_ORIGINS: `http://localhost:${state.frontendPort}`,
               RATE_LIMIT_PER_MINUTE: "0",
               RATE_LIMIT_UNAUTH_PER_MINUTE: "0",
@@ -177,7 +177,7 @@ export async function seedListWithToken(
   await page.evaluate(
     ({ listId, listName, token }) => {
       return new Promise<void>((resolve, reject) => {
-        const req = indexedDB.open("database", 6);
+        const req = indexedDB.open("database");
         req.onerror = () => reject(req.error);
         req.onsuccess = () => {
           const db = req.result;
@@ -200,9 +200,7 @@ export async function seedListWithToken(
           // Store the token
           tx.objectStore("tokens").put({
             list_id: listId,
-            token,
-            permission: "Write",
-            created_at: now,
+            tokens: [{ token, permission: "Write", expires_at: null, rejected: false }],
           });
         };
       });
@@ -211,17 +209,20 @@ export async function seedListWithToken(
   );
 }
 
-/** Read the stored token for a list from IndexedDB. */
+/** Read a list's stored token from IndexedDB: a write token if it has one, else a read token. */
 export async function getTokenForList(page: Page, listId: string): Promise<string | null> {
   return page.evaluate(async (id) => {
     return new Promise<string | null>((resolve) => {
-      const req = indexedDB.open("database", 6);
+      const req = indexedDB.open("database");
       req.onsuccess = () => {
         const db = req.result;
         if (!db.objectStoreNames.contains("tokens")) { resolve(null); return; }
         const tx = db.transaction("tokens", "readonly");
         const getReq = tx.objectStore("tokens").get(id);
-        getReq.onsuccess = () => resolve(getReq.result?.token ?? null);
+        getReq.onsuccess = () => {
+          const tokens: Array<{ token: string; permission: string }> = getReq.result?.tokens ?? [];
+          resolve((tokens.find((t) => t.permission === "Write") ?? tokens[0])?.token ?? null);
+        };
         getReq.onerror = () => resolve(null);
       };
       req.onerror = () => resolve(null);

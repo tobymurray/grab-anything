@@ -1,4 +1,5 @@
-import { test, expect, navigateToList, addItem } from "../fixtures/base";
+import { v4 as uuidv4 } from "uuid";
+import { test, expect, navigateToList, addItem, apiCreateListWithToken, waitForApp } from "../fixtures/base";
 
 /**
  * Items are persisted individually to IndexedDB and survive page reload.
@@ -65,4 +66,45 @@ test.describe("Persistence (IndexedDB)", () => {
       timeout: 5_000,
     });
   });
+});
+
+test("a browser holding an older schema starts empty and can use share links again", async ({ page }) => {
+  const listId = uuidv4();
+  const token = await apiCreateListWithToken(listId, "Old list");
+  // A page of the same origin without the app, which would open the database itself.
+  await page.route("**/blank", (route) => route.fulfill({ contentType: "text/html", body: "" }));
+  await page.goto("/blank");
+  await page.evaluate(
+    async ({ listId, token }) => {
+      const list = { id: listId, name: "Old list", position: "a0", is_default: false, created_at: 1, updated_at: 1 };
+      localStorage.setItem("pending_mutations_journal:v1", JSON.stringify([{ ListAdd: list }]));
+      await new Promise<void>((resolve, reject) => {
+        const open = indexedDB.open("database", 6);
+        open.onupgradeneeded = () => {
+          const db = open.result;
+          db.createObjectStore("store", { keyPath: "id" });
+          db.createObjectStore("pending_mutations");
+          db.createObjectStore("lists", { keyPath: "id" }).put(list);
+          const tokens = db.createObjectStore("tokens", { keyPath: "list_id" });
+          tokens.put({ list_id: listId, token, permission: "write", created_at: 1 });
+        };
+        open.onsuccess = () => (open.result.close(), resolve());
+        open.onerror = () => reject(open.error);
+      });
+    },
+    { listId, token }
+  );
+
+  await page.goto("/");
+  await waitForApp(page);
+  // Long enough for the stored state to load and a sync round to run.
+  await page.waitForTimeout(3_000);
+  await expect(page.locator(".list-card")).toHaveCount(0);
+
+  await page.goto(`/join#${token}`);
+  await page.locator("button.join-accept").click({ timeout: 15_000 });
+  await expect(page.locator(".header h1")).toHaveText("Old list", { timeout: 15_000 });
+  await addItem(page, "Still works");
+  await page.reload();
+  await expect(page.locator("li.item .summary-text", { hasText: "Still works" })).toBeVisible({ timeout: 10_000 });
 });
