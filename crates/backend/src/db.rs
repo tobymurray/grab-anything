@@ -197,19 +197,6 @@ impl Database {
         .execute(&self.pool)
         .await?;
 
-        // For databases from before this table. An item that came back by then is in use, so it stays.
-        sqlx::query(
-            r#"
-            INSERT OR IGNORE INTO deleted_items (list_id, item_id)
-            SELECT list_id, target_id FROM mutations
-            WHERE mutation_type = 'ItemDelete'
-              AND list_id IN (SELECT id FROM lists)
-              AND NOT EXISTS (SELECT 1 FROM items WHERE id = target_id AND items.list_id = mutations.list_id)
-            "#,
-        )
-        .execute(&self.pool)
-        .await?;
-
         // Capability tokens table: stores hashed tokens for list access control
         // This enables capability-based security: possession of a token grants access
         sqlx::query(
