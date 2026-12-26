@@ -11,23 +11,24 @@ const DAY = "max-age=86400";
 class Site {
   release = "old";
   unreachable: (path: string) => boolean = () => false;
+  afterServing: (path: string) => void = () => {};
   private server = http.createServer((req, res) => {
     const url = req.url!;
     if (this.unreachable(url)) return void req.socket.destroy();
-    const script = `/frontend-${this.release === "old" ? "aaa" : "bbb"}.js`;
+    const script = `/frontend-${{ old: "aaa", new: "bbb" }[this.release] ?? "ccc"}.js`;
     const send = (type: string, body: string, cacheControl: string) =>
       res.writeHead(200, { "Content-Type": type, "Cache-Control": cacheControl }).end(body);
     if (url === "/service-worker.js") {
       send("text/javascript", WORKER.replace(/^const VERSION = .*/m, `const VERSION = '${this.release}';`), "no-store");
-    } else if (url === "/" || url === "/index.html") {
-      send("text/html", `<!DOCTYPE html><h1></h1><script src="${script}"></script>`, DAY);
     } else if (url === script) {
       send("text/javascript", `document.querySelector("h1").textContent = "${this.release}"`, DAY);
     } else if (url.startsWith("/public/")) {
       send("text/plain", this.release, DAY);
     } else {
-      res.writeHead(404).end();
+      // Also the answer for a missing file, as in deployment/Caddyfile.
+      send("text/html", `<!DOCTYPE html><h1></h1><script src="${script}"></script>`, DAY);
     }
+    this.afterServing(url);
   });
 
   async start(): Promise<string> {
@@ -101,5 +102,24 @@ test.describe("Service worker updates", () => {
     site.unreachable = () => true;
     await page.reload();
     await expect(page.locator("h1")).toHaveText("old");
+  });
+
+  test("a deploy during an update leaves an app that opens offline", async ({ page }) => {
+    await installFirstRelease(page, url);
+    site.release = "new";
+    site.afterServing = (path) => {
+      if (path === "/index.html") site.release = "newest";
+    };
+    expect(await update(page)).toBe("redundant");
+
+    site.unreachable = () => true;
+    await page.reload();
+    await expect(page.locator("h1")).toHaveText("old");
+
+    site.unreachable = () => false;
+    expect(await update(page)).toBe("activated");
+    site.unreachable = () => true;
+    await page.reload();
+    await expect(page.locator("h1")).toHaveText("newest");
   });
 });
