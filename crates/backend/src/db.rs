@@ -623,11 +623,18 @@ impl Database {
         device_id: &str,
         sequence_number: i64,
     ) -> Result<Option<i64>> {
-        if let Mutation::ItemAdd(item) = mutation {
+        let changes_a_list = matches!(
+            mutation,
+            Mutation::ListAdd(_)
+                | Mutation::ListUpdateName { .. }
+                | Mutation::ListUpdatePosition { .. }
+                | Mutation::ListDelete(_)
+        );
+        if !changes_a_list {
             let deleted: bool =
                 sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM deleted_items WHERE list_id = ? AND item_id = ?)")
-                    .bind(item.list_id.to_string())
-                    .bind(item.id.to_string())
+                    .bind(mutation.list_id().to_string())
+                    .bind(mutation.target_id().to_string())
                     .fetch_one(&mut **tx)
                     .await?;
             if deleted {
@@ -641,13 +648,6 @@ impl Database {
 
         // `list_id` comes from the client, and is all that its token was checked against. List changes are
         // exempt: anyone could block a list by adding an item with its id elsewhere.
-        let changes_a_list = matches!(
-            mutation,
-            Mutation::ListAdd(_)
-                | Mutation::ListUpdateName { .. }
-                | Mutation::ListUpdatePosition { .. }
-                | Mutation::ListDelete(_)
-        );
         let item_is_in_another_list: bool =
             sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM items WHERE id = ? AND list_id != ?)")
                 .bind(mutation.target_id().to_string())

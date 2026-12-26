@@ -1,4 +1,4 @@
-import type { Page } from "@playwright/test";
+import type { Page, WebSocketRoute } from "@playwright/test";
 import { v4 as uuidv4 } from "uuid";
 import { test, expect, addItem, apiCreateListWithToken, backendUrl, seedListWithToken, waitForApp } from "../fixtures/base";
 
@@ -139,5 +139,73 @@ test.describe("A deleted item stays deleted", () => {
     await page.waitForFunction((id) => localStorage.getItem("sync_cursors:v2")?.includes(id), listId);
     await page.waitForTimeout(300);
     expect(await page.locator(".summary-text").allTextContents()).toEqual(["Kept"]);
+  });
+
+  test("when a tab that missed the deletion edits it and reloads", async ({ page, context }) => {
+    const id = uuidv4();
+    const item = { id, list_id: listId, title: "Gone", completed: false, position: "a0", updated_at: 1 };
+    await push([{ ItemAdd: item }, { ItemAdd: { ...item, id: uuidv4(), title: "Kept" } }]);
+    const live = await context.newPage();
+    await openLive(live);
+    await expect(live.locator(".summary-text")).toHaveCount(2);
+    const reconnect = await cutOff(page);
+    await open(page);
+    await expect(row(page, "Gone")).toBeVisible();
+
+    await push([{ ItemDelete: { id, list_id: listId } }]);
+    await expect(live.locator(".summary-text")).toHaveText(["Kept"]);
+    await live.waitForTimeout(300);
+    // Saving the edit puts the item back in storage, where the other tab's cursor is already past the deletion.
+    await row(page, "Gone").locator("button.summary").click();
+    await row(page, "Gone").locator("textarea.edit-notes").fill("two litres");
+    await row(page, "Gone").locator("button.summary").click();
+    await expect.poll(() => queue(page)).toContain("ItemUpdateNotes");
+    await page.waitForTimeout(300);
+
+    await reconnect();
+    await page.reload();
+    await expect.poll(() => queue(page), { timeout: 15_000 }).toBe("[]");
+    await expect(page.locator(".summary-text")).toHaveText(["Kept"]);
+    await page.reload();
+    await expect(page.locator(".summary-text")).toHaveText(["Kept"]);
+  });
+
+  test("when its add arrives after a snapshot and the socket drops before the deletion", async ({ page }) => {
+    let holding = true;
+    const held: string[] = [];
+    const sockets: WebSocketRoute[] = [];
+    await page.routeWebSocket(/\/api\/ws/, (ws) => {
+      sockets.push(ws);
+      ws.connectToServer().onMessage((message) => {
+        if (holding && String(message).includes("Mutated")) held.push(String(message));
+        else ws.send(message);
+      });
+    });
+    let release = () => {};
+    const released = new Promise<void>((resolve) => (release = resolve));
+    await page.route(SYNC, async (route) => {
+      await released;
+      await route.continue();
+    });
+    await openLive(page);
+
+    const id = uuidv4();
+    const item = { id, list_id: listId, title: "Gone", completed: false, position: "a0", updated_at: 1 };
+    await push([{ ItemAdd: item }, { ItemAdd: { ...item, id: uuidv4(), title: "Kept" } }]);
+    await push([{ ItemDelete: { id, list_id: listId } }]);
+    await expect.poll(() => held.length).toBe(3);
+    release();
+    await expect(page.locator(".summary-text")).toHaveText(["Kept"]);
+    await page.waitForFunction((id) => localStorage.getItem("sync_cursors:v2")?.includes(id), listId);
+
+    holding = false;
+    const before = sockets.length;
+    sockets[before - 1].send(held[0]);
+    await sockets[before - 1].close();
+    await expect.poll(() => sockets.length, { timeout: 15_000 }).toBeGreaterThan(before);
+    await page.waitForSelector('.todoapp[data-ws-state="authenticated"]', { timeout: 15_000 });
+    await push([{ ItemAdd: { ...item, id: uuidv4(), title: "Later", position: "a1" } }]);
+    await expect(page.locator(".summary-text", { hasText: "Later" })).toBeVisible();
+    await expect(page.locator(".summary-text")).toHaveText(["Kept", "Later"]);
   });
 });

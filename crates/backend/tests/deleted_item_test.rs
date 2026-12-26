@@ -242,6 +242,69 @@ async fn a_deletion_only_counts_in_its_own_list() {
     assert_eq!(server.titles(&list).await, ["eggs", "milk"]);
 }
 
+#[tokio::test]
+async fn any_change_to_a_deleted_item_is_answered_with_its_deletion() {
+    let server = Server::new().await;
+    let (list, other) = (server.list().await, server.list().await);
+    let gone = add(&list, "gone");
+    let (id, list_id, updated_at) = (gone.target_id(), list.id, i64::MAX / 4);
+    server.sync(&list, None, &[gone.clone(), delete(&list, &gone)]).await;
+    // Someone else using the id must not turn these into errors, which would fail the whole batch.
+    let mut reused = Item::new(other.id, "reused", "a0");
+    reused.id = id;
+    server.sync(&other, None, &[Mutation::ItemAdd(reused)]).await;
+
+    let head = server.head(&list).await;
+    for change in [
+        Mutation::ItemUpdateTitle {
+            id,
+            list_id,
+            title: "back".into(),
+            updated_at,
+        },
+        Mutation::ItemSetComplete {
+            id,
+            list_id,
+            completed: true,
+            updated_at,
+        },
+        Mutation::ItemUpdatePosition {
+            id,
+            list_id,
+            position: "a1".into(),
+            updated_at,
+        },
+        Mutation::ItemUpdateNotes {
+            id,
+            list_id,
+            notes: "back".into(),
+            updated_at,
+        },
+        delete(&list, &gone),
+    ] {
+        let response = server.sync(&list, Some(head), std::slice::from_ref(&change)).await;
+        assert_eq!(response.mutations, [delete(&list, &gone)], "{change:?}");
+        assert_eq!(response.cursor, head);
+    }
+    assert_eq!(server.titles(&other).await, ["reused"]);
+}
+
+#[tokio::test]
+async fn deleting_an_item_with_the_lists_own_id_does_not_block_the_list() {
+    let server = Server::new().await;
+    let list = server.list().await;
+    let id = list.id;
+    let rename = Mutation::ListUpdateName {
+        id,
+        name: "Renamed".into(),
+        updated_at: i64::MAX / 4,
+    };
+    server
+        .sync(&list, None, &[Mutation::ItemDelete { id, list_id: id }, rename])
+        .await;
+    assert_eq!(server.state.db.get_list(id).await.unwrap().unwrap().name, "Renamed");
+}
+
 async fn remembered(db: &Database) -> i64 {
     sqlx::query_scalar("SELECT COUNT(*) FROM deleted_items")
         .fetch_one(db.pool())

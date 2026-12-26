@@ -65,6 +65,7 @@ pub struct ItemStore {
     deferred_delete: RwSignal<Option<DeferredDelete>>,
     deferred_delete_serial: StoredValue<u64>,
     deleted_items: StoredValue<DeletedItems>,
+    snapshot_cursors: StoredValue<HashMap<Uuid, i64>>,
 }
 
 /// Items the server has said are deleted. Its messages can overtake each other, so one sent before a
@@ -133,6 +134,7 @@ impl ItemStore {
         let cursors = StoredValue::new(cursors_read());
         let gap_detected = RwSignal::new(0u64);
         let deleted_items = StoredValue::new(DeletedItems::default());
+        let snapshot_cursors = StoredValue::new(HashMap::<Uuid, i64>::new());
 
         let known_tokens = RwSignal::new(Vec::<String>::new());
 
@@ -181,6 +183,11 @@ impl ItemStore {
                             db.with_value(|db| persist_pending(pending, stored_pending, db));
                         }
                     });
+
+                    // A snapshot leaves out items deleted before it, so an add from before it could bring one back.
+                    if snapshot_cursors.with_value(|c| c.get(&list_id).is_some_and(|cursor| seq <= *cursor)) {
+                        return;
+                    }
 
                     lists.update(|lists| {
                         mutation.apply_to_lists(lists);
@@ -270,6 +277,7 @@ impl ItemStore {
             deferred_delete,
             deferred_delete_serial: StoredValue::new(0),
             deleted_items,
+            snapshot_cursors,
         };
 
         reconnect_ws_when_tokens_change(known_tokens, ws);
@@ -700,6 +708,9 @@ impl ItemStore {
                             // The server may have been restored from a backup that still has them.
                             self.deleted_items.update_value(|deleted| deleted.forget_list(list_id));
                         }
+                        self.snapshot_cursors.update_value(|c| {
+                            c.insert(list_id, response.cursor);
+                        });
                         self.apply_snapshot(snapshot);
                     }
                     if !response.mutations.is_empty() {
