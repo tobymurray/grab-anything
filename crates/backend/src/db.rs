@@ -568,7 +568,8 @@ impl Database {
         device_id: &str,
         sequence_number: i64,
     ) -> Result<Option<i64>> {
-        let mut tx = self.pool.begin().await?;
+        // SQLite does not wait for the lock when a transaction that began by reading turns to writing.
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let seq = self
             .apply_mutation_tx(&mut tx, mutation, timestamp, device_id, sequence_number)
             .await?;
@@ -915,7 +916,7 @@ impl Database {
         device_id: &str,
         sequence_number: i64,
     ) -> Result<i64> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let seq = self
             .log_unified_mutation_tx(&mut tx, mutation, timestamp, device_id, sequence_number)
             .await?;
