@@ -118,7 +118,8 @@ impl Database {
                 timestamp INTEGER NOT NULL,
                 device_id TEXT NOT NULL,
                 sequence_number INTEGER NOT NULL,
-                list_seq INTEGER NOT NULL DEFAULT 0
+                list_seq INTEGER NOT NULL DEFAULT 0,
+                updated_at INTEGER
             )
             "#,
         )
@@ -935,8 +936,9 @@ impl Database {
         let seq = last_seq + 1;
         sqlx::query(
             r#"
-            INSERT INTO mutations (mutation_type, target_id, list_id, data, timestamp, device_id, sequence_number, list_seq)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO mutations (mutation_type, target_id, list_id, data, timestamp, device_id, sequence_number, list_seq,
+                                   updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
             "#,
         )
         .bind(mutation.mutation_type())
@@ -947,6 +949,7 @@ impl Database {
         .bind(device_id)
         .bind(sequence_number)
         .bind(seq)
+        .bind(mutation.updated_at())
         .execute(&mut **tx)
         .await?;
 
@@ -1075,16 +1078,14 @@ impl Database {
             r#"
             DELETE FROM mutations
             WHERE timestamp < ?
-              AND mutation_type IN ('ItemUpdateTitle', 'ItemSetComplete', 'ItemUpdatePosition',
-                                    'ItemUpdateNotes', 'ListUpdateName', 'ListUpdatePosition')
+              AND updated_at IS NOT NULL
               AND list_seq < (SELECT MAX(list_seq) FROM mutations newest WHERE newest.list_id = mutations.list_id)
               AND EXISTS (
                   SELECT 1 FROM mutations winner
                   WHERE winner.target_id = mutations.target_id
                     AND winner.list_id = mutations.list_id
                     AND winner.mutation_type = mutations.mutation_type
-                    AND (json_extract(winner.data, '$.' || winner.mutation_type || '.updated_at'), -winner.id)
-                      > (json_extract(mutations.data, '$.' || mutations.mutation_type || '.updated_at'), -mutations.id)
+                    AND (winner.updated_at, -winner.id) > (mutations.updated_at, -mutations.id)
               )
             "#,
         )
