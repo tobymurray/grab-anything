@@ -88,7 +88,14 @@ impl ItemStore {
         let ws = WebSocketService::new(
             move |mutation: Mutation, seq: i64| {
                 if let Some(store) = this.get_value() {
-                    store.feed(|core| core.announced(&mutation, seq));
+                    if store.ws.is_subscribed(mutation.list_id()) {
+                        store.feed(|core| core.announced(&mutation, seq));
+                    } else {
+                        // A server that does not check tokens subscribes nobody, and its sync answers count
+                        // the changes of every list together, so `seq` says nothing about the cursor.
+                        store.feed(|core| core.announced(&mutation, 0));
+                        store.run_sync("ws-unnumbered", Scope::AllKnownLists);
+                    }
                 }
             },
             // Before the stored items are loaded, loading them would undo what the socket brings.
@@ -694,9 +701,9 @@ impl ItemStore {
             let mut rounds_offline = 0;
             loop {
                 gloo_timers::future::TimeoutFuture::new(sync_interval).await;
-                // Without a socket nothing else brings in other people's edits. That is one request per
+                // Without a subscription nothing else brings in other people's edits. That is one request per
                 // list, so not every round: the server limits requests per address.
-                let scope = if store_copy.ws.connected_signal().get_untracked() {
+                let scope = if store_copy.ws.authenticated_signal().get_untracked() {
                     rounds_offline = 0;
                     Scope::PendingOnly
                 } else {
