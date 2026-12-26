@@ -2,10 +2,13 @@ import { spawn, ChildProcess, execSync } from "child_process";
 import * as fs from "fs";
 import * as path from "path";
 import * as http from "http";
+import { serveDist } from "./static-server";
 
 const REPO_ROOT = path.resolve(__dirname, "..");
 const BACKEND_PORT = Number(process.env.E2E_BACKEND_PORT ?? 17301);
 const FRONTEND_PORT = Number(process.env.E2E_FRONTEND_PORT ?? 17380);
+// A frontend already built with API_URL and WS_URL pointing at BACKEND_PORT. Unset: `trunk serve` builds it.
+const PREBUILT_DIST = process.env.E2E_DIST;
 const DB_PATH = `/tmp/grab-anything-e2e-${Date.now()}.db`;
 
 function waitForPort(port: number, timeoutMs = 30_000): Promise<void> {
@@ -129,6 +132,12 @@ export default async function globalSetup() {
   await waitForPort(BACKEND_PORT, 15_000);
   if (backendExited) throw new Error("Backend crashed during startup — see logs above");
   console.log(`[setup] Backend ready.`);
+
+  if (PREBUILT_DIST) {
+    await serveDist(path.resolve(PREBUILT_DIST), FRONTEND_PORT);
+    console.log(`[setup] Serving ${PREBUILT_DIST} on :${FRONTEND_PORT}. Running tests.\n`);
+    return;
+  }
 
   console.log(`[setup] Starting trunk serve on :${FRONTEND_PORT}...`);
   frontendProc = spawn(
