@@ -332,6 +332,7 @@ test.describe("Read-only share links", () => {
     await card.locator("button.delete-button").click();
     await card.locator("button.confirm-yes").click();
     await expect(card).toHaveCount(0);
+    await expect.poll(() => isStored(other, listId)).toBe(false);
 
     // The tab that still shows the list saves it again.
     const rename = { ListUpdateName: { id: listId, name: "Renamed", updated_at: Date.now() + 1000 } };
