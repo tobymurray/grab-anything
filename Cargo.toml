@@ -13,3 +13,10 @@ opt-level = 'z'        # Optimize for size instead of speed
 panic = 'abort'        # Don't include unwinding code
 # strip = true         # Strip debug symbols (breaks wasm-opt)
 # debug = 1
+
+# For browser tests in CI: each test loads the app afresh, and the dev build is a 33 MB wasm
+# file. Keeps the dev profile's debug_assertions, and with them log_debug! and overflow checks.
+[profile.e2e]
+inherits = "dev"
+opt-level = 1
+debug = false
