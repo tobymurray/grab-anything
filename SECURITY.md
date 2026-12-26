@@ -1,110 +1,111 @@
-# Security model and threat model
+# Security
 
-Last verified against the code: **2026-09-12**. Open items reference the risk IDs in
-[AUDIT.md](./AUDIT.md).
+For whoever runs a server or changes code that decides access: what is protected, how, and what
+is not. Code locations are named so the claims can be checked. If the code and this document
+disagree, one of them is a bug.
 
-## The model in one paragraph
+## The model
 
-grab-anything is a **capability-URL system**. There are no accounts, logins, or sessions.
-A *capability token* is 128 random bits (base64url) that grants `read` or `write` access
-to **exactly one list**. Possession of the token *is* the authorization: anyone who has the
-string has the access, from any device, forever, unless the token is revoked or has an
-expiry. Sharing a list means handing someone a URL that contains a token. This is the
-intended model. It trades the recovery and audit story of user accounts for zero
-onboarding friction and no identity data on the server.
+There are no accounts. A list is protected by *capability tokens*: random strings of at least
+128 bits that each grant `read` or `write` on exactly one list. **Holding the token is the
+access**, on any device, until it expires or is revoked. A share link is a URL with a token in it.
 
-## What the server holds and can see
+This means no sign-up and no identity data on the server. The price:
 
-- Full plaintext of every list name, item title and notes, completion state and position, plus the
-  complete mutation history with device ids and timestamps. **There is no end-to-end
-  encryption**; adding it would change what the server can do (no server-side sync
-  validation, no FK checks) and is explicitly out of scope without a design decision.
-- Only the **SHA-256 hash** of each token. A database leak does not directly leak usable
-  tokens.
-- A stable per-browser `device_id` (random, stored in `localStorage`) on every mutation.
+- **A write link makes its holder an equal owner.** They can edit, delete the list for everyone,
+  create more links, and revoke anyone's access, including yours. The dashboard's one-click
+  **Share** creates a write link. For someone who only needs to see the list, make a read link
+  in the list's **Access** panel.
+- **Access cannot be recovered.** If no device holds a write token for a list any more, nobody
+  can get one.
+- **A forwarded link works for whoever receives it.** The server cannot tell them apart.
 
-## Trust boundaries
+## What the server knows
 
-| Boundary | Protection | Notes |
-|----------|------------|-------|
-| Browser ↔ server | TLS terminated by Caddy in the reference deployment | The app must never be served over plain HTTP in production: every request carries a bearer-equivalent secret. |
-| Browser storage | IndexedDB `tokens` store, same-origin | Anyone with access to the unlocked device has the tokens. There is no local lock. |
-| Server process | Token verified per request/handshake; CORS allowlist | `BOOTSTRAP_AUTH=off` disables all checks — see below. |
-| Server logs | — | See "tokens in URLs". |
+- All list names, item titles and notes, in plain text, with a history of changes that records
+  device ids and times. There is **no end-to-end encryption**.
+- A random id per browser, sent with each change.
+- Only the SHA-256 hash of each token, so a stolen database does not contain usable tokens. It
+  does contain every list.
 
-## How authorization is enforced
+## How access is enforced
 
-- HTTP: the `ExtractToken` extractor (`crates/backend/src/capability.rs`) reads
-  `Authorization: Bearer <token>` (never the URL), verifies hash, revocation and expiry,
-  and yields the token's `list_id` and permission. Every data handler takes it; writes also
-  call `require_write`. `POST /api/sync` lets a read token pull, but rejects the whole
-  request if a read token sends any mutation. It stops at the first mutation that targets a
-  list other than the token's; earlier ones in the batch, for the token's own list, stay
-  applied.
-- WebSocket: after upgrade the client must send `Auth { tokens }` within 5 s. The server
-  replies `AuthAck { subscribed_lists }`, forwards only those lists' broadcasts, and ignores
-  inbound mutations unless the client presented a write token for their list. Tokens are
-  verified again on every use (`SocketGrants`), so revocation and expiry also cut off
-  sockets that are already open.
-- Database: `apply_mutation` matches items on `id` **and** `list_id`, because the checks
-  above only vouch for the `list_id` a mutation names, not for where its item really lives.
-- Client: a list held with a read token is shown as "Read only", offers no edits, and
-  `ItemStore` refuses to queue changes to it. The same goes for a list whose tokens have all
-  been revoked or have expired. This is convenience, not enforcement.
-- Tests: `tests/auth_integration_test.rs`, `tests/ws_auth_test.rs`, `tests/read_only_test.rs`,
-  `e2e/tests/read-only.spec.ts`.
+- **HTTP.** `ExtractToken` (`crates/backend/src/capability.rs`) checks the token's hash,
+  revocation, expiry and whether the list was deleted. Handlers call `require_write` before a
+  change and compare the token's list with the target's.
+- **WebSocket.** Nothing is sent or accepted before a valid `Auth`. After that the server forwards
+  only changes to lists the client has a token for, and accepts changes only with a write token.
+  `SocketGrants` (`handlers.rs`) checks the token again on every use, so revocation and expiry
+  reach open connections.
+- **Database.** `Database::apply_mutation` changes an item only if it really is in the list the
+  request names. The checks above only cover the list a client *claims*.
+- **New lists.** The list and its first token are stored together (`Database::register_list`),
+  so knowing a list's id is never enough to claim it.
+- **Limits.** Requests and open sockets are capped per client address, bodies and WebSocket
+  messages by size, and silent sockets are closed (`rate_limit.rs`, `router.rs`, `state.rs`; the
+  settings are in [.env.example](./.env.example)). `Mutation::validate` bounds text.
+- **The app** hides editing on lists it may only read, and on those whose tokens were all refused
+  as revoked or expired. That is convenience; the server enforces it.
+- **Other websites** cannot act for a user: there is no cookie to abuse, and `CORS_ORIGINS` limits
+  who may call the API from a browser.
 
-## Token lifecycle
+The tests for these are `auth_integration_test.rs`, `ws_auth_test.rs`, `read_only_test.rs`,
+`list_lifecycle_test.rs` and `hardening_test.rs` in `crates/backend/tests`.
 
-| Property | Current state |
-|----------|---------------|
-| Scope | one list × {`read`, `write`} |
-| Expiry | `expires_at` per token; a past value is rejected at mint time. The dashboard's one-click share link expires after 7 days; the Access panel offers 1 hour to 30 days or never. Bootstrap (device) tokens do not expire |
-| Rotation | none |
-| Revocation | Any holder of a **write** token can list the list's tokens (`GET /api/lists/{id}/tokens`, metadata only, with `is_current` marking their own) and revoke any of them by id (`DELETE /api/lists/{id}/tokens/{token_id}`); the "Access" panel in the list view does this. `DELETE /api/tokens/revoke` (bearer header) still revokes the token presented. Revoked holders get `TOKEN_REVOKED` and keep a read-only local copy, unless they hold another valid token for the list: a device keeps every link it accepts, so removing someone means revoking each token they were given. Deleting the list keeps its token rows (marked by the list tombstone) so holders receive `LIST_DELETED` rather than an indistinguishable 403. |
-| Bootstrap | `POST /api/lists` creates the list together with its first write token, which the client generates and sends in the body. The server stores both in one transaction. A write token is required to mint more. |
+## Where tokens are, and are not
 
-## Threats and their status
+- **In share links**, after the `#`. Browsers do not send that part to the server or to other
+  sites. The join page removes it from the address bar and that history entry, and shows the
+  list's name and the access level before accepting.
+- **In the browser's storage**, readable by anyone who can use that browser profile and by any
+  script running on the app's origin. There is no lock.
+- **Not in request URLs**, so not in access logs. The backend logs only the path of a request.
+- **In the backend log, in one case**: with `BOOTSTRAP_AUTH=off` and debug logging, the
+  connecting client's tokens are written to it.
 
-| Threat | Consequence | Status |
-|--------|-------------|--------|
-| **Link leakage** — share URLs (`/join#<token>`) end up in chat logs, screenshots, shoulder-surfing | Anyone who sees the link has the list | Inherent to the model. Mitigations: TLS only; the token sits in the URL fragment, so it is never sent to the server (no access-log or proxy-log entry) and never sent as a referrer; the join page removes it from the address bar and history entry as soon as it loads; the join page shows what you are accepting before storing the token; any write-token holder can see every token on the list and revoke a leaked one from the Access panel; users should treat share links as passwords; share links expire (7 days by default, configurable per link in the Access panel). |
-| **Tokens in URLs are logged** — the frontend used to send its sync token as `?token=`, and the request tracing span recorded the full URI | Raw write tokens appeared in backend logs at `info` | **Fixed (W1).** The frontend sends `Authorization: Bearer` everywhere; the span records the path only. Since 2026-11-14 the server reads tokens **only** from the `Authorization` header (`?token=` is ignored), and share links put the token in the fragment (`/join#<token>`), so no token is ever part of a request URL. Before that, opening a `/join/<token>` link wrote the token to Caddy's access log. |
-| **Unauthenticated list creation without limits** — `POST /api/lists` is the bootstrap write | Disk-fill / spam by anyone who can reach the API | **Bounded (W1).** Per-client limit of 60/min on list creation and WebSocket upgrades (600/min on everything else), 16 KiB request bodies (64 KiB for `/api/items`, 2 MiB for `/api/sync`), 1,000-character names/titles, 10,000-character notes. Behind a proxy set `TRUST_PROXY_HEADERS=on` so the limit is per client, not per proxy. A distributed attacker can still create 60 lists per minute per IP; put a proxy-level limiter in front for public deployments. |
-| **Bypass mode** — `BOOTSTRAP_AUTH=off` disables all token checks | Anyone who can reach the API can read and write everything | Explicit opt-in, warned at startup. Since W1 the mode works over HTTP as well as WebSocket, the shipped server setup turns it `on`, and the client bootstraps a token for every list it holds, so the mode should never be needed. |
-| **Claiming someone else's list by its id** | Takeover of a list | **Fixed.** A list and its first token are created in one transaction, so there is never a list without a token to claim, and `POST /api/lists` for an existing id answers 409 unless the token already belongs to that list (AUDIT R1g). |
-| **Cross-list access** with a valid token | Read/write another list | Prevented: every handler compares the target's `list_id` with the token's, and `apply_mutation` rejects a change to an item that is in a different list; WS filters both directions. Tested. |
-| **Cross-origin abuse from a malicious site** | CSRF-style writes | Prevented by the CORS allowlist plus the fact that no cookie or ambient credential exists — the browser has to attach the token explicitly. |
-| **Read token performing writes** | Data change by a read-only sharee | Prevented by `require_write` over HTTP and by `SocketGrants::can_write` over the WebSocket (AUDIT R1j). |
-| **Revoked token on an open WebSocket** | A removed sharee keeps reading and writing until they disconnect | Prevented: tokens are verified on every use, and the socket closes at the list's next change (AUDIT R1l). |
-| **Timing attack on token lookup** | Token recovery | Lookup is by hash equality in SQLite; the hash is not secret-dependent in a way that leaks the token. Not a practical concern at 128 bits of entropy. |
-| **Denial of service over WebSocket** | Memory/CPU exhaustion | **Bounded:** 256 KiB message/frame cap, upgrades rate-limited per client, 50 open connections per client (`WS_MAX_CONNECTIONS_PER_CLIENT`; an IPv6 client can get round it by changing address), and connections that answer no ping for 90 s are closed. |
-| **Malformed data** — unbounded strings, non-finite positions | Storage bloat; `NaN` would break position sorting | **Fixed (W1).** Validated on every write path server-side; sanitised client-side. |
-| **Server-side stale overwrite** — an old update arriving late is applied unconditionally | Data regression for fresh clients | Not a security issue but a trust issue; AUDIT R5. |
+Links made by **Share** expire after seven days; the Access panel offers other lifetimes, or
+none. The token a device creates with a list never expires. Expiry and revocation stop access to
+the server; they do not remove the copy a device already has.
 
-## Out of scope (by decision, not by omission)
+**A device keeps every link it accepts** and falls back to another when one stops working. To
+remove someone, revoke every token they were given.
 
-- **User accounts / identity.** Replacing capability tokens with accounts would be a
-  different product. Not planned.
-- **End-to-end encryption.** Changes the server's role fundamentally. Requires an explicit
-  design decision before any work.
-- **Protecting against a compromised server.** The server sees everything.
-- **Protecting against a compromised or shared device.** Tokens are readable by anyone
-  using the browser profile.
+## Known weaknesses
 
-## Operating it safely
+- **Anyone can create lists.** `POST /api/lists` needs no token. It is limited per client address,
+  so an attacker with many addresses can still fill the disk. Put a limiter in front of a public
+  server.
+- **A write token can store any amount of data.** Each text and request has a maximum size, but
+  nothing caps the items in a list, and messages on an open WebSocket are not rate limited.
+  Deleting does not free everything: the server remembers each deleted id, even one that never
+  existed, until the list is deleted.
+- **IPv6 clients can avoid the per-address limits** by changing address.
+- **Tokens are not rotated.** To replace one, create another and revoke the old one.
+- **Token lookup is not constant-time.** It compares hashes of 128-bit random values, so timing
+  gives an attacker nothing practical.
+- **`BOOTSTRAP_AUTH=off` removes all protection.** It exists to rescue a server from before
+  tokens. The backend warns at startup.
 
-1. Serve only over HTTPS. Set `CORS_ORIGINS` to the exact origin.
-2. Leave `BOOTSTRAP_AUTH` unset (defaults to on). Do not run with `off` on the public
-   internet; if you must, only until every list has a token, then flip it back.
-   Set `TRUST_PROXY_HEADERS=on` when a reverse proxy sets `X-Forwarded-For`, otherwise
-   every client shares one rate-limit bucket.
-3. Treat share links as passwords. Prefer `read` tokens for people who only need to see the list.
-4. If a share link leaks, open the list's Access panel and revoke that token; the other
-   holders are unaffected.
-5. Keep backend logs private anyway; they no longer contain tokens, but they do contain list ids and request ids.
+Out of scope: a compromised server, which sees everything; a compromised or shared device; user
+accounts and end-to-end encryption, either of which would be a different design.
 
-## Reporting
+## Running it safely
 
-Open an issue marked *security*, or contact the repository owner directly for anything
-that should not be public.
+1. Serve it only over HTTPS. Every request carries a token.
+2. Set `CORS_ORIGINS` to the exact origin of the app.
+3. Leave `BOOTSTRAP_AUTH` on. If a public server must run with it off, do so only until every
+   list has a token.
+4. Behind a reverse proxy set `TRUST_PROXY_HEADERS=on`, or all users share one rate limit. The
+   proxy must replace the `X-Forwarded-For` that clients send, not add to it, or a client can
+   evade the limits. Caddy does this unless `trusted_proxies` is set. Leave it off without a
+   proxy.
+5. Keep the backend's logs private. They contain list, item and device ids, and client addresses
+   when a limit is hit. At debug level they also contain list contents.
+6. Treat a share link like a password. If one leaks, revoke it in the list's **Access** panel;
+   other people's access is not affected. If it was a write link, first check there for links its
+   holder may have made.
+
+## Reporting a problem
+
+The repository is public. For anything that should not be, contact the repository owner
+directly; otherwise open an issue marked *security*.
