@@ -1,5 +1,5 @@
 use backend::db::Database;
-use shared::{Item, List, Mutation};
+use shared::{Item, ItemField, List, ListField, Mutation};
 use uuid::Uuid;
 
 /// Helper to create an in-memory SQLite database for testing
@@ -78,16 +78,16 @@ async fn test_dependency_ordered_sync_succeeds() {
             field_times: shared::FieldTimes::all(102),
         }),
         // Step 3: Update items
-        Mutation::ItemSetComplete {
+        Mutation::ItemSet {
             id: item1_id,
             list_id,
-            completed: true,
+            field: ItemField::Completed(true),
             updated_at: 103,
         },
-        Mutation::ItemUpdateTitle {
+        Mutation::ItemSet {
             id: item2_id,
             list_id,
-            title: "Dozen Eggs".to_string(),
+            field: ItemField::Title("Dozen Eggs".to_string()),
             updated_at: 104,
         },
     ];
@@ -363,16 +363,16 @@ async fn test_real_world_offline_scenario() {
             field_times: shared::FieldTimes::all(1003),
         }),
         // User completes the milk item
-        Mutation::ItemSetComplete {
+        Mutation::ItemSet {
             id: milk_id,
             list_id,
-            completed: true,
+            field: ItemField::Completed(true),
             updated_at: 1004,
         },
         // User updates list name
-        Mutation::ListUpdateName {
+        Mutation::ListSet {
             id: list_id,
-            name: "Weekend Shopping (Updated)".to_string(),
+            field: ListField::Name("Weekend Shopping (Updated)".to_string()),
             updated_at: 1005,
         },
     ];

@@ -15,7 +15,7 @@ use uuid::Uuid;
 use web_sys::wasm_bindgen::JsValue;
 
 /// Bumping it discards everything this browser stored, including the tokens that are the only access to a list.
-pub const DB_VERSION: u32 = 7;
+pub const DB_VERSION: u32 = 8;
 
 #[derive(serde::Serialize, serde::Deserialize)]
 struct StoredTokens {

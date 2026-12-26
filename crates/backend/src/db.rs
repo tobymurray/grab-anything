@@ -1,5 +1,5 @@
 use anyhow::Result;
-use shared::{Mutation, Snapshot};
+use shared::{FieldTimes, Item, ItemField, ListField, Mutation, Snapshot};
 use sqlx::{
     Row, SqlitePool,
     sqlite::{SqliteConnectOptions, SqlitePoolOptions},
@@ -406,9 +406,7 @@ impl Database {
     pub async fn get_item(&self, id: Uuid) -> Result<Option<DbItem>> {
         let item = sqlx::query_as::<_, DbItem>(
             r#"
-            SELECT id, list_id, title, completed, position, notes, created_at, updated_at,
-                   title_updated_at, completed_updated_at, notes_updated_at, position_updated_at
-            FROM items
+            SELECT * FROM items
             WHERE id = ?
             "#,
         )
@@ -425,29 +423,7 @@ impl Database {
             return Err(anyhow::anyhow!("Cannot add item to deleted list"));
         }
 
-        sqlx::query(
-            r#"
-            INSERT INTO items (id, list_id, title, completed, position, notes, created_at, updated_at,
-                               title_updated_at, completed_updated_at, notes_updated_at, position_updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            "#,
-        )
-        .bind(item.id.to_string())
-        .bind(item.list_id.to_string())
-        .bind(&item.title)
-        .bind(item.completed as i64)
-        .bind(&item.position)
-        .bind(&item.notes)
-        .bind(item.created_at)
-        .bind(item.updated_at)
-        .bind(item.field_times.title)
-        .bind(item.field_times.completed)
-        .bind(item.field_times.notes)
-        .bind(item.field_times.position)
-        .execute(&self.pool)
-        .await?;
-
-        Ok(())
+        insert_item(&mut *self.pool.acquire().await?, &item.to_item(), item.created_at).await
     }
 
     // List operations
@@ -525,9 +501,7 @@ impl Database {
     pub async fn get_all_items(&self) -> Result<Vec<DbItem>> {
         let items = sqlx::query_as::<_, DbItem>(
             r#"
-            SELECT id, list_id, title, completed, position, notes, created_at, updated_at,
-                   title_updated_at, completed_updated_at, notes_updated_at, position_updated_at
-            FROM items
+            SELECT * FROM items
             ORDER BY position ASC
             "#,
         )
@@ -540,9 +514,7 @@ impl Database {
     pub async fn get_items_for_list(&self, list_id: Uuid) -> Result<Vec<DbItem>> {
         let items = sqlx::query_as::<_, DbItem>(
             r#"
-            SELECT id, list_id, title, completed, position, notes, created_at, updated_at,
-                   title_updated_at, completed_updated_at, notes_updated_at, position_updated_at
-            FROM items
+            SELECT * FROM items
             WHERE list_id = ?
             ORDER BY position ASC
             "#,
@@ -626,10 +598,7 @@ impl Database {
         // Anyone could block changes to a list by adding or deleting an item with its id, so they skip both checks.
         let changes_a_list = matches!(
             mutation,
-            Mutation::ListAdd(_)
-                | Mutation::ListUpdateName { .. }
-                | Mutation::ListUpdatePosition { .. }
-                | Mutation::ListDelete(_)
+            Mutation::ListAdd(_) | Mutation::ListSet { .. } | Mutation::ListDelete(_)
         );
         if !changes_a_list {
             let deleted: bool =
@@ -676,38 +645,18 @@ impl Database {
                 .await?;
             }
 
-            Mutation::ListUpdateName { id, name, updated_at } => {
-                sqlx::query(
-                    r#"
-                    UPDATE lists
-                    SET name = ?, updated_at = ?
-                    WHERE id = ? AND updated_at < ?
-                    "#,
-                )
-                .bind(name)
+            Mutation::ListSet { id, field, updated_at } => {
+                let set = |column: &str| {
+                    sqlx::query(sqlx::AssertSqlSafe(format!(
+                        "UPDATE lists SET {column} = ?1, updated_at = ?2 WHERE id = ?3 AND updated_at < ?2"
+                    )))
+                };
+                match field {
+                    ListField::Name(name) => set("name").bind(name),
+                    ListField::Position(position) => set("position").bind(position),
+                }
                 .bind(updated_at)
                 .bind(id.to_string())
-                .bind(updated_at)
-                .execute(&mut **tx)
-                .await?;
-            }
-
-            Mutation::ListUpdatePosition {
-                id,
-                position,
-                updated_at,
-            } => {
-                sqlx::query(
-                    r#"
-                    UPDATE lists
-                    SET position = ?, updated_at = ?
-                    WHERE id = ? AND updated_at < ?
-                    "#,
-                )
-                .bind(position)
-                .bind(updated_at)
-                .bind(id.to_string())
-                .bind(updated_at)
                 .execute(&mut **tx)
                 .await?;
             }
@@ -778,108 +727,28 @@ impl Database {
                     return Err(anyhow::anyhow!("List {} does not exist", item.list_id));
                 }
 
-                // Insert item (idempotent: OR IGNORE on duplicate ID)
-                sqlx::query(
-                    r#"
-                    INSERT OR IGNORE INTO items (id, list_id, title, completed, position, notes, created_at, updated_at,
-                                                 title_updated_at, completed_updated_at, notes_updated_at,
-                                                 position_updated_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    "#,
-                )
-                .bind(item.id.to_string())
-                .bind(item.list_id.to_string())
-                .bind(&item.title)
-                .bind(item.completed as i64)
-                .bind(&item.position)
-                .bind(&item.notes)
-                .bind(shared::current_timestamp_ms())
-                .bind(item.updated_at)
-                .bind(item.field_times.title)
-                .bind(item.field_times.completed)
-                .bind(item.field_times.notes)
-                .bind(item.field_times.position)
-                .execute(&mut **tx)
-                .await?;
+                insert_item(tx, item, shared::current_timestamp_ms()).await?;
             }
 
-            Mutation::ItemUpdateTitle {
+            Mutation::ItemSet {
                 id,
                 list_id,
-                title,
+                field,
                 updated_at,
             } => {
-                sqlx::query(
-                    r#"
-                    UPDATE items
-                    SET title = ?1, title_updated_at = ?2, updated_at = MAX(updated_at, ?2)
-                    WHERE id = ?3 AND list_id = ?4 AND title_updated_at < ?2
-                    "#,
-                )
-                .bind(title)
-                .bind(updated_at)
-                .bind(id.to_string())
-                .bind(list_id.to_string())
-                .execute(&mut **tx)
-                .await?;
-            }
-
-            Mutation::ItemSetComplete {
-                id,
-                list_id,
-                completed,
-                updated_at,
-            } => {
-                sqlx::query(
-                    r#"
-                    UPDATE items
-                    SET completed = ?1, completed_updated_at = ?2, updated_at = MAX(updated_at, ?2)
-                    WHERE id = ?3 AND list_id = ?4 AND completed_updated_at < ?2
-                    "#,
-                )
-                .bind(*completed as i64)
-                .bind(updated_at)
-                .bind(id.to_string())
-                .bind(list_id.to_string())
-                .execute(&mut **tx)
-                .await?;
-            }
-
-            Mutation::ItemUpdatePosition {
-                id,
-                list_id,
-                position,
-                updated_at,
-            } => {
-                sqlx::query(
-                    r#"
-                    UPDATE items
-                    SET position = ?1, position_updated_at = ?2, updated_at = MAX(updated_at, ?2)
-                    WHERE id = ?3 AND list_id = ?4 AND position_updated_at < ?2
-                    "#,
-                )
-                .bind(position)
-                .bind(updated_at)
-                .bind(id.to_string())
-                .bind(list_id.to_string())
-                .execute(&mut **tx)
-                .await?;
-            }
-
-            Mutation::ItemUpdateNotes {
-                id,
-                list_id,
-                notes,
-                updated_at,
-            } => {
-                sqlx::query(
-                    r#"
-                    UPDATE items
-                    SET notes = ?1, notes_updated_at = ?2, updated_at = MAX(updated_at, ?2)
-                    WHERE id = ?3 AND list_id = ?4 AND notes_updated_at < ?2
-                    "#,
-                )
-                .bind(notes)
+                let set = |column: &str| {
+                    sqlx::query(sqlx::AssertSqlSafe(format!(
+                        "UPDATE items
+                         SET {column} = ?1, {column}_updated_at = ?2, updated_at = MAX(updated_at, ?2)
+                         WHERE id = ?3 AND list_id = ?4 AND {column}_updated_at < ?2"
+                    )))
+                };
+                match field {
+                    ItemField::Title(title) => set("title").bind(title),
+                    ItemField::Completed(completed) => set("completed").bind(completed),
+                    ItemField::Position(position) => set("position").bind(position),
+                    ItemField::Notes(notes) => set("notes").bind(notes),
+                }
                 .bind(updated_at)
                 .bind(id.to_string())
                 .bind(list_id.to_string())
@@ -1041,9 +910,7 @@ impl Database {
         };
         let items = sqlx::query_as::<_, DbItem>(
             r#"
-            SELECT id, list_id, title, completed, position, notes, created_at, updated_at,
-                   title_updated_at, completed_updated_at, notes_updated_at, position_updated_at
-            FROM items
+            SELECT * FROM items
             WHERE list_id = ?
             ORDER BY position ASC
             "#,
@@ -1145,6 +1012,49 @@ impl Database {
     }
 }
 
+/// Does nothing if the id is taken.
+async fn insert_item(conn: &mut sqlx::SqliteConnection, item: &Item, created_at: i64) -> Result<()> {
+    // No `..`: a new field must not compile until it is stored.
+    let Item {
+        id,
+        list_id,
+        title,
+        completed,
+        position,
+        notes,
+        updated_at,
+        field_times: times,
+    } = item;
+    let FieldTimes {
+        title: title_at,
+        completed: completed_at,
+        notes: notes_at,
+        position: position_at,
+    } = times;
+    sqlx::query(
+        r#"
+        INSERT OR IGNORE INTO items (id, list_id, title, completed, position, notes, created_at, updated_at,
+                                     title_updated_at, completed_updated_at, notes_updated_at, position_updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        "#,
+    )
+    .bind(id.to_string())
+    .bind(list_id.to_string())
+    .bind(title)
+    .bind(completed)
+    .bind(position)
+    .bind(notes)
+    .bind(created_at)
+    .bind(updated_at)
+    .bind(title_at)
+    .bind(completed_at)
+    .bind(notes_at)
+    .bind(position_at)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
 /// Age after which a superseded update or an operation on a deleted target is compacted away.
 pub const COMPACT_AFTER_MS: i64 = 10 * 60 * 1000;
 
@@ -1159,7 +1069,7 @@ pub struct CompactionStats {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use shared::{Item, List, Mutation};
+    use shared::List;
     use uuid::Uuid;
 
     /// Helper to create an in-memory SQLite database for testing
@@ -1238,16 +1148,16 @@ mod tests {
                 field_times: shared::FieldTimes::all(102),
             }),
             // Step 3: Update items
-            Mutation::ItemSetComplete {
+            Mutation::ItemSet {
                 id: item1_id,
                 list_id,
-                completed: true,
+                field: ItemField::Completed(true),
                 updated_at: 103,
             },
-            Mutation::ItemUpdateTitle {
+            Mutation::ItemSet {
                 id: item2_id,
                 list_id,
-                title: "Dozen Eggs".to_string(),
+                field: ItemField::Title("Dozen Eggs".to_string()),
                 updated_at: 104,
             },
         ];

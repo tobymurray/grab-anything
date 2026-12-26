@@ -22,7 +22,7 @@ async function apiAddItem(token: string, listId: string, title: string) {
   const res = await fetch(backendUrl("sync"), {
     method: "POST",
     headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
-    body: JSON.stringify({ mutations: [{ ItemAdd: item }], since: null, device_id: "peer", protocol: 2 }),
+    body: JSON.stringify({ mutations: [{ ItemAdd: item }], since: null, device_id: "peer", protocol: 3 }),
   });
   expect(res.status).toBe(200);
 }

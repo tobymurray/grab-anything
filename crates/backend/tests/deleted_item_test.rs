@@ -14,7 +14,7 @@ use backend::{
 };
 use futures::{SinkExt, StreamExt};
 use serde_json::{Value, json};
-use shared::{Item, List, Mutation, Permission, SyncResponse, WsMessage};
+use shared::{Item, ItemField, List, ListField, Mutation, Permission, SyncResponse, WsMessage};
 use std::time::Duration;
 use tokio_tungstenite::tungstenite::Message;
 use tower::ServiceExt;
@@ -255,31 +255,17 @@ async fn any_change_to_a_deleted_item_is_answered_with_its_deletion() {
     server.sync(&other, None, &[Mutation::ItemAdd(reused)]).await;
 
     let head = server.head(&list).await;
+    let set = |field| Mutation::ItemSet {
+        id,
+        list_id,
+        field,
+        updated_at,
+    };
     for change in [
-        Mutation::ItemUpdateTitle {
-            id,
-            list_id,
-            title: "back".into(),
-            updated_at,
-        },
-        Mutation::ItemSetComplete {
-            id,
-            list_id,
-            completed: true,
-            updated_at,
-        },
-        Mutation::ItemUpdatePosition {
-            id,
-            list_id,
-            position: "a1".into(),
-            updated_at,
-        },
-        Mutation::ItemUpdateNotes {
-            id,
-            list_id,
-            notes: "back".into(),
-            updated_at,
-        },
+        set(ItemField::Title("back".into())),
+        set(ItemField::Completed(true)),
+        set(ItemField::Position("a1".into())),
+        set(ItemField::Notes("back".into())),
         delete(&list, &gone),
     ] {
         let response = server.sync(&list, Some(head), std::slice::from_ref(&change)).await;
@@ -294,9 +280,9 @@ async fn deleting_an_item_with_the_lists_own_id_does_not_block_the_list() {
     let server = Server::new().await;
     let list = server.list().await;
     let id = list.id;
-    let rename = Mutation::ListUpdateName {
+    let rename = Mutation::ListSet {
         id,
-        name: "Renamed".into(),
+        field: ListField::Name("Renamed".into()),
         updated_at: i64::MAX / 4,
     };
     server
