@@ -9,8 +9,7 @@ built, over SSH, to `receive-release.sh` on the server, which:
 3. waits up to 30 s for `/api/versions` to report the new commit;
 4. if it does not, restores the previous release **and** the database backup, and fails the job.
 
-The last 5 releases and backups are kept. The backups are on the same disk as the database,
-so they cover a bad deploy, not a lost server.
+The last 5 releases and their backups are kept.
 
 ## One-time setup
 
@@ -35,6 +34,27 @@ The key can only run `receive-release.sh`; it cannot open a shell. Changes to th
 this directory are not deployed by CI: rerun `setup-server.sh` for the scripts and unit,
 edit `/etc/grab-anything.env` for settings, and install `Caddyfile` by hand, because it
 also serves other sites.
+
+## Backups
+
+`grab-anything-backup.timer` backs up the database every day at 03:30 server time to
+`/srv/grab-anything/data/backups/daily/<time>.db.gz`, checks its integrity, and keeps the
+last 30. `setup-server.sh` takes the first one. **They are on the same disk as the database,
+so they cover mistakes and bad deploys, not a lost server.** Any file there named
+`2*.db.gz` is complete, so copying that directory elsewhere is enough.
+
+```bash
+systemctl list-timers grab-anything-backup        # last and next run
+journalctl -u grab-anything-backup                # results
+sudo systemctl start grab-anything-backup         # back up now
+sudo ls /srv/grab-anything/data/backups/daily
+sudo grab-anything-restore /srv/grab-anything/data/backups/daily/<time>.db.gz
+```
+
+A restore saves the current database as `backups/before-restore-<time>.db` first, and puts it
+back if the backend does not start. Devices then refetch each list: items added since the
+backup disappear from them, while newer edits to items that are in the backup stay on the
+device that has them. Lists and shares created since the backup stop syncing.
 
 ## Roll back by hand
 

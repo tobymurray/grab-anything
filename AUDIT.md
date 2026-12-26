@@ -104,7 +104,7 @@ Severity is about consequence to a real deployment, not about how hard the fix i
 
 | # | Risk | Evidence | Sev |
 |---|------|----------|-----|
-| R13 | No metrics endpoint, readiness probe distinct from `/health`, database backup, or migration tooling (schema is `CREATE TABLE IF NOT EXISTS` in `run_migrations`). Rate limiting exists since W1. | `main.rs`, `db.rs`. | Low |
+| R13 | No metrics endpoint, readiness probe distinct from `/health`, off-server backup (daily ones stay on the server, `deployment/README.md`), or migration tooling (schema is `CREATE TABLE IF NOT EXISTS` in `run_migrations`). Rate limiting exists since W1. | `main.rs`, `db.rs`. | Low |
 | L1 | Deployment file drift between `deployment/` and what `deploy.sh` writes inline. | unchanged | Low |
 | L2 | `STATIC_FILES_PATH` default does not match the deploy layout; now warned at startup (`023dcfb`). | unchanged | Low |
 | L3 | WASM bundle size — see below. | | Low |
