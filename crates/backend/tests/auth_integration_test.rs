@@ -488,6 +488,8 @@ async fn test_sync_rejects_changes_to_an_item_in_another_list() {
         title: "milk".into(),
         completed: false,
         position: "a0".into(),
+        notes: String::new(),
+        field_times: shared::FieldTimes::all(1),
         updated_at: 1,
     };
     let add = shared::Mutation::ItemAdd(item.clone());

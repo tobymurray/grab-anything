@@ -44,6 +44,8 @@ fn add(list_id: Uuid, title: &str) -> Mutation {
         title: title.into(),
         completed: false,
         position: "a0".into(),
+        notes: String::new(),
+        field_times: shared::FieldTimes::all(1),
         updated_at: 1,
     })
 }
