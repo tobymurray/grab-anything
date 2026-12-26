@@ -1,7 +1,7 @@
 import { v4 as uuidv4 } from "uuid";
-import { test, expect, apiCreateListWithToken, backendUrl } from "../fixtures/base";
+import { test, expect, addItem, apiCreateListWithToken, backendUrl } from "../fixtures/base";
 
-test("without token checks, a change made elsewhere arrives", async ({ page, backendControl }) => {
+test("without token checks, changes made elsewhere arrive and every list can be edited", async ({ page, backendControl }) => {
   await backendControl.stop();
   process.env.BOOTSTRAP_AUTH = "off";
   try {
@@ -33,6 +33,15 @@ test("without token checks, a change made elsewhere arrives", async ({ page, bac
 
     await add(listId, token, "Bread", "a1");
     await expect(titles).toHaveText(["Milk", "Bread"], { timeout: 3_000 });
+
+    // Long enough for the rounds in which the device registers the lists it was sent.
+    await page.waitForTimeout(12_000);
+    await page.goto(`/list/${other}`);
+    await expect(titles).toHaveCount(10);
+    await addItem(page, "Mine");
+    await page.waitForTimeout(6_000);
+    await page.reload();
+    await expect(titles.filter({ hasText: "Mine" })).toBeVisible();
   } finally {
     delete process.env.BOOTSTRAP_AUTH;
     await backendControl.stop();
