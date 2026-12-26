@@ -36,7 +36,10 @@ impl Server {
     }
 
     fn with(db: Database) -> Self {
-        let state = AppState::new(db);
+        Self::with_state(AppState::new(db))
+    }
+
+    fn with_state(state: AppState) -> Self {
         let options = RouterOptions {
             rate_limits: RateLimits::disabled(),
             static_files_path: None,
@@ -273,6 +276,34 @@ async fn any_change_to_a_deleted_item_is_answered_with_its_deletion() {
         assert_eq!(response.cursor, head);
     }
     assert_eq!(server.titles(&other).await, ["reused"]);
+}
+
+#[tokio::test]
+async fn without_token_checks_a_device_still_learns_what_was_deleted() {
+    let mut state = AppState::new(Database::new(":memory:").await.unwrap());
+    state.auth_required = false;
+    let server = Server::with_state(state);
+    let list = server.list().await;
+    let (gone, kept) = (add(&list, "gone"), add(&list, "kept"));
+    server.sync(&list, None, &[gone.clone(), kept.clone()]).await;
+    server.sync(&list, None, &[delete(&list, &gone)]).await;
+    let head = server.sync(&list, None, &[]).await.cursor;
+
+    // Accepting a share link drops the cursor but not the items; sending the item again must not help it.
+    for (since, sent) in [
+        (None, vec![]),
+        (None, vec![gone.clone()]),
+        (Some(head), vec![gone.clone()]),
+    ] {
+        let mut items = Vec::new();
+        gone.apply_to_items(&mut items);
+        kept.apply_to_items(&mut items);
+        for mutation in server.sync(&list, since, &sent).await.mutations {
+            mutation.apply_to_items(&mut items);
+        }
+        let titles: Vec<_> = items.iter().map(|i| i.title.as_str()).collect();
+        assert_eq!(titles, ["kept"], "since {since:?}, sent {sent:?}");
+    }
 }
 
 #[tokio::test]

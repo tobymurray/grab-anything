@@ -1,9 +1,18 @@
-//! The mutation log under compaction, and against the client's rules.
+//! The mutation log under compaction and retention, and against the client's rules.
 
-use backend::db::{COMPACT_AFTER_MS, Database};
+use axum::{
+    body::{Body, to_bytes},
+    http::{Request, StatusCode},
+};
+use backend::{
+    db::{COMPACT_AFTER_MS, Database},
+    router::{RouterOptions, build_router},
+    state::AppState,
+};
 use proptest::prelude::*;
-use shared::{Item, ItemField, List, ListField, Mutation};
+use shared::{Item, ItemField, List, ListField, Mutation, SyncResponse};
 use std::collections::HashSet;
+use tower::ServiceExt;
 use uuid::Uuid;
 
 fn item_field() -> impl Strategy<Value = ItemField> {
@@ -196,4 +205,40 @@ async fn compaction_keeps_one_update_per_field_and_everything_else() {
     assert_eq!(log.len(), 2 + winners.len() + 1);
     assert_eq!(log[2..log.len() - 1], winners);
     assert_eq!(log.last(), Some(&kept_whatever_happens));
+}
+
+#[tokio::test]
+async fn without_token_checks_a_new_device_gets_what_the_log_no_longer_holds() {
+    let mut state = AppState::new(Database::new(":memory:").await.unwrap());
+    state.auth_required = false;
+    let db = state.db.clone();
+    for m in setup() {
+        db.apply_mutation(&m, 0, "d", 0).await.unwrap();
+    }
+    db.compact(COMPACT_AFTER_MS + 1, COMPACT_AFTER_MS, 1).await.unwrap();
+    let rename = Mutation::ItemSet {
+        id: ITEMS[0],
+        list_id: LISTS[0],
+        field: ItemField::Title("renamed".into()),
+        updated_at: 200,
+    };
+    db.apply_mutation(&rename, COMPACT_AFTER_MS, "d", 0).await.unwrap();
+    assert_eq!(db.mutations_after_any_list(0).await.unwrap().len(), 1);
+
+    let body = serde_json::json!({ "mutations": [], "since": null, "protocol": shared::PROTOCOL_VERSION });
+    let request = Request::post("/api/sync")
+        .header("content-type", "application/json")
+        .body(Body::from(body.to_string()))
+        .unwrap();
+    let app = build_router(state, RouterOptions::default());
+    let response = app.oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    let response: SyncResponse = serde_json::from_slice(&body).unwrap();
+
+    let mut device = State::default();
+    for mutation in &response.mutations {
+        device.apply(mutation);
+    }
+    assert_eq!(device.sorted(), on_server(&db).await);
 }
