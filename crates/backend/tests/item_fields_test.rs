@@ -203,7 +203,7 @@ async fn compaction_keeps_the_winning_update_even_when_a_stale_one_arrived_later
         .compact(COMPACT_AFTER_MS + 2, COMPACT_AFTER_MS, 0)
         .await
         .unwrap();
-    assert_eq!(stats.superseded, 3);
+    assert_eq!(stats.superseded, 2, "the newest row stays, so its number is not reused");
 
     let mut replayed = Vec::new();
     for (m, _) in state.db.mutations_after(milk.list_id, 0).await.unwrap() {

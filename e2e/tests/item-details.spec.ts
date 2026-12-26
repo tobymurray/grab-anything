@@ -278,6 +278,33 @@ test.describe("Undoing a deletion", () => {
     await expect.poll(async () => (await apiItems(token)).length, { timeout: SYNC_TIMEOUT }).toBe(2);
   });
 
+  test("a second window does not cut the undo short", async ({ page, context }) => {
+    await summary(row(page, "Milk")).click();
+    await row(page, "Milk").locator("button.delete-item").click();
+    const other = await context.newPage();
+    await other.goto(`/list/${listId}`);
+    await expect(row(other, "Eggs")).toBeVisible();
+    await page.locator(".undo-toast-btn").click();
+    await expect(row(page, "Milk")).toBeVisible();
+    await addItem(other, "Synced");
+    await expect
+      .poll(async () => (await apiItems(token)).map((i) => i.title).sort(), { timeout: SYNC_TIMEOUT })
+      .toEqual(["Bread", "Eggs", "Milk", "Synced"]);
+  });
+
+  test("Undo is withdrawn when someone else deletes the item too", async ({ page }) => {
+    const id = await row(page, "Milk").getAttribute("data-id");
+    await summary(row(page, "Milk")).click();
+    await row(page, "Milk").locator("button.delete-item").click();
+    await expect(page.locator(".undo-toast-btn")).toBeVisible();
+    const res = await fetch(backendUrl(`items/${id}`), {
+      method: "DELETE",
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    expect(res.ok).toBe(true);
+    await expect(page.locator(".undo-toast-btn")).toHaveCount(0, { timeout: 4_000 });
+  });
+
   test("works offline: undo leaves nothing behind, no undo syncs later", async ({ page, context }) => {
     await context.setOffline(true);
     for (const title of ["Milk", "Eggs"]) {

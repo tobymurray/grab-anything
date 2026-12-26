@@ -46,6 +46,12 @@ pub fn UndoToast(store: ItemStore) -> impl IntoView {
         });
     });
 
+    Effect::new(move || {
+        if store.deferred_delete_is_moot() {
+            store.undo_delete();
+        }
+    });
+
     // The Delete button that had focus is gone with its item; Undo is the natural next stop.
     Effect::new(move || {
         if deferred.with(Option::is_some)

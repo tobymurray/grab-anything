@@ -1001,6 +1001,7 @@ impl Database {
             WHERE timestamp < ?
               AND mutation_type IN ('ItemUpdateTitle', 'ItemSetComplete', 'ItemUpdatePosition',
                                     'ItemUpdateNotes', 'ListUpdateName', 'ListUpdatePosition')
+              AND list_seq < (SELECT MAX(list_seq) FROM mutations newest WHERE newest.list_id = mutations.list_id)
               AND EXISTS (
                   SELECT 1 FROM mutations winner
                   WHERE winner.target_id = mutations.target_id

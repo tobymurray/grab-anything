@@ -160,10 +160,9 @@ impl ItemStore {
                     db.with_value(|db| {
                         match &mutation {
                             // List mutations - persist to IndexedDB individually
-                            Mutation::ListAdd(list) => {
-                                db.add_list(list.clone());
-                            }
-                            Mutation::ListUpdateName { id, .. } | Mutation::ListUpdatePosition { id, .. } => {
+                            Mutation::ListAdd(List { id, .. })
+                            | Mutation::ListUpdateName { id, .. }
+                            | Mutation::ListUpdatePosition { id, .. } => {
                                 if let Some(list) =
                                     lists.with_untracked(|lists| lists.iter().find(|l| l.id == *id).cloned())
                                 {
@@ -1115,6 +1114,15 @@ impl ItemStore {
         self.deferred_delete.read_only()
     }
 
+    /// Whether someone else already deleted the item, so there is nothing left to undo.
+    pub fn deferred_delete_is_moot(&self) -> bool {
+        self.deferred_delete.with(|deferred| {
+            deferred
+                .as_ref()
+                .is_some_and(|d| !self.items.with(|items| items.iter().any(|i| i.id == d.id)))
+        })
+    }
+
     /// Bring back the item hidden by [`Self::delete_item_with_undo`]; returns its id.
     pub fn undo_delete(&self) -> Option<Uuid> {
         let deferred = self.deferred_delete.get_untracked()?;
@@ -1460,7 +1468,7 @@ fn cursors_write(cursors: &HashMap<Uuid, i64>) {
 const DEFERRED_DELETE_KEY: &str = "deferred_delete:v1";
 
 fn deferred_delete_write(id: Option<Uuid>) {
-    if let Some(storage) = web_sys::window().and_then(|w| w.local_storage().ok().flatten()) {
+    if let Some(storage) = web_sys::window().and_then(|w| w.session_storage().ok().flatten()) {
         let _ = match id {
             Some(id) => storage.set_item(DEFERRED_DELETE_KEY, &id.to_string()),
             None => storage.remove_item(DEFERRED_DELETE_KEY),
@@ -1470,7 +1478,7 @@ fn deferred_delete_write(id: Option<Uuid>) {
 
 fn deferred_delete_read() -> Option<Uuid> {
     web_sys::window()
-        .and_then(|w| w.local_storage().ok().flatten())
+        .and_then(|w| w.session_storage().ok().flatten())
         .and_then(|s| s.get_item(DEFERRED_DELETE_KEY).ok().flatten())
         .and_then(|id| Uuid::parse_str(&id).ok())
 }
