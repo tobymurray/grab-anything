@@ -150,6 +150,8 @@ test.describe("Read-only share links", () => {
     await expect(page.locator("input.toggle")).toBeDisabled();
     await page.locator("li.item").hover();
     await expect(page.locator("button.destroy")).toBeHidden();
+    await expect(page.locator("button.edit-title")).toBeHidden();
+    await expect(page.locator("button.rename-list")).toHaveCount(0);
     await expect(page.locator(".drag-handle")).toBeHidden();
     await item(page, "Milk").dblclick();
     await expect(page.locator("input.edit")).toHaveCount(0);

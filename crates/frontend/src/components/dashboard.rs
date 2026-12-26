@@ -176,7 +176,7 @@ fn ListCard(list: List, store: ItemStore, #[prop(into)] is_current: Signal<bool>
                     <button
                         type="button"
                         class="share-button"
-                        aria-label=share_label.clone()
+                        aria-label=share_label
                         on:click=move |ev| {
                             ev.stop_propagation();
                             if share_state.get() == ShareState::Working { return; }
