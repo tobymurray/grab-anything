@@ -49,6 +49,9 @@ pub enum SyncError {
     /// The list was deleted on the server; the local copy should be discarded.
     ListDeleted,
 
+    /// The server itself has no such thing, which a 404 from something in front of it does not say.
+    NotFound,
+
     /// The server speaks an older protocol than this client; retry once it has been updated.
     ServerOutdated,
 }
@@ -68,7 +71,7 @@ impl SyncError {
             SyncError::TokenAuthenticationFailed { .. } => false,
             SyncError::TokenNotRecognised { .. } => true,
             SyncError::ReadOnly => false,
-            SyncError::ListDeleted => false,
+            SyncError::ListDeleted | SyncError::NotFound => false,
             SyncError::ServerOutdated => true,
         }
     }
@@ -100,6 +103,7 @@ impl SyncError {
                 "This list is shared with you as read only, so your changes to it were not saved.".to_string()
             }
             SyncError::ListDeleted => "This list was deleted on another device.".to_string(),
+            SyncError::NotFound => "The server could not find this.".to_string(),
             SyncError::ServerOutdated => "The server is being updated; changes will sync shortly.".to_string(),
         }
     }
@@ -109,6 +113,9 @@ impl SyncError {
         let (errcode, message) = parse_error_body(&body);
         if status == 410 || errcode.as_deref() == Some("LIST_DELETED") {
             return SyncError::ListDeleted;
+        }
+        if errcode.as_deref() == Some("NOT_FOUND") {
+            return SyncError::NotFound;
         }
         if errcode.as_deref() == Some("PROTOCOL_UNSUPPORTED") {
             return SyncError::ServerOutdated;
@@ -435,6 +442,17 @@ mod tests {
         }
         let forbidden = SyncError::from_http_error(403, body("FORBIDDEN"));
         assert!(matches!(forbidden, SyncError::ClientError { retriable: false, .. }));
+    }
+
+    #[test]
+    fn only_the_servers_own_404_counts_as_not_found() {
+        let ours = r#"{"errcode":"NOT_FOUND","error":"Not found"}"#;
+        assert!(matches!(
+            SyncError::from_http_error(404, ours.to_string()),
+            SyncError::NotFound
+        ));
+        let proxys = SyncError::from_http_error(404, "<h1>404 Not Found</h1>".to_string());
+        assert!(matches!(proxys, SyncError::ClientError { status: 404, .. }));
     }
 
     #[test]

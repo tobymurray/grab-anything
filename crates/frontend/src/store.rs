@@ -1076,10 +1076,10 @@ impl ItemStore {
     }
 }
 
-/// A sync of a list that the same request deleted is answered with a 404.
+/// A sync of a list that the same request deleted is answered with [`SyncError::NotFound`].
 fn refusal(e: &SyncError) -> Refusal {
     match e {
-        SyncError::ListDeleted | SyncError::ClientError { status: 404, .. } => Refusal::ListDeleted,
+        SyncError::ListDeleted | SyncError::NotFound => Refusal::ListDeleted,
         SyncError::ReadOnly => Refusal::ReadOnly,
         SyncError::TokenNotRecognised { .. } => Refusal::NotRecognised,
         e if e.is_retriable() => Refusal::Retry,
