@@ -89,6 +89,10 @@ test.describe("A deleted item stays deleted", () => {
     const reconnect = await cutOff(page);
     await open(page);
     await addItem(page, "Gone");
+    await row(page, "Gone").locator("button.summary").click();
+    await row(page, "Gone").locator("textarea.edit-notes").fill("an edit queued behind the add");
+    await row(page, "Gone").locator("button.summary").click();
+    await expect.poll(() => queue(page)).toContain("ItemUpdateNotes");
 
     // The server got the add, but the answer was lost; then someone else deleted the item.
     const [add] = JSON.parse(await queue(page));
