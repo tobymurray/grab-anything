@@ -106,7 +106,7 @@ async fn sequence_numbers_are_per_list_and_contiguous() {
             .apply_mutation(&Mutation::ListAdd(list(a)), 1, "d", 0)
             .await
             .unwrap(),
-        1
+        Some(1)
     );
     assert_eq!(
         state
@@ -114,7 +114,7 @@ async fn sequence_numbers_are_per_list_and_contiguous() {
             .apply_mutation(&Mutation::ListAdd(list(b)), 2, "d", 0)
             .await
             .unwrap(),
-        1
+        Some(1)
     );
     let ia = item(a, "milk", "a0", 3);
     assert_eq!(
@@ -123,7 +123,7 @@ async fn sequence_numbers_are_per_list_and_contiguous() {
             .apply_mutation(&Mutation::ItemAdd(ia.clone()), 3, "d", 0)
             .await
             .unwrap(),
-        2
+        Some(2)
     );
     assert_eq!(
         state
@@ -141,7 +141,7 @@ async fn sequence_numbers_are_per_list_and_contiguous() {
             )
             .await
             .unwrap(),
-        3
+        Some(3)
     );
     assert_eq!(state.db.list_cursor(a).await.unwrap(), 3);
     assert_eq!(state.db.list_cursor(b).await.unwrap(), 1);
@@ -391,12 +391,16 @@ async fn server_applies_an_update_only_when_it_is_newer_than_the_field() {
         .apply_mutation(&rename("Soy milk", 200), 3, "slow-device", 0)
         .await
         .unwrap();
-    assert_eq!(stale_seq, 4, "the stale update is still logged so peers converge on it");
+    assert_eq!(
+        stale_seq,
+        Some(4),
+        "the stale update is still logged so peers converge on it"
+    );
     let tie_seq = db
         .apply_mutation(&rename("Tie", 300), 4, "other-device", 0)
         .await
         .unwrap();
-    assert_eq!(tie_seq, 5);
+    assert_eq!(tie_seq, Some(5));
 
     let row = db.get_item(milk.id).await.unwrap().unwrap();
     assert_eq!(row.title, "Oat milk", "older and equal timestamps must not overwrite");

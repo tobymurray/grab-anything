@@ -476,7 +476,8 @@ paths:
            and broadcasts it as a WebSocket `Mutated` frame. If a mutation fails to apply
            (foreign-key violation, resurrecting a tombstoned list, ...) the request stops
            with 400 and the error text; mutations earlier in the array remain applied and
-           logged.
+           logged. A mutation of an item already deleted from the same list is not a
+           failure: it is skipped without a `list_seq`, log entry or broadcast.
         3. Mutations pushed in this request are applied **before** the pull below, so they
            are included in the returned range and in the returned `cursor`. The caller's
            own mutations are not filtered out by `device_id`; mutations are idempotent, so
@@ -495,6 +496,10 @@ paths:
         - `since` < `floor` (the history the client would need has been compacted away): a
           snapshot exactly as in the null case, but with `reset` true. The client must
           replace its local state for the list with the snapshot rather than merge.
+
+        In every case `mutations` ends with one `ItemDelete` for each mutation skipped
+        because its item was already deleted. These have no `list_seq` and do not affect
+        `cursor`.
 
         If the list no longer exists when a snapshot is needed, the response is 404.
 
@@ -962,7 +967,8 @@ paths:
         warning), applied to the database (idempotently, with tombstone checks and cascade
         deletes), logged with the list's next per-list sequence number, and broadcast as a
         `Mutated` frame to every subscriber of that list, **including the sender**.
-        Failures are logged server-side and not reported to the sending client.
+        Failures are logged server-side and not reported to the sending client. A mutation
+        of an already deleted item is skipped without a reply.
 
         **Sequence numbers and cursors:**
         Every `Mutated` frame carries `seq`, the mutation's per-list `list_seq` (the same
@@ -1251,7 +1257,8 @@ components:
           type: array
           description: |
             The list's log entries with `list_seq > since`, oldest first (including any the
-            caller just pushed). Empty when a snapshot is returned.
+            caller just pushed); none when a snapshot is returned. Then one `ItemDelete` for
+            each mutation in the request that was skipped because its item was already deleted.
           items:
             $ref: '#/components/schemas/Mutation'
         cursor:
@@ -1350,6 +1357,7 @@ components:
         - `Add` mutations check if the entity exists before adding
         - `Update` mutations set absolute state (not relative)
         - `Delete` mutations are no-ops if the entity doesn't exist
+        - Any mutation of an item already deleted from the same list is skipped
 
         **Dependency Ordering** (performed by the client via `Mutation::sort_by_dependency`
         before sending; the server applies mutations in the order received):
@@ -1631,7 +1639,9 @@ components:
 
     ItemDelete:
       type: object
-      description: Delete an item
+      description: >-
+        Delete an item. Final: any later mutation of the same `id` in the same list is skipped,
+        even if the item did not exist yet when it was deleted.
       required:
         - ItemDelete
       additionalProperties: false

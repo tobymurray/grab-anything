@@ -704,6 +704,7 @@ pub struct Snapshot {
 /// the client had no cursor or one older than the retained history (`reset`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SyncResponse {
+    /// Ends with an `ItemDelete` for each mutation in the request that was refused because its item was already deleted.
     pub mutations: Vec<Mutation>,
     /// Pass back as `since` next time.
     pub cursor: i64,

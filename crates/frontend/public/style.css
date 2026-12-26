@@ -914,6 +914,17 @@ textarea:focus-visible,
     display: none;
 }
 
+.access-lost {
+    padding: 12px 20px;
+    font-size: 14px;
+    background: #ede9fe;
+    color: #4c1d95;
+}
+
+.access-lost:empty {
+    display: none;
+}
+
 .default-badge {
     display: inline-block;
     padding: 4px 12px;

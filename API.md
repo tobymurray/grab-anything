@@ -34,7 +34,8 @@ The server never returns `401`. The full code list is in [Error Handling](#error
 **Tokens outlive their list.** Deleting a list does **not** delete its tokens (`share_tokens` has no foreign key to `lists`; databases created with the old cascading schema are rebuilt on startup by `Database::detach_share_tokens_from_lists`). Instead, `ListDelete` writes a tombstone to `deleted_lists`, and `verify_token` checks that table after the token itself passes: a valid token whose list is tombstoned is answered with `410 LIST_DELETED` on every protected endpoint. This lets a client that was offline while the list was deleted tell the two outcomes apart:
 
 - `LIST_DELETED` (`410`): the list is gone for everyone. Drop the local copy of the list (and its pending mutations, cursor and token).
-- `TOKEN_REVOKED` / `TOKEN_UNKNOWN` / `TOKEN_EXPIRED` (`403`): only *this* device's access was withdrawn. Keep the local copy read-only; do not delete the user's data.
+- `TOKEN_REVOKED` / `TOKEN_EXPIRED` (`403`): only *this* token stopped working. Use another one for the list; without one, keep the local copy read-only. Do not delete the user's data.
+- `TOKEN_UNKNOWN` (`403`): the token may still be good, since the server may be running with the wrong database. Keep the list editable and try again later.
 
 As in Matrix, loss of membership is delivered as data (the tombstone) rather than as an opaque auth failure, and every error carries an `errcode`.
 
@@ -309,11 +310,11 @@ Snapshot case (`since` was `null`, or below the list's compaction floor — then
 
 **Protocol check.** After the token check and before any mutation is examined, the server compares the request's `protocol` with its own `PROTOCOL_VERSION` (`check_protocol`). A client whose `protocol` is **greater** than the server's gets `400 PROTOCOL_UNSUPPORTED` (`client protocol 3 is newer than server protocol 2`) and nothing is applied; the frontend treats this as retriable (`SyncError::ServerOutdated`) and waits for the server to be updated. A client whose `protocol` is lower (including `0`) is served normally. The response always carries the server's `protocol`, which is how an outdated client learns it must update — see [Rolling upgrades](#rolling-upgrades).
 
-**Deleted lists.** If the token's list has a deletion tombstone, every sync for it — push or pull, with or without mutations — is `410 LIST_DELETED` (the token itself is still on file; see [Authentication](#authentication)). The client should drop the local list: the frontend maps `410` / `LIST_DELETED` to `SyncError::ListDeleted` and calls `forget_list`, discarding the list, its items, its pending mutations and its cursor. A `403` (`TOKEN_REVOKED`, `TOKEN_UNKNOWN`, `TOKEN_EXPIRED`) instead marks the list revoked and keeps it locally, read-only.
+**Deleted lists.** If the token's list has a deletion tombstone, every sync for it — push or pull, with or without mutations — is `410 LIST_DELETED` (the token itself is still on file; see [Authentication](#authentication)). The client should drop the local list: the frontend maps `410` / `LIST_DELETED` to `SyncError::ListDeleted` and calls `forget_list`, discarding the list, its items, its pending mutations and its cursor. After a `403` with `TOKEN_REVOKED` or `TOKEN_EXPIRED` it uses the list's next best token, and without one keeps the list locally, read-only.
 
 **Push (the request's `mutations`):**
 1. **Client** dependency-orders its pending mutations with `Mutation::sort_by_dependency` (ListAdd, ListUpdate\*, ItemAdd, ItemUpdate\*, then deletes) and sends them with `since` and `device_id`.
-2. For each mutation, **in the order received** (the server never reorders): the server validates it with `Mutation::validate` (text at most 1000 chars with no control characters other than tab; `position` a valid [order key](#order-keys-positions)) — failure is `400 BAD_REQUEST` with the message; checks that `list_id()` equals the token's list — mismatch is `403 FORBIDDEN` (`Mutation targets list <X> but token grants access to <Y>`); applies it; appends it to the `mutations` table with the list's next per-list sequence number **`list_seq`** (plus the request's `device_id` and the array index as `sequence_number`); and broadcasts it as a WebSocket `Mutated` frame carrying that `seq`. If a mutation fails to apply (foreign-key violation, resurrecting a tombstoned list, etc.) the request stops and returns `400 BAD_REQUEST` with the error text; mutations earlier in the array stay applied and logged.
+2. For each mutation, **in the order received** (the server never reorders): the server validates it with `Mutation::validate` (text at most 1000 chars with no control characters other than tab; `position` a valid [order key](#order-keys-positions)) — failure is `400 BAD_REQUEST` with the message; checks that `list_id()` equals the token's list — mismatch is `403 FORBIDDEN` (`Mutation targets list <X> but token grants access to <Y>`); applies it; appends it to the `mutations` table with the list's next per-list sequence number **`list_seq`** (plus the request's `device_id` and the array index as `sequence_number`); and broadcasts it as a WebSocket `Mutated` frame carrying that `seq`. If a mutation fails to apply (foreign-key violation, resurrecting a tombstoned list, etc.) the request stops and returns `400 BAD_REQUEST` with the error text; mutations earlier in the array stay applied and logged. An item mutation (another `ItemDelete` included) whose item was already deleted from the same list (`deleted_items`, kept as long as the list) is not a failure: it is skipped, with no `list_seq`, log entry or broadcast, and the rest of the array goes on.
 3. Pushed mutations are applied **before** the pull, so they are included in the returned range and in `cursor`. **The caller's own mutations are not filtered out** by `device_id`; `device_id` is recorded for audit only (defaulting to `unknown` when absent). Mutations are idempotent, so re-applying them is harmless.
 
 **Pull (the response):** every applied mutation carries a per-list sequence number `list_seq` (1, 2, 3, … per list, never reused). `cursor` is the highest `list_seq` the response covers and is what the client stores and sends back as `since` next time. With `floor` = the list's `compaction_floor`:
@@ -323,6 +324,8 @@ Snapshot case (`since` was `null`, or below the list's compaction floor — then
 | `null` | `[]` | the list's current highest `list_seq` | `{ list, items }` (items sorted by `position`) | `false` |
 | `>= floor` | log entries with `list_seq > since`, oldest first | last returned `list_seq`, or `since` if nothing new | `null` | `false` |
 | `< floor` | `[]` | the list's current highest `list_seq` | `{ list, items }` | `true` |
+
+After what the table lists, `mutations` also carries one `ItemDelete` for each mutation skipped because its item was already deleted, also beside a snapshot. These have no `list_seq` and do not affect `cursor`; they are there because the client may still hold the item with a `since` past its deletion.
 
 On `reset: true` the client must **replace** its local state for the list with the snapshot rather than merge; on an initial snapshot (`since: null`) merging with LWW is fine. On an incremental response the client applies the mutations with last-write-wins on `updated_at`. If the list row no longer exists when a snapshot is needed and it has no tombstone, the response is `404 NOT_FOUND` (a tombstoned list is `410 LIST_DELETED` before the sync body is examined).
 
@@ -335,7 +338,7 @@ The `device_id` is a stable per-browser identifier stored in `localStorage`. It 
 The server compacts the `mutations` table in a background task (`db::compact`) every `COMPACTION_INTERVAL_SECS` (default `3600`; `0` disables compaction). Each pass applies three rules:
 
 1. **Superseded updates.** `ItemUpdateTitle`, `ItemSetComplete`, `ItemUpdatePosition`, `ItemUpdateNotes`, `ListUpdateName` and `ListUpdatePosition` rows older than **10 minutes** are dropped when a row of the same type for the same target beats them; the one with the latest `updated_at` (the first logged, on a tie) is kept.
-2. **Deleted targets.** Rows older than 10 minutes that operate on an item or list which has since been deleted are dropped; the `ItemDelete` / `ListDelete` tombstone row itself is kept.
+2. **Deleted targets.** Rows older than 10 minutes that operate on an item or list which has since been deleted are dropped; the `ItemDelete` / `ListDelete` tombstone row itself is kept (until rule 3; `deleted_items` remembers the deletion after that).
 3. **Retention.** Rows older than `MUTATION_RETENTION_DAYS` (default `30`; `0` keeps everything) are dropped, and each affected list's `compaction_floor` is raised to the highest `list_seq` removed. A client whose `since` is below that floor gets a snapshot with `reset: true` on its next sync.
 
 Rules 1 and 2 leave holes in `list_seq` within the retained history; that is expected and does not affect `cursor` semantics (sequence numbers are never reused). Only rule 3 raises the floor and therefore only rule 3 can trigger a `reset`.
@@ -474,7 +477,7 @@ The HTTP upgrade carries no credentials. Authentication happens **in-band** imme
    `subscribed_lists` may be empty if no token verified; the connection stays open but receives and accepts nothing. `protocol` is the server's `PROTOCOL_VERSION`. If it differs from the client's the server logs a warning (`WS client protocol differs`) but still acks; the WebSocket never rejects on version. The client compares `AuthAck.protocol` with its own and, when the server is newer, updates itself (see [Rolling upgrades](#rolling-upgrades)).
 5. If no `Auth` frame arrives within 5 s, or the client closes first, the server closes the socket.
 
-After the handshake the server **only forwards `Mutated` broadcasts** whose `list_id` is in the subscription set, and **only accepts inbound `Mutate` frames** whose mutation `list_id()` is in the set. Mutations for other lists are dropped with a server-side warning; no error frame is sent. Mutations that fail `Mutation::validate` (text too long, control characters, invalid order key) and applying failures (e.g. tombstoned list) are likewise logged, not reported. Both `read` and `write` tokens subscribe to broadcasts; the WebSocket path does not currently distinguish read from write for inbound mutations.
+After the handshake the server **only forwards `Mutated` broadcasts** whose `list_id` is in the subscription set, and **only accepts inbound `Mutate` frames** whose mutation `list_id()` is in the set. Mutations for other lists are dropped with a server-side warning; no error frame is sent. Mutations that fail `Mutation::validate` (text too long, control characters, invalid order key) and applying failures (e.g. tombstoned list) are likewise logged, not reported. A mutation of an already deleted item is skipped silently; the client's next `/api/sync` settles it. Both `read` and `write` tokens subscribe to broadcasts; an inbound mutation needs a `write` token for its list and is otherwise dropped the same way.
 
 ### Message Types
 
@@ -613,7 +616,7 @@ Every item mutation carries `list_id` so the server can authorize and route it w
 | `ItemSetComplete` | `{ id, list_id, completed, updated_at }` |
 | `ItemUpdatePosition` | `{ id, list_id, position, updated_at }` |
 | `ItemUpdateNotes` | `{ id, list_id, notes, updated_at }` |
-| `ItemDelete` | `{ id, list_id }` |
+| `ItemDelete` | `{ id, list_id }`. Final: any later mutation of the same `id` in the same list is skipped, even if the item did not exist yet when it was deleted |
 
 All update mutations carry an `updated_at` timestamp (milliseconds since Unix epoch) used for Last-Write-Wins conflict resolution. The server and the client apply the same rule: an update takes effect only if its `updated_at` is strictly newer than the last write to the same item field (`field_times`), or than the list's `updated_at` for a list (ties keep the current value). Edits to different fields of one item therefore never overwrite each other. A stale update is still logged and broadcast so every peer resolves it the same way, but it never changes the state a snapshot is built from. `Mutation::list_id()` returns the list's own `id` for list mutations and `list_id` for item mutations.
 
@@ -677,9 +680,11 @@ The frontend classifies sync errors for retry logic:
 | `ServerError` | Yes | 500, 502, 503 |
 | `ClientError` (408, 429) | Yes | Timeout, rate limited |
 | `ServerOutdated` | Yes | 400 `errcode: PROTOCOL_UNSUPPORTED`; this client speaks a newer protocol than the server — mutations stay queued until the server is updated |
-| `ClientError` (other) | No | 400 Bad Request (any `errcode` other than `PROTOCOL_UNSUPPORTED`) |
+| `ClientError` (other) | No | 403 `FORBIDDEN`, 400 Bad Request (any `errcode` other than `PROTOCOL_UNSUPPORTED`) |
 | `ForeignKeyViolation` | No | Item references nonexistent list |
-| `TokenAuthenticationFailed` | No | 403: `TOKEN_UNKNOWN`, `TOKEN_REVOKED`, `TOKEN_EXPIRED`, `INSUFFICIENT_PERMISSION`, `FORBIDDEN`; the list is kept locally, read-only |
+| `TokenNotRecognised` | Yes | 403: `TOKEN_UNKNOWN`, or no `errcode`; mutations stay queued |
+| `TokenAuthenticationFailed` | No | 403: `TOKEN_REVOKED`, `TOKEN_EXPIRED`; the list's next best token takes over, and without one the list is kept locally, read-only |
+| `ReadOnly` | No | 403: `INSUFFICIENT_PERMISSION` |
 | `ListDeleted` | No | 410 or `errcode: LIST_DELETED`; the list is dropped locally (`forget_list`) |
 | `SerializationError` | No | Malformed JSON |
 

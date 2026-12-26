@@ -3,6 +3,7 @@ mod components;
 pub mod config;
 pub mod db_service;
 mod device_id;
+mod list_tokens;
 mod models;
 mod store;
 mod sync_service;

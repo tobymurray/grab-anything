@@ -114,7 +114,7 @@ async fn edits_after_retention_empties_the_log_reach_a_current_device() {
         .await
         .unwrap();
     device.sync(&app, &t, vec![]).await;
-    assert_eq!(device.titles, ["eggs", "milk"], "eggs was logged as seq {seq}");
+    assert_eq!(device.titles, ["eggs", "milk"], "eggs was logged as seq {seq:?}");
 
     let quiet = device.sync(&app, &t, vec![]).await;
     assert!(
@@ -140,9 +140,11 @@ async fn edits_after_compaction_drops_the_newest_row_reach_a_current_device() {
         id: gone.target_id(),
         list_id: id,
     };
-    for m in [list(id), gone, delete, late] {
+    for m in [list(id), gone, delete] {
         state.db.apply_mutation(&m, 1, "d", 0).await.unwrap();
     }
+    // Applying it would be refused, but an older database can hold one.
+    state.db.log_unified_mutation(&late, 1, "d", 0).await.unwrap();
     let mut device = Device::default();
     device.sync(&app, &t, vec![]).await;
     assert_eq!(device.since, 4);
@@ -157,7 +159,7 @@ async fn edits_after_compaction_drops_the_newest_row_reach_a_current_device() {
         .await
         .unwrap();
     device.sync(&app, &t, vec![]).await;
-    assert_eq!(device.titles, ["eggs"], "eggs was logged as seq {seq}");
+    assert_eq!(device.titles, ["eggs"], "eggs was logged as seq {seq:?}");
 }
 
 /// The newest row can be the losing one: an edit made offline earlier but sent later.

@@ -119,6 +119,9 @@ pub enum Mutation {
   (`apply_mutation`'s `WHERE <field>_updated_at < ?`) only when strictly newer than the last
   write to that field. Title, completion, notes and position each have their own time
   (`Item::field_times`; `Item::updated_at` is the latest of them); lists use one `updated_at`
+- **Deletion is final**: the server refuses any mutation of an item already deleted from that list,
+  however late it arrives (`deleted_items`), and clients ignore messages that still carry the item
+  (`DeletedItems` in `store.rs`)
 - **Dependency-aware**: `Mutation::sort_by_dependency()` ensures lists sync before items
 - **Offline-capable**: Queue mutations locally, sync when online
 - **Shared helpers**: `equals_for_dedup()`, `settles()`, `target_id()`, `list_id()`, `mutation_type()` in shared crate
@@ -233,9 +236,9 @@ visible whatever the filter, so a remote tick cannot remove an editor in use.
   page is hidden (`on_page_hidden`). An emptied summary reverts; it never deletes
 - `delete_item_with_undo` hides the item (`ItemStore::items()` filters it out) and **delays**
   the `ItemDelete` for `UNDO_WINDOW_MS`; `undo_toast.rs` offers Undo. Do not implement undo by
-  re-adding the item: compaction drops every `ItemAdd` of an id that has an `ItemDelete` in the
-  log. Hiding the page or starting another deletion lets the waiting one go through, and
-  `localStorage` `deferred_delete:v1` finishes one interrupted by a crash
+  re-adding the item: a deleted id is refused. Hiding the page or starting another deletion lets
+  the waiting one go through, and `sessionStorage` `deferred_delete:v1` finishes one interrupted
+  by a crash
 - Notes allow newlines and tabs, up to `shared::MAX_NOTES_LEN` chars (`validate_notes`,
   `sanitize_notes`)
 
@@ -248,9 +251,9 @@ visible whatever the filter, so a remote tick cannot remove an editor in use.
   - `store`: Item objects with `id` as key path
   - `lists`: List objects with `id` as key path
   - `pending_mutations`: Queued mutations for offline support
-  - `tokens`: Capability tokens for list access
-- Schema version 6 (bumping it clears items, lists and the pending queue; v6 introduced
-  string positions). Adding a field does not need a bump: `Item` is deserialised through
+  - `tokens`: Capability tokens, one record per list with `list_id` as key path
+- Bumping `DB_VERSION` clears every store, tokens included, and `localStorage`. Without its
+  tokens a device cannot open its lists again. Adding a field does not need a bump: `Item` is deserialised through
   `StoredItem`, which fills in `notes` and `field_times` for items stored before they existed
 - Sync cursors live in `localStorage` (`sync_cursors:v2`), as does a synchronous journal of
   the pending queue (`pending_mutations_journal:v1`) that survives a reload racing an
@@ -259,12 +262,15 @@ visible whatever the filter, so a remote tick cannot remove an editor in use.
   records or changes (`change_pending`), never a whole collection from memory
 
 **Backend: SQLite** (`backend/src/db.rs`)
-- Five tables (`Database::migrate` creates or upgrades them on every start):
+- Tables (`Database::migrate` creates or upgrades them on every start):
   - `lists`: List state (id, name, position, is_default, timestamps)
   - `items`: Item state (id, list_id FK, title, completed, position, notes, timestamps, one
     `*_updated_at` per field; `add_notes_and_field_times` migrates older databases)
   - `mutations`: Unified audit log (mutation_type, target_id, list_id, data, timestamp, device_id, sequence_number)
   - `deleted_lists`: Tombstones to prevent resurrection
+  - `deleted_items`: The same for items, per list; not pruned with the log, dropped with the list.
+    A refused mutation gets no sequence number and no broadcast. `/api/sync` answers it with an
+    `ItemDelete`, since the client's cursor may already be past the logged one
   - `share_tokens`: Capability token storage (hashed)
 - FK enforcement: `Database::new()` sets `.foreign_keys(true)` via `SqliteConnectOptions` (explicit since Phase 1.5)
 - Mutation log rows carry `list_seq` (per-list, contiguous); `lists.compaction_floor` is the
@@ -287,8 +293,11 @@ visible whatever the filter, so a remote tick cannot remove an editor in use.
   body `{ "errcode", "error" }`: `TOKEN_UNKNOWN` / `TOKEN_REVOKED` / `TOKEN_EXPIRED` /
   `INSUFFICIENT_PERMISSION` (403) and `LIST_DELETED` (410). Tokens are **not** deleted
   with their list, so a device that was offline during a deletion learns "gone" rather
-  than "forbidden" and drops the list (`ItemStore::forget_list`); a revoked token keeps
-  the local copy but stops syncing that list (`revoked_lists`)
+  than "forbidden" and drops the list (`ItemStore::forget_list`); a refused token
+  makes the client use the list's next best one, and when none is left the client keeps
+  the local copy, read-only, and stops syncing it. `TOKEN_UNKNOWN` is not a refusal unless the
+  server knows another of the list's tokens: it may be running with the wrong database, so the
+  list stays editable, its edits stay queued, and full sync rounds try again
 - Enforced on: `GET/POST /api/items`, `POST/DELETE /api/items/{id}`, `GET /api/lists`,
   `POST /api/sync` (writes additionally call `require_write`). `POST /api/sync` compares
   every mutation's `list_id()` against the token's list; a read token may call it to pull,
@@ -302,8 +311,11 @@ visible whatever the filter, so a remote tick cannot remove an editor in use.
   gets `INSUFFICIENT_PERMISSION` as `SyncError::ReadOnly`, distinct from a revocation.
   `ItemStore::is_read_only` hides editing in the UI and `apply_unified_mutation` refuses
   the mutation. Dashboard "Remove" forgets the list on this device only. Snapshots replace
-  the local copy. `import_token` keeps a valid held token unless the link grants more
-  (write beats read, then later expiry)
+  the local copy. A device keeps every token it is given for a list
+  (`list_tokens.rs`) and uses the best one the server has not refused (write beats read, then
+  later expiry). A list with no entry in `ItemStore::tokens` was made here and is writable; an
+  entry without a usable token is neither. Expiry is the server's call: past `expires_at` the
+  client asks it at every periodic sync until it refuses the token
 - Bootstrap: `POST /api/lists` needs no `Authorization`; the client generates the list's
   first write token and sends it in the body, and `Database::register_list` stores list and
   token in one transaction. The same id with any other token gets 409 `LIST_TAKEN`. More
@@ -313,8 +325,9 @@ visible whatever the filter, so a remote tick cannot remove an editor in use.
   that list. The list view's "Access" button (`access_panel.rs`) is the UI for it
 - `auth_required` defaults to **true** (`config.rs`). `BOOTSTRAP_AUTH=off` bypasses all
   checks and logs a warning. CI deploys run with it on (`deployment/grab-anything.env`)
-- Frontend stores tokens in the IndexedDB `tokens` store (keyed by `list_id`), presents
-  all of them in the WS handshake, and sends the per-list token as an `Authorization`
+- Frontend stores tokens in the IndexedDB `tokens` store (one record per list with all its
+  tokens, changed in one transaction because tabs share it), presents
+  all usable ones in the WS handshake, and sends the list's best token as an `Authorization`
   header on every HTTP call (never in the URL — the request span logs the path only)
 - Abuse limits: per-client rate limiting (`rate_limit.rs`; `RATE_LIMIT_PER_MINUTE`,
   `RATE_LIMIT_UNAUTH_PER_MINUTE`, `TRUST_PROXY_HEADERS`), 16 KiB / 64 KiB (`/api/items`) / 2 MiB
@@ -502,8 +515,8 @@ pub enum DbRequest {
     SaveLists(Vec<List>),
     SavePendingMutations(Vec<Mutation>),
     LoadPendingMutations(mpsc::UnboundedSender<Vec<Mutation>>),
-    SaveToken(StoredToken),
-    LoadToken(Uuid, mpsc::UnboundedSender<Option<StoredToken>>),
+    ChangeTokens(Uuid, TokenChange),
+    LoadTokens(Uuid, oneshot::Sender<ListTokens>),
     // ...
 }
 ```
@@ -554,7 +567,8 @@ wrong-list token, read-only token on writes), `tests/ws_auth_test.rs` (auth time
 per-list broadcast filtering), `tests/read_only_test.rs` (what a read token can and cannot
 do over HTTP and WebSocket), `tests/hardening_test.rs` (rate limits, body limits,
 validation, bypass mode, header tokens), `tests/item_fields_test.rs` (notes, per-field
-conflicts, migrating a pre-notes database). `router::build_router` is shared with `main.rs`
+conflicts, migrating a pre-notes database), `tests/deleted_item_test.rs` (late and repeated
+changes to deleted items). `router::build_router` is shared with `main.rs`
 so the tests run the real middleware stack.
 
 ### End-to-End Tests (Playwright)
@@ -567,7 +581,8 @@ Projects: `firefox`, `webkit`, `chromium`; run one with `--project=webkit`. Rate
 disabled for the suite (it creates dozens of lists a minute from one IP). `a11y.spec.ts`
 runs axe-core WCAG 2.2 AA checks; `reorder-mode.spec.ts` and `list-bootstrap.spec.ts`
 cover the accessible reorder path and the list-registration flow; `item-details.spec.ts`
-covers expanding, editing, undo and two devices editing one item; `focus-on-reorder.spec.ts`
+covers expanding, editing, undo and two devices editing one item; `deleted-item.spec.ts` covers
+late changes and messages that would bring a deleted item back; `focus-on-reorder.spec.ts`
 covers someone else changing the list while a field or button in it has the focus.
 
 ### Manual Testing
