@@ -629,6 +629,13 @@ impl ItemStore {
                 store.run_sync("ws-reconnect", Scope::AllKnownLists);
             }
         });
+        let acknowledged = self.ws.server_protocol_signal();
+        Effect::new(move || {
+            // A server that does not check tokens never acknowledges a connection.
+            if connected.get() && acknowledged.get_untracked().is_none() {
+                store.run_sync("ws-unacknowledged", Scope::AllKnownLists);
+            }
+        });
     }
 
     /// Watch the WebSocket resync signal and fire an HTTP sync whenever the server
@@ -698,9 +705,9 @@ impl ItemStore {
             let mut rounds_offline = 0;
             loop {
                 gloo_timers::future::TimeoutFuture::new(sync_interval).await;
-                // Without a subscription nothing else brings in other people's edits. That is one request per
+                // Without a socket nothing else brings in other people's edits. That is one request per
                 // list, so not every round: the server limits requests per address.
-                let scope = if store_copy.ws.authenticated_signal().get_untracked() {
+                let scope = if store_copy.ws.connected_signal().get_untracked() {
                     rounds_offline = 0;
                     Scope::PendingOnly
                 } else {

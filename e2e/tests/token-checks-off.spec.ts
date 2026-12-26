@@ -34,8 +34,14 @@ test("without token checks, changes made elsewhere arrive and every list can be 
     await add(listId, token, "Bread", "a1");
     await expect(titles).toHaveText(["Milk", "Bread"], { timeout: 3_000 });
 
+    await backendControl.stop();
+    await page.waitForTimeout(3_000);
+    await backendControl.start();
+    await add(listId, token, "Eggs", "a2");
+    await expect(titles).toHaveText(["Milk", "Bread", "Eggs"], { timeout: 10_000 });
+
     // Long enough for the rounds in which the device registers the lists it was sent.
-    await page.waitForTimeout(12_000);
+    await page.waitForTimeout(8_000);
     await page.goto(`/list/${other}`);
     await expect(titles).toHaveCount(10);
     await addItem(page, "Mine");
