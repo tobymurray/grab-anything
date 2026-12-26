@@ -7,7 +7,8 @@ A local-first, real-time sync to-do list built with Rust, Leptos (WASM), and Axu
 - **Local-first**: Works offline with IndexedDB persistence and service worker
 - **Real-time sync**: WebSocket-based mutation broadcasting with HTTP fallback
 - **Multi-list support**: Organize items into multiple lists with drag-and-drop reordering
-- **Conflict resolution**: Last-Write-Wins using mutation timestamps
+- **Expandable items**: tap an item to edit its summary, add notes or delete it (with undo)
+- **Conflict resolution**: Last-Write-Wins per item field using mutation timestamps
 - **Idempotent mutations**: All operations safe to retry and deduplicate
 - **PWA**: Installable, works offline, auto-updates (60s polling)
 - **Resilient sync**: Exponential backoff on disconnect, automatic catch-up on reconnect, overflow recovery via ResyncRequired
@@ -50,7 +51,7 @@ grab-anything/
 
 ## Architecture
 
-All state changes flow through a unified `Mutation` enum (9 variants covering list and item CRUD). Mutations are idempotent, dependency-sorted, and applied consistently across IndexedDB (frontend), in-memory signals (UI), and SQLite (backend).
+All state changes flow through a unified `Mutation` enum (10 variants covering list and item CRUD). Mutations are idempotent, dependency-sorted, and applied consistently across IndexedDB (frontend), in-memory signals (UI), and SQLite (backend).
 
 **Sync**: WebSocket for real-time broadcast, HTTP POST `/api/sync` as periodic fallback (every 5s). Pending mutations queue in IndexedDB for offline support. On WebSocket reconnect, an immediate HTTP sync fetches any missed mutations. If the broadcast channel overflows, the server sends `ResyncRequired` to trigger a full catch-up.
 
@@ -65,7 +66,7 @@ is an enforced allowlist. Possession of a token *is* the authorization — see
 
 ## Known Limitations
 
-- LWW conflict resolution is whole-item (concurrent edits to different fields of the same item can lose one)
+- LWW conflict resolution is per field: two people editing the same item's notes at once keep only the later version
 - No logical clocks — wall-clock skew between devices can cause incorrect conflict resolution
 
 See [AUDIT.md](./AUDIT.md) for the complete risk assessment and [PLAN.md](./PLAN.md) for the roadmap.

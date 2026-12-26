@@ -20,7 +20,9 @@ async fn test_list_must_exist_before_items() {
         title: "Item".to_string(),
         completed: false,
         position: "a0".to_string(),
+        notes: String::new(),
         updated_at: 100,
+        field_times: shared::FieldTimes::all(100),
     });
 
     let result = db.apply_mutation(&item_mutation, 100, "test-device", 0).await;
@@ -61,7 +63,9 @@ async fn test_dependency_ordered_sync_succeeds() {
             title: "Milk".to_string(),
             completed: false,
             position: "a0".to_string(),
+            notes: String::new(),
             updated_at: 101,
+            field_times: shared::FieldTimes::all(101),
         }),
         Mutation::ItemAdd(Item {
             id: item2_id,
@@ -69,7 +73,9 @@ async fn test_dependency_ordered_sync_succeeds() {
             title: "Eggs".to_string(),
             completed: false,
             position: "a1".to_string(),
+            notes: String::new(),
             updated_at: 102,
+            field_times: shared::FieldTimes::all(102),
         }),
         // Step 3: Update items
         Mutation::ItemSetComplete {
@@ -137,7 +143,9 @@ async fn test_out_of_order_mutations_fail() {
             title: "Milk".to_string(),
             completed: false,
             position: "a0".to_string(),
+            notes: String::new(),
             updated_at: 100,
+            field_times: shared::FieldTimes::all(100),
         }),
         // List comes second (too late!)
         Mutation::ListAdd(List {
@@ -216,7 +224,9 @@ async fn test_delete_list_cascades_to_items() {
             title: "Milk".to_string(),
             completed: false,
             position: "a0".to_string(),
+            notes: String::new(),
             updated_at: 100,
+            field_times: shared::FieldTimes::all(100),
         }),
     ];
 
@@ -284,7 +294,9 @@ async fn test_tombstone_prevents_resurrection() {
         title: "Orphan Item".to_string(),
         completed: false,
         position: "a0".to_string(),
+        notes: String::new(),
         updated_at: 200,
+        field_times: shared::FieldTimes::all(200),
     });
 
     let result = db.apply_mutation(&item_mutation, 200, "test-device", 2).await;
@@ -326,7 +338,9 @@ async fn test_real_world_offline_scenario() {
             title: "Milk".to_string(),
             completed: false,
             position: "a0".to_string(),
+            notes: String::new(),
             updated_at: 1001,
+            field_times: shared::FieldTimes::all(1001),
         }),
         Mutation::ItemAdd(Item {
             id: eggs_id,
@@ -334,7 +348,9 @@ async fn test_real_world_offline_scenario() {
             title: "Eggs".to_string(),
             completed: false,
             position: "a1".to_string(),
+            notes: String::new(),
             updated_at: 1002,
+            field_times: shared::FieldTimes::all(1002),
         }),
         Mutation::ItemAdd(Item {
             id: bread_id,
@@ -342,7 +358,9 @@ async fn test_real_world_offline_scenario() {
             title: "Bread".to_string(),
             completed: false,
             position: "a2".to_string(),
+            notes: String::new(),
             updated_at: 1003,
+            field_times: shared::FieldTimes::all(1003),
         }),
         // User completes the milk item
         Mutation::ItemSetComplete {

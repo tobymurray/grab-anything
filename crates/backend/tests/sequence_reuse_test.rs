@@ -44,6 +44,8 @@ fn add(list_id: Uuid, title: &str) -> Mutation {
         title: title.into(),
         completed: false,
         position: "a0".into(),
+        notes: String::new(),
+        field_times: shared::FieldTimes::all(1),
         updated_at: 1,
     })
 }
@@ -156,4 +158,39 @@ async fn edits_after_compaction_drops_the_newest_row_reach_a_current_device() {
         .unwrap();
     device.sync(&app, &t, vec![]).await;
     assert_eq!(device.titles, ["eggs"], "eggs was logged as seq {seq}");
+}
+
+/// The newest row can be the losing one: an edit made offline earlier but sent later.
+#[tokio::test]
+async fn edits_after_compaction_drops_a_losing_newest_row_reach_a_current_device() {
+    let db = Database::new(":memory:").await.unwrap();
+    let list_id = Uuid::new_v4();
+    let milk = Item::new_with_timestamp(list_id, "Milk", "a0", 100);
+    let id = milk.id;
+    let title = |title: &str, updated_at| Mutation::ItemUpdateTitle {
+        id,
+        list_id,
+        title: title.into(),
+        updated_at,
+    };
+    for m in [
+        list(list_id),
+        Mutation::ItemAdd(milk),
+        title("Oat milk", 300),
+        title("Late", 200),
+    ] {
+        db.apply_mutation(&m, 1, "d", 0).await.unwrap();
+    }
+    let cursor = db.list_cursor(list_id).await.unwrap();
+    db.compact(COMPACT_AFTER_MS + 2, COMPACT_AFTER_MS, 0).await.unwrap();
+
+    let tick = Mutation::ItemSetComplete {
+        id,
+        list_id,
+        completed: true,
+        updated_at: 400,
+    };
+    db.apply_mutation(&tick, COMPACT_AFTER_MS + 3, "peer", 0).await.unwrap();
+    let missed = db.mutations_after(list_id, cursor).await.unwrap();
+    assert_eq!(missed.into_iter().map(|(m, _)| m).collect::<Vec<_>>(), [tick]);
 }

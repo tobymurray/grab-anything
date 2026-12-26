@@ -115,7 +115,7 @@ fn ListCard(list: List, store: ItemStore, #[prop(into)] is_current: Signal<bool>
 
     let item_count = move || {
         store
-            .items
+            .items()
             .with(|items| items.iter().filter(|item| item.list_id == list_id).count())
     };
 

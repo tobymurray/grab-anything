@@ -57,10 +57,6 @@ test.describe("Accessibility (axe-core, WCAG 2.2 AA)", () => {
     await expect(page.locator("li.item")).toHaveCount(3);
 
     const violations = await runAxe(page);
-    await page.locator("li.item").first().hover();
-    await page.locator("li.item .edit-title").first().click();
-    await expect(page.locator("input.edit")).toBeFocused();
-    violations.push(...(await runAxe(page)));
     await page.locator(".rename-list").click();
     await expect(page.locator("input.rename-input")).toBeFocused();
     violations.push(...(await runAxe(page)));
@@ -70,5 +66,25 @@ test.describe("Accessibility (axe-core, WCAG 2.2 AA)", () => {
         violations
       )}`
     ).toBe(0);
+  });
+
+  test("an expanded item, a completed item and the undo toast have no WCAG 2.2 AA violations", async ({ page }) => {
+    await navigateToList(page, `A11y-Expanded-${Date.now()}`);
+    for (const title of ["Milk", "Eggs", "Bread"]) await addItem(page, title);
+    await page.locator("ul.filters a", { hasText: "All" }).click();
+    await page.locator("li.item", { hasText: "Eggs" }).locator("input.toggle").click();
+    const bread = page.locator("li.item", { hasText: "Bread" });
+    await bread.locator("button.summary").click();
+    await bread.locator("button.delete-item").click();
+    await expect(page.locator(".undo-toast-btn")).toBeVisible();
+
+    const milk = page.locator("li.item", { hasText: "Milk" });
+    await milk.locator("button.summary").click();
+    await milk.locator("textarea.edit-notes").fill("2 litres");
+    await milk.locator("input.edit-title").focus();
+    await expect(milk.locator(".notes-marker")).toBeVisible();
+
+    const violations = await runAxe(page);
+    expect(violations.length, formatViolations(violations)).toBe(0);
   });
 });

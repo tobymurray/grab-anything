@@ -169,6 +169,7 @@ pub async fn create_item(
 ) -> Result<Json<DbItem>, ApiError> {
     require_write(&token).map_err(ApiError::from)?;
     shared::validate_text("item title", &req.title).map_err(ApiError::BadRequest)?;
+    shared::validate_notes(&req.notes).map_err(ApiError::BadRequest)?;
     if auth_bypassed(&state) {
         return Err(ApiError::BadRequest(
             "POST /api/items needs a list-scoped token; use /api/sync with an ItemAdd mutation".to_string(),
@@ -187,8 +188,10 @@ pub async fn create_item(
         title: req.title,
         completed: false,
         position,
+        notes: req.notes,
         created_at: now,
         updated_at: now,
+        field_times: shared::FieldTimes::all(now),
     };
     state.db.create_item(&item).await?;
 
@@ -214,7 +217,11 @@ pub async fn update_item(
         shared::validate_position("item position", position).map_err(ApiError::BadRequest)?;
     }
 
-    let mut item = state.db.get_item(id).await?.ok_or(ApiError::NotFound)?;
+    if let Some(notes) = &req.notes {
+        shared::validate_notes(notes).map_err(ApiError::BadRequest)?;
+    }
+
+    let item = state.db.get_item(id).await?.ok_or(ApiError::NotFound)?;
 
     if state.auth_required && item.list_id != token.list_id {
         return Err(ApiError::Forbidden(
@@ -222,55 +229,59 @@ pub async fn update_item(
         ));
     }
 
-    let mut mutations = Vec::new();
-    let now = chrono::Utc::now().timestamp_millis();
-
     let list_id = item.list_id;
+    let updated_at = shared::next_updated_at(item.updated_at);
+    let mut mutations = Vec::new();
 
     if let Some(title) = req.title {
-        item.title = title.clone();
-        item.updated_at = now;
         mutations.push(Mutation::ItemUpdateTitle {
             id,
             list_id,
             title,
-            updated_at: now,
+            updated_at,
         });
     }
 
     if let Some(completed) = req.completed
         && item.completed != completed
     {
-        item.completed = completed;
-        item.updated_at = now;
         mutations.push(Mutation::ItemSetComplete {
             id,
             list_id,
             completed,
-            updated_at: now,
+            updated_at,
         });
     }
 
     if let Some(position) = req.position
         && item.position != position
     {
-        item.position = position.clone();
-        item.updated_at = now;
         mutations.push(Mutation::ItemUpdatePosition {
             id,
             list_id,
             position,
-            updated_at: now,
+            updated_at,
         });
     }
 
-    state.db.update_item(&item).await?;
-
-    for (idx, mutation) in mutations.iter().enumerate() {
-        let seq = state.db.log_unified_mutation(mutation, now, "api", idx as i64).await?;
-        state.broadcast_to_list(list_id, seq, "api", mutation.clone());
+    if let Some(notes) = req.notes
+        && item.notes != notes
+    {
+        mutations.push(Mutation::ItemUpdateNotes {
+            id,
+            list_id,
+            notes,
+            updated_at,
+        });
     }
 
+    let now = chrono::Utc::now().timestamp_millis();
+    for (idx, mutation) in mutations.into_iter().enumerate() {
+        let seq = state.db.apply_mutation(&mutation, now, "api", idx as i64).await?;
+        state.broadcast_to_list(list_id, seq, "api", mutation);
+    }
+
+    let item = state.db.get_item(id).await?.ok_or(ApiError::NotFound)?;
     Ok(Json(item))
 }
 

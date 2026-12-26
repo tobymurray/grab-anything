@@ -36,13 +36,13 @@ test.describe("Multi-Tab Sync (WebSocket broadcast)", () => {
     const input = page.locator('input[placeholder="Grab anything?"]');
     await input.fill("Synced item");
     await input.press("Enter");
-    await expect(page.locator("li.item label", { hasText: "Synced item" })).toBeVisible({
+    await expect(page.locator("li.item .summary-text", { hasText: "Synced item" })).toBeVisible({
       timeout: 3_000,
     });
     await snap("sync-tab1-created");
 
     // Should appear in tab 2
-    await expect(page2.locator("li.item label", { hasText: "Synced item" })).toBeVisible({
+    await expect(page2.locator("li.item .summary-text", { hasText: "Synced item" })).toBeVisible({
       timeout: SYNC_TIMEOUT,
     });
     await snap("sync-tab2-received");
@@ -132,7 +132,9 @@ test.describe("Multi-Tab Sync (WebSocket broadcast)", () => {
     });
 
     // Delete in tab 1
-    await page.locator("li.item", { hasText: "Delete via tab 1" }).locator("button.destroy").click();
+    const doomed = page.locator("li.item", { hasText: "Delete via tab 1" });
+    await doomed.locator("button.summary").click();
+    await doomed.locator("button.delete-item").click();
     await snap("sync-deleted-tab1");
 
     // Should disappear from tab 2

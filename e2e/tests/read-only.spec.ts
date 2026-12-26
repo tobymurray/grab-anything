@@ -75,7 +75,7 @@ async function acceptLink(page: Page, link: string): Promise<void> {
 }
 
 function item(page: Page, title: string) {
-  return page.locator("li.item label", { hasText: title });
+  return page.locator("li.item .summary-text", { hasText: title });
 }
 
 async function newDevice(browser: Browser): Promise<Page> {
@@ -159,6 +159,11 @@ test.describe("Read-only share links", () => {
 
   test("the list view offers no edits and queues nothing", async ({ page }) => {
     const { listId, owner } = await serverList();
+    const [milk] = (await (
+      await fetch(backendUrl("items"), { headers: { Authorization: `Bearer ${owner}` } })
+    ).json()) as Array<{ id: string }>;
+    const note = { id: milk.id, list_id: listId, notes: "Oat, two of them", updated_at: Date.now() + 1000 };
+    expect((await post("sync", owner, { mutations: [{ ItemUpdateNotes: note }], since: 0 })).status).toBe(200);
     await acceptLink(page, `/join#${await mint(listId, owner, "read")}`);
     await expect(item(page, "Milk")).toBeVisible({ timeout: 15_000 });
 
@@ -168,15 +173,23 @@ test.describe("Read-only share links", () => {
     await expect(page.locator("button.reorder-toggle")).toHaveCount(0);
     await expect(page.locator("input.toggle")).toBeDisabled();
     await page.locator("li.item").hover();
-    await expect(page.locator("button.destroy")).toBeHidden();
-    await expect(page.locator("button.edit-title")).toBeHidden();
     await expect(page.locator("button.rename-list")).toHaveCount(0);
     await expect(page.locator(".drag-handle")).toBeHidden();
-    await item(page, "Milk").dblclick();
-    await expect(page.locator("input.edit")).toHaveCount(0);
+
+    // Notes can be read, not changed.
+    await item(page, "Milk").click();
+    const [title, notes] = [page.locator("input.edit-title"), page.locator("textarea.edit-notes")];
+    await expect(notes).toHaveValue("Oat, two of them");
+    await expect(title).not.toBeEditable();
+    await expect(notes).not.toBeEditable();
+    await expect(page.locator("button.delete-item")).toHaveCount(0);
 
     // Reach past the hidden and disabled controls: the store has to refuse on its own.
-    await page.locator("button.destroy").evaluate((b: HTMLButtonElement) => b.click());
+    for (const field of [title, notes]) {
+      await field.evaluate((f: HTMLInputElement | HTMLTextAreaElement) => (f.readOnly = false));
+      await field.fill("Smuggled");
+      await field.blur();
+    }
     await page.locator("input.toggle").evaluate((i: HTMLInputElement) => {
       i.disabled = false;
       i.click();

@@ -11,6 +11,9 @@ use crate::{handlers, rate_limit::RateLimits, state::AppState};
 
 pub const DEFAULT_BODY_LIMIT: usize = 16 * 1024;
 
+/// Fits an item with a full title and notes ([`shared::MAX_NOTES_LEN`]) at four bytes a char.
+pub const ITEM_BODY_LIMIT: usize = 64 * 1024;
+
 pub const SYNC_BODY_LIMIT: usize = 2 * 1024 * 1024;
 
 pub const WS_MAX_MESSAGE_BYTES: usize = 256 * 1024;
@@ -31,10 +34,17 @@ impl Default for RouterOptions {
 
 pub fn build_router(state: AppState, opts: RouterOptions) -> Router {
     let api = Router::new()
-        .route("/api/items", get(handlers::get_items).post(handlers::create_item))
+        .route(
+            "/api/items",
+            get(handlers::get_items)
+                .post(handlers::create_item)
+                .layer(DefaultBodyLimit::max(ITEM_BODY_LIMIT)),
+        )
         .route(
             "/api/items/{id}",
-            post(handlers::update_item).delete(handlers::delete_item),
+            post(handlers::update_item)
+                .delete(handlers::delete_item)
+                .layer(DefaultBodyLimit::max(ITEM_BODY_LIMIT)),
         )
         .route("/api/lists", get(handlers::get_lists).post(handlers::create_list))
         .route(

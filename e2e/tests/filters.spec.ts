@@ -23,18 +23,18 @@ test.describe("Filters", () => {
   test("Active filter shows only incomplete items", async ({ page, snap }) => {
     await page.locator("ul.filters a", { hasText: "Active" }).click();
     await expect(page.locator("li.item")).toHaveCount(2);
-    await expect(page.locator("li.item label", { hasText: "Active 1" })).toBeVisible();
-    await expect(page.locator("li.item label", { hasText: "Active 2" })).toBeVisible();
-    await expect(page.locator("li.item label", { hasText: "Done 1" })).not.toBeVisible();
+    await expect(page.locator("li.item .summary-text", { hasText: "Active 1" })).toBeVisible();
+    await expect(page.locator("li.item .summary-text", { hasText: "Active 2" })).toBeVisible();
+    await expect(page.locator("li.item .summary-text", { hasText: "Done 1" })).not.toBeVisible();
     await snap("filters-active");
   });
 
   test("Completed filter shows only done items", async ({ page, snap }) => {
     await page.locator("ul.filters a", { hasText: "Completed" }).click();
     await expect(page.locator("li.item")).toHaveCount(2);
-    await expect(page.locator("li.item label", { hasText: "Done 1" })).toBeVisible();
-    await expect(page.locator("li.item label", { hasText: "Done 2" })).toBeVisible();
-    await expect(page.locator("li.item label", { hasText: "Active 1" })).not.toBeVisible();
+    await expect(page.locator("li.item .summary-text", { hasText: "Done 1" })).toBeVisible();
+    await expect(page.locator("li.item .summary-text", { hasText: "Done 2" })).toBeVisible();
+    await expect(page.locator("li.item .summary-text", { hasText: "Active 1" })).not.toBeVisible();
     await snap("filters-completed");
   });
 
@@ -45,7 +45,7 @@ test.describe("Filters", () => {
     await page.locator("li.item", { hasText: "Active 1" }).locator("input.toggle").click();
     // Should now show only 1 active
     await expect(page.locator("li.item")).toHaveCount(1);
-    await expect(page.locator("li.item label", { hasText: "Active 2" })).toBeVisible();
+    await expect(page.locator("li.item .summary-text", { hasText: "Active 2" })).toBeVisible();
   });
 
   test("uncompleting an item in Completed view removes it immediately", async ({ page }) => {
@@ -55,7 +55,7 @@ test.describe("Filters", () => {
     await page.locator("li.item", { hasText: "Done 1" }).locator("input.toggle").click();
     // Should now show only 1 completed
     await expect(page.locator("li.item")).toHaveCount(1);
-    await expect(page.locator("li.item label", { hasText: "Done 2" })).toBeVisible();
+    await expect(page.locator("li.item .summary-text", { hasText: "Done 2" })).toBeVisible();
   });
 
   test("filter selection is highlighted", async ({ page }) => {

@@ -7,7 +7,7 @@ use leptos_router::{
 use crate::{
     components::{
         dashboard::Dashboard, error_banner::ErrorBanner, item_list_view::ItemListView, join_view::JoinView,
-        update_banner::UpdateBanner,
+        undo_toast::UndoToast, update_banner::UpdateBanner,
     },
     config::AppConfig,
     db_service::DbService,
@@ -33,6 +33,7 @@ pub fn App() -> impl IntoView {
                 <Route path=path!("/join") view=move || view! { <JoinView store=store /> } />
             </Routes>
         </Router>
+        <UndoToast store=store />
     }
 }
 

@@ -24,6 +24,6 @@ test.describe("Two tabs of one browser", () => {
 
     await page.reload();
     await expect(page.locator(".header h1")).toHaveText(name);
-    await expect(page.locator("li.item label", { hasText: "Unsent item" })).toBeVisible();
+    await expect(page.locator("li.item .summary-text", { hasText: "Unsent item" })).toBeVisible();
   });
 });

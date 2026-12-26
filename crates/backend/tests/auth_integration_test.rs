@@ -374,7 +374,9 @@ async fn test_sync_returns_only_mutations_for_token_list() {
         title: "B item".to_string(),
         completed: false,
         position: "a0".to_string(),
+        notes: String::new(),
         updated_at: 2000,
+        field_times: shared::FieldTimes::all(2000),
     };
     let b_mutation = shared::Mutation::ItemAdd(item_b);
     let body_b = serde_json::json!({
@@ -446,6 +448,8 @@ async fn test_sync_rejects_changes_to_an_item_in_another_list() {
         title: "milk".into(),
         completed: false,
         position: "a0".into(),
+        notes: String::new(),
+        field_times: shared::FieldTimes::all(1),
         updated_at: 1,
     };
     let add = shared::Mutation::ItemAdd(item.clone());
@@ -531,6 +535,8 @@ async fn an_id_shared_by_a_list_and_an_item_gives_no_hold_over_either() {
         title: "milk".into(),
         completed: false,
         position: "a0".into(),
+        notes: String::new(),
+        field_times: shared::FieldTimes::all(1),
         updated_at: 1,
     };
 

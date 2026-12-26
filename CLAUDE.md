@@ -2,7 +2,8 @@
 
 This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
 
-> **Ground truth policy.** This file was re-verified against the code on 2026-09-12.
+> **Ground truth policy.** This file was re-verified against the code on 2026-09-12
+> (items, notes and conflict handling: 2026-12-25).
 > Earlier revisions claimed that capability tokens were "built but not enforced" and
 > that CORS config was ignored; both were false by then. If anything here disagrees
 > with the code, the code wins — fix the document, do not "fix" the code to match it.
@@ -106,6 +107,7 @@ pub enum Mutation {
     ItemUpdateTitle { id, title },
     ItemSetComplete { id, completed },
     ItemUpdatePosition { id, position },
+    ItemUpdateNotes { id, notes },
     ItemDelete(Uuid),
 }
 ```
@@ -113,11 +115,13 @@ pub enum Mutation {
 **Key properties:**
 - **Unified system**: Single mutation type for both lists and items
 - **Idempotent**: Safe to apply multiple times. Updates carry `updated_at` and are applied
-  by both client (`item_mutation_wins_lww`) and server (`apply_mutation`'s
-  `WHERE updated_at < ?`) only when strictly newer than the current row
+  by both client (`Mutation::apply_to_items` / `apply_to_lists`) and server
+  (`apply_mutation`'s `WHERE <field>_updated_at < ?`) only when strictly newer than the last
+  write to that field. Title, completion, notes and position each have their own time
+  (`Item::field_times`; `Item::updated_at` is the latest of them); lists use one `updated_at`
 - **Dependency-aware**: `Mutation::sort_by_dependency()` ensures lists sync before items
 - **Offline-capable**: Queue mutations locally, sync when online
-- **Shared helpers**: `equals_for_dedup()`, `target_id()`, `list_id()`, `mutation_type()` in shared crate
+- **Shared helpers**: `equals_for_dedup()`, `settles()`, `target_id()`, `list_id()`, `mutation_type()` in shared crate
 
 ### Sync Strategy: Dual-Channel
 
@@ -218,6 +222,23 @@ pub fn apply_unified_mutation(&self, mutation: Mutation) {
 through `sanitize_text()` and every mutation through `Mutation::validate()` before it is
 queued, mirroring the server's rules.
 
+### Items, Notes and Undo
+
+`components/item_view.rs`: a row is a checkbox plus a summary **button** that expands the item
+in place (`open` in `item_list_view.rs`; local UI state, never synced). Expanded items stay
+visible whatever the filter, so a remote tick cannot remove an editor in use.
+
+- Typed text is a `Draft` until saved. A field with a draft ignores incoming updates. Drafts
+  are saved on blur, collapse, unmount (`on_cleanup`: navigation, filter change) and when the
+  page is hidden (`on_page_hidden`). An emptied summary reverts; it never deletes
+- `delete_item_with_undo` hides the item (`ItemStore::items()` filters it out) and **delays**
+  the `ItemDelete` for `UNDO_WINDOW_MS`; `undo_toast.rs` offers Undo. Do not implement undo by
+  re-adding the item: compaction drops every `ItemAdd` of an id that has an `ItemDelete` in the
+  log. Hiding the page or starting another deletion lets the waiting one go through, and
+  `localStorage` `deferred_delete:v1` finishes one interrupted by a crash
+- Notes allow newlines and tabs, up to `shared::MAX_NOTES_LEN` chars (`validate_notes`,
+  `sanitize_notes`)
+
 ### Database Layers
 
 **Frontend: IndexedDB** (`frontend/src/db_service.rs`)
@@ -229,7 +250,8 @@ queued, mirroring the server's rules.
   - `pending_mutations`: Queued mutations for offline support
   - `tokens`: Capability tokens for list access
 - Schema version 6 (bumping it clears items, lists and the pending queue; v6 introduced
-  string positions)
+  string positions). Adding a field does not need a bump: `Item` is deserialised through
+  `StoredItem`, which fills in `notes` and `field_times` for items stored before they existed
 - Sync cursors live in `localStorage` (`sync_cursors:v2`), as does a synchronous journal of
   the pending queue (`pending_mutations_journal:v1`) that survives a reload racing an
   IndexedDB write
@@ -237,9 +259,10 @@ queued, mirroring the server's rules.
   records or changes (`change_pending`), never a whole collection from memory
 
 **Backend: SQLite** (`backend/src/db.rs`)
-- Five tables:
+- Five tables (`Database::migrate` creates or upgrades them on every start):
   - `lists`: List state (id, name, position, is_default, timestamps)
-  - `items`: Item state (id, list_id FK, title, completed, position, timestamps)
+  - `items`: Item state (id, list_id FK, title, completed, position, notes, timestamps, one
+    `*_updated_at` per field; `add_notes_and_field_times` migrates older databases)
   - `mutations`: Unified audit log (mutation_type, target_id, list_id, data, timestamp, device_id, sequence_number)
   - `deleted_lists`: Tombstones to prevent resurrection
   - `share_tokens`: Capability token storage (hashed)
@@ -248,7 +271,7 @@ queued, mirroring the server's rules.
   oldest seq a client may resume from
 - **Compaction** (`Database::compact`, every `COMPACTION_INTERVAL_SECS`, default hourly):
   superseded updates for the same target older than 10 minutes are dropped keeping the
-  newest; operations on deleted items/lists older than 10 minutes are dropped keeping the
+  one that wins (latest `updated_at`, not latest logged); operations on deleted items/lists older than 10 minutes are dropped keeping the
   tombstone; rows older than `MUTATION_RETENTION_DAYS` (default 30) are dropped and the
   floor raised. Only the last step can force a client reset
 
@@ -294,8 +317,8 @@ queued, mirroring the server's rules.
   all of them in the WS handshake, and sends the per-list token as an `Authorization`
   header on every HTTP call (never in the URL — the request span logs the path only)
 - Abuse limits: per-client rate limiting (`rate_limit.rs`; `RATE_LIMIT_PER_MINUTE`,
-  `RATE_LIMIT_UNAUTH_PER_MINUTE`, `TRUST_PROXY_HEADERS`), 16 KiB / 2 MiB body limits,
-  256 KiB WebSocket frames, `WS_MAX_CONNECTIONS_PER_CLIENT` open sockets per client, sockets
+  `RATE_LIMIT_UNAUTH_PER_MINUTE`, `TRUST_PROXY_HEADERS`), 16 KiB / 64 KiB (`/api/items`) / 2 MiB
+  (`/api/sync`) body limits, 256 KiB WebSocket frames, `WS_MAX_CONNECTIONS_PER_CLIENT` open sockets per client, sockets
   that answer no ping for 90 s are closed, `shared::validate_*` on every write
 
 Threat model and known gaps: [SECURITY.md](./SECURITY.md).
@@ -524,7 +547,8 @@ deletes, tombstones, offline sync), `tests/auth_integration_test.rs` (403 withou
 wrong-list token, read-only token on writes), `tests/ws_auth_test.rs` (auth timeout,
 per-list broadcast filtering), `tests/read_only_test.rs` (what a read token can and cannot
 do over HTTP and WebSocket), `tests/hardening_test.rs` (rate limits, body limits,
-validation, bypass mode, header tokens). `router::build_router` is shared with `main.rs`
+validation, bypass mode, header tokens), `tests/item_fields_test.rs` (notes, per-field
+conflicts, migrating a pre-notes database). `router::build_router` is shared with `main.rs`
 so the tests run the real middleware stack.
 
 ### End-to-End Tests (Playwright)
@@ -536,7 +560,8 @@ and `trunk serve` on :17380 (override with `E2E_BACKEND_PORT` / `E2E_FRONTEND_PO
 Projects: `firefox`, `webkit`, `chromium`; run one with `--project=webkit`. Rate limits are
 disabled for the suite (it creates dozens of lists a minute from one IP). `a11y.spec.ts`
 runs axe-core WCAG 2.2 AA checks; `reorder-mode.spec.ts` and `list-bootstrap.spec.ts`
-cover the accessible reorder path and the list-registration flow.
+cover the accessible reorder path and the list-registration flow; `item-details.spec.ts`
+covers expanding, editing, undo and two devices editing one item.
 
 ### Manual Testing
 
@@ -559,9 +584,9 @@ The `#[wasm_bindgen_test]` tests only compile for the wasm32 target; CI must che
 See [AUDIT.md](./AUDIT.md) for the complete, dated risk assessment and
 [SECURITY.md](./SECURITY.md) for the threat model. Headline open items as of 2026-09-12:
 
-- Conflict resolution is whole-entity last-write-wins on `updated_at` (AUDIT R4). Client
-  and server apply the same rule: an update takes effect only if its `updated_at` is
-  strictly newer than the entity's; ties keep what is there. A device stamps
+- Conflict resolution is last-write-wins per item field, and per list, on `updated_at`
+  (AUDIT R4). Client and server apply the same rule: an update takes effect only if its
+  `updated_at` is strictly newer than the field's; ties keep what is there. A device stamps
   `max(now, entity.updated_at + 1, its own last stamp + 1)` (`ItemStore::stamp`,
   `shared::next_updated_at`), so a lagging clock never loses to a value it has already
   seen; two devices editing the same field concurrently still resolve by clock

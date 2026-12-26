@@ -29,14 +29,14 @@ test.describe("WebSocket reconnection", () => {
     await page.waitForTimeout(2_000);
 
     // Item should still be visible from IndexedDB / in-memory state
-    await expect(page.locator("li.item label", { hasText: "Before outage" })).toBeVisible();
+    await expect(page.locator("li.item .summary-text", { hasText: "Before outage" })).toBeVisible();
     await snap("ws-reconnect-offline");
 
     await backendControl.start();
     // Wait for WS to reconnect (no token for this list so state reaches "connected", not "authenticated")
     await page.waitForSelector(WS_CONNECTED_SELECTOR, { timeout: 10_000 });
     // Item should still be visible after reconnect
-    await expect(page.locator("li.item label", { hasText: "Before outage" })).toBeVisible();
+    await expect(page.locator("li.item .summary-text", { hasText: "Before outage" })).toBeVisible();
     await snap("ws-reconnect-recovered");
   });
 
