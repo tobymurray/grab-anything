@@ -111,7 +111,7 @@ impl SyncError {
     /// Parse HTTP status and body into appropriate error type
     fn from_http_error(status: u16, body: String) -> Self {
         let (errcode, message) = parse_error_body(&body);
-        if status == 410 || errcode.as_deref() == Some("LIST_DELETED") {
+        if errcode.as_deref() == Some("LIST_DELETED") {
             return SyncError::ListDeleted;
         }
         if errcode.as_deref() == Some("NOT_FOUND") {
@@ -445,7 +445,7 @@ mod tests {
     }
 
     #[test]
-    fn only_the_servers_own_404_counts_as_not_found() {
+    fn only_the_server_itself_can_say_that_something_is_gone() {
         let ours = r#"{"errcode":"NOT_FOUND","error":"Not found"}"#;
         assert!(matches!(
             SyncError::from_http_error(404, ours.to_string()),
@@ -453,6 +453,8 @@ mod tests {
         ));
         let proxys = SyncError::from_http_error(404, "<h1>404 Not Found</h1>".to_string());
         assert!(matches!(proxys, SyncError::ClientError { status: 404, .. }));
+        let proxys = SyncError::from_http_error(410, "<h1>410 Gone</h1>".to_string());
+        assert!(matches!(proxys, SyncError::ClientError { status: 410, .. }));
     }
 
     #[test]
