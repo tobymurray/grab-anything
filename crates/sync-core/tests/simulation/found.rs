@@ -26,6 +26,10 @@ fn catch_up(device: u8, tab: u8) -> Step {
     Step::CatchUp { device, tab }
 }
 
+fn break_connection(device: u8, lost: u8) -> Step {
+    Step::Disconnect { device, tab: 0, lost }
+}
+
 /// Device 0 has made a list, and device 1 has joined it.
 pub fn shared_list() -> Vec<Step> {
     vec![
@@ -103,6 +107,17 @@ fn a_snapshot_removes_items_only_another_tab_had_stored() {
         catch_up(0, 1),
         let_happen(1, 0, Wait::ServerReads, 2),
         Step::CloseTab { device: 0, tab: 1 },
+    ]);
+}
+
+#[test]
+fn a_change_made_while_a_device_reconnects_reaches_it() {
+    passes_on_shared_list(&[
+        break_connection(1, 0),
+        let_happen(1, 0, Wait::Connect, 1),
+        let_happen(1, 0, Wait::Request, 1),
+        edit(0, Edit::AddItem(0)),
+        catch_up(0, 0),
     ]);
 }
 

@@ -89,6 +89,11 @@ impl WebSocketService {
         self.connected.read_only()
     }
 
+    /// The lists the server acknowledged; set on every AuthAck, and emptied after a disconnect.
+    pub fn subscribed_signal(&self) -> ReadSignal<Vec<Uuid>> {
+        self.subscribed.read_only()
+    }
+
     /// Reactive signal that is true once the server sends AuthAck with ≥1 subscribed list.
     /// Resets to false on every disconnect. Use `[data-ws-state="authenticated"]` in tests.
     pub fn authenticated_signal(&self) -> ReadSignal<bool> {

@@ -501,7 +501,6 @@ impl World {
                     unannounced: None,
                 });
                 self.trace.push(format!("    {who} connects"));
-                device.start_round(t, Scope::AllKnownLists);
             }
             Wait::ServerReads => {
                 let tab = &mut device.tabs[t];
@@ -541,7 +540,10 @@ impl World {
                 };
                 self.trace.push(format!("    {who} receives {frame:?}"));
                 match frame {
-                    Frame::AuthAck(lists) => s.subscribed = lists,
+                    Frame::AuthAck(lists) => {
+                        s.subscribed = lists;
+                        device.start_round(t, Scope::AllKnownLists);
+                    }
                     Frame::ResyncRequired => device.start_round(t, Scope::AllKnownLists),
                     Frame::Mutated(seq, m) => {
                         tab.told_deleted.extend(deleted_item(&m));

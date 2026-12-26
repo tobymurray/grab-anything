@@ -615,20 +615,14 @@ impl ItemStore {
         self.run_sync("startup", Scope::AllKnownLists);
     }
 
-    /// Watch the WebSocket connected signal and fire an HTTP sync whenever it transitions
-    /// from disconnected → connected, to catch mutations missed during the disconnect window.
+    /// Sync every list once the server has acknowledged a connection, which carries only the changes
+    /// after that.
     fn setup_ws_reconnect_sync(&self) {
-        let ws_connected = self.ws.connected_signal();
+        let (connected, subscribed) = (self.ws.connected_signal(), self.ws.subscribed_signal());
         let store = *self;
-        let prev_connected = StoredValue::new(false);
-
         Effect::new(move || {
-            let connected = ws_connected.get();
-            let was_connected = prev_connected.with_value(|b| *b);
-            prev_connected.update_value(|b| *b = connected);
-
-            if connected && !was_connected {
-                log_debug!("🔗 WebSocket reconnected — triggering HTTP sync for missed mutations");
+            subscribed.track();
+            if connected.get_untracked() {
                 store.run_sync("ws-reconnect", Scope::AllKnownLists);
             }
         });
