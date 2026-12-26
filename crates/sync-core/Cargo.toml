@@ -7,3 +7,12 @@ edition = "2024"
 shared = { path = "../shared" }
 
 uuid = "1"
+
+[dev-dependencies]
+axum = "0.8"
+backend = { path = "../backend" }
+proptest = "1"
+serde_json = "1"
+sqlx = { version = "0.9", features = ["runtime-tokio", "sqlite"] }
+tokio = { version = "1", features = ["rt", "sync"] }
+tower = { version = "0.5", features = ["util"] }

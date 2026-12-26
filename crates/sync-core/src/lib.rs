@@ -227,6 +227,15 @@ impl SyncCore {
         self.round_running.then_some(targets)
     }
 
+    /// What to register with the server for a list this device has no token for.
+    pub fn list_to_register(&self, list_id: Uuid) -> Option<List> {
+        let queued_add = self.queue.iter().find_map(|m| match m {
+            Mutation::ListAdd(l) if l.id == list_id => Some(l),
+            _ => None,
+        });
+        self.lists.iter().find(|l| l.id == list_id).or(queued_add).cloned()
+    }
+
     pub fn end_round(&mut self) {
         self.round_running = false;
     }

@@ -462,7 +462,7 @@ impl ItemStore {
         if self.tokens.with_untracked(|t| t.contains_key(&list_id)) {
             return self.best_token(list_id);
         }
-        let list = self.list_from_state_or_pending_add(list_id)?;
+        let list = self.core.with_value(|core| core.list_to_register(list_id))?;
 
         // Saved before the request: if the response is lost, the retry must present the same token.
         let token = claim_read(list_id)
@@ -509,16 +509,6 @@ impl ItemStore {
         if let Some(storage) = local_storage() {
             let _ = storage.remove_item(&claim_key(list_id));
         }
-    }
-
-    fn list_from_state_or_pending_add(&self, list_id: Uuid) -> Option<List> {
-        self.core.with_value(|core| {
-            let queued_add = core.queue().iter().find_map(|m| match m {
-                Mutation::ListAdd(l) if l.id == list_id => Some(l),
-                _ => None,
-            });
-            core.lists().iter().find(|l| l.id == list_id).or(queued_add).cloned()
-        })
     }
 
     fn best_token(&self, list_id: Uuid) -> Option<String> {
