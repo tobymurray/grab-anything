@@ -71,6 +71,8 @@ if [[ -f $DB ]]; then
         rm -f "$backup"
         exit 1
     fi
+    # As in restore-backup.sh, for when this copy goes back. A database from before this column still deploys.
+    sqlite3 "$backup" "UPDATE lists SET compaction_floor = MAX(compaction_floor, $(date +%s%3N))" || true
 fi
 
 switched=1

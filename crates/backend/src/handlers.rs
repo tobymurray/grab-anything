@@ -380,7 +380,7 @@ pub async fn sync_mutations(
 
     let floor = state.db.compaction_floor(token.list_id).await?;
     let head = state.db.list_cursor(token.list_id).await?;
-    // A cursor past the head means the database was restored from a backup.
+    // Only a database that went back in time leaves a cursor past the head.
     let resumable = req.since.filter(|since| (floor..=head).contains(since));
     let response = match resumable {
         Some(since) => {

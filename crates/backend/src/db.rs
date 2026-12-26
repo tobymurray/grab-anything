@@ -787,10 +787,7 @@ impl Database {
         sequence_number: i64,
     ) -> Result<i64> {
         let list_id = mutation.list_id().to_string();
-        let (last_seq,): (i64,) = sqlx::query_as(LIST_HEAD)
-            .bind(&list_id)
-            .fetch_one(&mut **tx)
-            .await?;
+        let (last_seq,): (i64,) = sqlx::query_as(LIST_HEAD).bind(&list_id).fetch_one(&mut **tx).await?;
         let seq = last_seq + 1;
         sqlx::query(
             r#"

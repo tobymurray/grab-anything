@@ -1,16 +1,16 @@
 #!/bin/bash
-# Daily database backup, run by grab-anything-backup.timer as the app's user.
-# Safe while the backend is running.
+# Backs up the database; safe while the backend is running.
 set -euo pipefail
 
-DB=/srv/grab-anything/data/grocery_list.db
-DAILY=/srv/grab-anything/data/backups/daily
+DATA=/srv/grab-anything/data
+DB=$DATA/grocery_list.db
+DAILY=$DATA/backups/daily
 KEEP=30
 
 # sqlite3 would create a missing database and back up nothing.
 [[ -s $DB ]] || { echo "No database at $DB"; exit 1; }
 
-partial=$(mktemp -d "$DAILY/.partial.XXXXXX")
+partial=$(mktemp -d "$DATA/.backup.XXXXXX")
 trap 'rm -rf "$partial"' EXIT
 name=$(date -u +%Y%m%dT%H%M%SZ).db
 

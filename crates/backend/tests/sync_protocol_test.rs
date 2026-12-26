@@ -560,9 +560,58 @@ async fn a_cursor_ahead_of_the_server_gets_a_reset_snapshot() {
     create_list(&app, list_id).await;
     let token = write_token(&state, list_id).await;
 
-    // What a device sees after the server's database was restored from a backup.
     let ahead = sync(&app, &token, vec![], Some(50)).await;
     assert!(ahead.reset);
     assert!(ahead.snapshot.is_some());
     assert_eq!(ahead.cursor, 1);
+}
+
+/// Runs the statement `restore-backup.sh` and `receive-release.sh` run on a copy that goes back into use.
+async fn stamp_as_restored(state: &AppState, now_ms: i64) {
+    for script in ["restore-backup.sh", "receive-release.sh"] {
+        let path = format!("{}/../../deployment/{script}", env!("CARGO_MANIFEST_DIR"));
+        let sql = "UPDATE lists SET compaction_floor = MAX(compaction_floor, $(date +%s%3N))";
+        assert!(std::fs::read_to_string(path).unwrap().contains(sql), "{script}");
+    }
+    sqlx::query("UPDATE lists SET compaction_floor = MAX(compaction_floor, ?)")
+        .bind(now_ms)
+        .execute(state.db.pool())
+        .await
+        .unwrap();
+}
+
+/// The second restored copy is older than the first, so its log is behind what the device holds.
+#[tokio::test]
+async fn every_restore_resets_a_device_even_after_others_have_edited() {
+    let list_id = Uuid::new_v4();
+    let mut device = None;
+    for (edits, now_ms) in [(10, 1_800_000_000_000), (5, 1_800_000_060_000)] {
+        let (app, state) = build_app().await;
+        create_list(&app, list_id).await;
+        let token = write_token(&state, list_id).await;
+        for n in 0..edits {
+            sync(
+                &app,
+                &token,
+                vec![Mutation::ItemAdd(item(list_id, &format!("Old {n}"), "a0", 1))],
+                Some(0),
+            )
+            .await;
+        }
+        stamp_as_restored(&state, now_ms).await;
+        for n in 0..20 {
+            sync(
+                &app,
+                &token,
+                vec![Mutation::ItemAdd(item(list_id, &format!("New {n}"), "a0", 1))],
+                Some(0),
+            )
+            .await;
+        }
+        let answer = sync(&app, &token, vec![], device.or(Some(3))).await;
+        assert!(answer.reset, "a cursor from before the restore must not be resumed");
+        assert_eq!(answer.snapshot.unwrap().items.len(), edits + 20);
+        assert!(!sync(&app, &token, vec![], Some(answer.cursor)).await.reset);
+        device = Some(answer.cursor);
+    }
 }

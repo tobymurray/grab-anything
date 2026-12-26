@@ -1,7 +1,5 @@
 #!/bin/bash
-# Replaces the live database with a backup. Run as root:
-#   grab-anything-restore /srv/grab-anything/data/backups/daily/<time>.db.gz
-# The current database is saved first, and put back if the backend does not start.
+# Replaces the live database with a backup.
 set -euo pipefail
 umask 007
 
@@ -14,19 +12,32 @@ DB=$DATA/grocery_list.db
 exec 9>/srv/grab-anything/releases/.lock
 flock -n 9 || { echo "A deploy is running"; exit 1; }
 
+# On a new server this file is ours, and the deploy user has to be able to open it.
+chown --reference=/srv/grab-anything/releases /srv/grab-anything/releases/.lock
+
 work=$(mktemp -d "$DATA/.restore.XXXXXX")
-trap 'rm -rf "$work"' EXIT
+stopped= installed= saved=
+# Losing the SSH connection must not skip this: ignored, a write to it just fails.
+trap '' HUP PIPE
+finish() {
+    set +e
+    if [[ -n $stopped ]]; then
+        if [[ -n $installed && -f $saved ]]; then
+            systemctl stop grab-anything
+            install_db "$saved" && echo "Put the previous database back"
+        elif [[ -n $installed ]]; then
+            echo "The backup is still in place. The files it replaced: ${saved:-none}"
+        fi
+        start_and_wait && echo "The backend is running" || echo "The backend is DOWN"
+    fi
+    rm -rf "$work"
+}
+trap finish EXIT
 if [[ $BACKUP == *.gz ]]; then gunzip -c "$BACKUP" > "$work/new.db"; else cat "$BACKUP" > "$work/new.db"; fi
 [[ $(sqlite3 "$work/new.db" 'PRAGMA integrity_check') == ok ]] || { echo "The backup is corrupt"; exit 1; }
 
-# Devices remember how far they have read each list. Moving the numbering past anything they
-# can have seen makes each of them fetch the restored list instead of skipping changes.
-sqlite3 -bail "$work/new.db" "
-BEGIN;
-UPDATE mutations SET list_seq = list_seq + 1000000;
-UPDATE lists SET compaction_floor = MAX(compaction_floor + 1000000,
-    COALESCE((SELECT MAX(list_seq) FROM mutations WHERE list_id = lists.id), 0));
-COMMIT;"
+# Above any number a device can have seen, so each one refetches its lists instead of skipping changes.
+sqlite3 -bail "$work/new.db" "UPDATE lists SET compaction_floor = MAX(compaction_floor, $(date +%s%3N))"
 
 install_db() {
     rm -f "$DB-journal" "$DB-wal" "$DB-shm"
@@ -44,7 +55,7 @@ start_and_wait() {
     return 1
 }
 
-saved=
+stopped=1
 systemctl stop grab-anything
 if [[ -f $DB ]]; then
     saved=$DATA/backups/before-restore-$(date -u +%Y%m%dT%H%M%SZ).db
@@ -58,18 +69,13 @@ if [[ -f $DB ]]; then
     echo "Saved the current database as $saved"
 fi
 
+installed=1
 install_db "$work/new.db"
 if start_and_wait; then
+    stopped=
     echo "Restored $(sqlite3 "$DB" 'SELECT COUNT(*) FROM lists') lists from $BACKUP"
     exit 0
 fi
 
 echo "The backend did not start with the restored database"
-if [[ -f $saved ]]; then
-    systemctl stop grab-anything || true
-    cp "$saved" "$work/old.db"
-    install_db "$work/old.db"
-    systemctl start grab-anything
-    echo "Put the previous database back"
-fi
 exit 1
