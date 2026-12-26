@@ -51,6 +51,13 @@ fn keep_rows_in_place(current: &[Item], wanted: &[Item]) -> Vec<Item> {
     rows
 }
 
+/// The part of `list` matching `selector` that holds the focus. `:focus` would not do: Chromium
+/// matches it only while the page has the focus, but restores the focused element afterwards.
+fn focused_within(list: &web_sys::Element, selector: &str) -> Option<web_sys::Element> {
+    let found = document().active_element()?.closest(selector).ok().flatten()?;
+    list.contains(Some(&found)).then_some(found)
+}
+
 /// Put the rows of `list` in the order of `ids` without moving the one that has the focus,
 /// since a browser takes the focus from any element that is moved. The others go around it.
 fn arrange_rows(list: &web_sys::Element, ids: &[Uuid]) {
@@ -59,10 +66,9 @@ fn arrange_rows(list: &web_sys::Element, ids: &[Uuid]) {
             .ok()
             .flatten()
     };
-    let query = |selector: &str| list.query_selector(selector).ok().flatten();
-    let focused = query(":scope > :focus-within");
+    let focused = focused_within(list, "[data-id]");
     // Mid-drag, this row is where SortableJS put it.
-    let dragged = query(":scope > .sortable-ghost");
+    let dragged = list.query_selector(":scope > .sortable-ghost").ok().flatten();
     let after = |row: &web_sys::Element| {
         let mut next = row.next_element_sibling();
         if next.is_some() && next == dragged {
@@ -92,8 +98,13 @@ fn arrange_rows(list: &web_sys::Element, ids: &[Uuid]) {
 
 /// How far down the screen the field being edited in an expanded item is.
 fn edited_field_top(list: &web_sys::Element) -> Option<f64> {
-    let field = list.query_selector(".details :focus").ok().flatten()?;
-    Some(field.get_bounding_client_rect().top())
+    focused_within(list, ".details")?;
+    Some(document().active_element()?.get_bounding_client_rect().top())
+}
+
+fn on_screen(top: f64) -> bool {
+    let height = window().inner_height().ok().and_then(|h| h.as_f64());
+    height.is_some_and(|height| (0.0..height).contains(&top))
 }
 
 fn step_index(len: usize, idx: usize, direction: MoveDirection) -> Option<usize> {
@@ -222,7 +233,8 @@ pub fn ItemListView(store: ItemStore) -> impl IntoView {
     // What `<For>` renders. Its order is not the list's: `arrange_rows` sees to that.
     let rows = RwSignal::new(Vec::<Item>::new());
     let latest_change = StoredValue::new(0_u32);
-    // Where the edited field was before the changes that are not arranged yet.
+    // Where the edited field was before the changes that are not arranged yet, if on screen:
+    // the page must not follow a field the user has scrolled away from.
     let field_top = StoredValue::new(None::<f64>);
     Effect::new(move || {
         let ids = visible_ids.get();
@@ -230,7 +242,7 @@ pub fn ItemListView(store: ItemStore) -> impl IntoView {
             return;
         };
         if field_top.get_value().is_none() {
-            field_top.set_value(edited_field_top(&list));
+            field_top.set_value(edited_field_top(&list).filter(|top| on_screen(*top)));
         }
         latest_change.update_value(|n| *n = n.wrapping_add(1));
         let this_change = latest_change.get_value();

@@ -2,7 +2,11 @@
 import {
   test, expect, waitForApp, seedListWithToken, apiCreateListWithToken, backendUrl,
 } from "../fixtures/base";
-import type { Locator, Page } from "@playwright/test";
+import { chromium, type Locator, type Page } from "@playwright/test";
+import { spawn } from "child_process";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "fs";
+import { tmpdir } from "os";
+import { join } from "path";
 import { v4 as uuidv4 } from "uuid";
 
 type Row = { id: string; title: string; notes: string };
@@ -146,6 +150,63 @@ test("a selection in the summary field survives a move and typing replaces it", 
   expect((await saved("Cheese"))!.title).toBe("Cheese");
 });
 
+test("the field still has the focus after a move while the tab was in the background", async ({ browserName, baseURL }) => {
+  test.skip(browserName !== "chromium", "Firefox and WebKit have no devtools port to drive them by");
+  // Playwright makes every page act as if it had the focus, so this browser is started without it.
+  const profile = mkdtempSync(join(tmpdir(), "background-tab-"));
+  const browser = spawn(chromium.executablePath(), [
+    "--headless=new", "--no-sandbox", "--remote-debugging-port=0", `--user-data-dir=${profile}`,
+  ], { stdio: "ignore" });
+  try {
+    const portFile = join(profile, "DevToolsActivePort");
+    await expect.poll(() => existsSync(portFile) && readFileSync(portFile, "utf8"), { timeout: 20_000 }).toMatch(/\n/);
+    const devtools = `http://127.0.0.1:${readFileSync(portFile, "utf8").split("\n")[0]}/json`;
+    const openTab = async (url: string) =>
+      (await (await fetch(`${devtools}/new?${url}`, { method: "PUT" })).json()) as { id: string; webSocketDebuggerUrl: string };
+    const show = (tab: { id: string }) => fetch(`${devtools}/activate/${tab.id}`);
+
+    const tab = await openTab(`${baseURL}/`);
+    await show(tab);
+    const socket = new WebSocket(tab.webSocketDebuggerUrl);
+    await new Promise((opened) => (socket.onopen = opened));
+    let calls = 0;
+    const run = <A, R>(fn: (arg: A) => R, arg: A) =>
+      new Promise<Awaited<R>>((resolve) => {
+        const id = ++calls;
+        socket.addEventListener("message", ({ data }) => {
+          const reply = JSON.parse(data);
+          if (reply.id === id) resolve(reply.result?.result?.value);
+        });
+        const expression = `(${fn})(${JSON.stringify(arg)})`;
+        socket.send(JSON.stringify({ id, method: "Runtime.evaluate", params: { expression, returnByValue: true, awaitPromise: true } }));
+      });
+    const count = (selector: string) => run((s) => document.querySelectorAll(s).length, selector);
+    const focused = () => run(() => document.activeElement!.id, null);
+
+    await expect.poll(() => count(".dashboard"), { timeout: 20_000 }).toBe(1);
+    await seedListWithToken({ evaluate: run } as unknown as Page, listId, "Shop", token);
+    await run((url) => { location.href = url; }, `${baseURL}/list/${listId}`);
+    await expect.poll(() => count('.todoapp[data-ws-state="authenticated"] li.item'), { timeout: 20_000 }).toBe(4);
+    await run((id) => document.getElementById(id)!.click(), `summary-${ids["Cheese"]}`);
+    await expect.poll(() => count("textarea")).toBe(1);
+    await run(() => document.querySelector("textarea")!.focus(), null);
+
+    await show(await openTab("about:blank"));
+    await expect.poll(() => run(() => document.hasFocus(), null)).toBe(false);
+    await peer(move("Cheese", "Zz"));
+    await expect
+      .poll(() => run(() => document.querySelector<HTMLElement>("li.item")!.dataset.id, null), { timeout: 10_000 })
+      .toBe(ids["Cheese"]);
+    await show(tab);
+    await expect.poll(() => run(() => document.hasFocus(), null)).toBe(true);
+    expect(await focused()).toBe(`notes-${ids["Cheese"]}`);
+  } finally {
+    browser.kill();
+    if (browser.exitCode === null) await new Promise((gone) => browser.once("exit", gone));
+    rmSync(profile, { recursive: true, force: true, maxRetries: 5 });
+  }
+});
+
 test("an unfinished IME composition survives a move", async ({ page, browserName }) => {
   test.skip(browserName !== "chromium", "only Chromium's devtools protocol can drive an IME");
   const notes = await openNotes(page, "Cheese");
@@ -240,6 +301,23 @@ for (const anchoring of ["auto", "none"]) {
     await expect(notes).toHaveValue("one two");
   });
 }
+
+test("the page stays put when the edited row moves after being scrolled away from", async ({ page }) => {
+  await peer(...[..."bcdefghijklmnopqrstuvwxyz"].map((c) => add(`Row ${c}`, `a2${c}`)));
+  await expect(page.locator("li.item")).toHaveCount(29, { timeout: 10_000 });
+  const notes = await openNotes(page, "Apples");
+  // Firefox scrolls to the caret a frame after focus(), which would undo a scroll made before that.
+  await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
+  await row(page, "Row p").evaluate((el) => el.scrollIntoView({ block: "end" }));
+  await expect(notes).not.toBeInViewport();
+
+  await peer(move("Apples", "a4"));
+  await expect(page.locator("li.item").last()).toContainText("Apples");
+  await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
+
+  await expect(row(page, "Row p")).toBeInViewport();
+  await expect(notes).toBeFocused();
+});
 
 /** Pick up Dill and hold it over Bread, so that it shows second. */
 async function holdDillOverBread(page: Page) {
