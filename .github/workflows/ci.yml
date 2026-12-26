@@ -138,7 +138,9 @@ jobs:
     - name: Check frontend (wasm32, all targets)
       run: cargo check -p frontend --all-targets --target wasm32-unknown-unknown
 
-  e2e:
+  # Built once here for all the e2e jobs. Not the release that is deployed: that one points at the
+  # public site.
+  e2e-build:
     runs-on: ubuntu-latest
     steps:
     - uses: actions/checkout@v7
@@ -162,15 +164,44 @@ jobs:
           target
         key: cargo-${{ github.job }}-${{ steps.rust.outputs.cachekey }}-${{ hashFiles('**/Cargo.lock', '**/Cargo.toml') }}
 
-    - name: Build backend (debug, spawned by e2e/global-setup.ts)
+    - name: Build backend (debug)
       run: cargo build -p backend
 
-    - name: Build frontend once so trunk serve in global-setup is incremental
+    - name: Build frontend
       working-directory: ./crates/frontend
       env:
         API_URL: http://localhost:17301
         WS_URL: ws://localhost:17301
-      run: trunk build
+      run: trunk build --cargo-profile e2e
+
+    - name: Upload the build for the e2e jobs
+      uses: actions/upload-artifact@v7
+      with:
+        name: e2e-build
+        path: |
+          target/debug/backend
+          crates/frontend/dist/
+        retention-days: 7
+
+  e2e:
+    needs: e2e-build
+    strategy:
+      fail-fast: false
+      matrix:
+        browser: [firefox, webkit, chromium]
+        shard: [1, 2, 3]
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v7
+
+    - name: Download the build
+      uses: actions/download-artifact@v8
+      with:
+        name: e2e-build
+
+    # Artifacts do not keep file permissions.
+    - name: Make the backend executable
+      run: chmod +x target/debug/backend
 
     - name: Install Node
       uses: actions/setup-node@v7
@@ -185,17 +216,19 @@ jobs:
 
     - name: Install Playwright browsers
       working-directory: ./e2e
-      run: npx playwright install --with-deps
+      run: npx playwright install --with-deps ${{ matrix.browser }}
 
-    - name: Run Playwright suite (firefox, webkit, chromium)
+    - name: Run Playwright suite
       working-directory: ./e2e
-      run: npx playwright test
+      env:
+        E2E_DIST: ../crates/frontend/dist
+      run: npx playwright test --project=${{ matrix.browser }} --shard=${{ matrix.shard }}/3
 
     - name: Upload Playwright test results
       if: failure()
       uses: actions/upload-artifact@v7
       with:
-        name: e2e-test-results
+        name: e2e-test-results-${{ matrix.browser }}-${{ matrix.shard }}
         path: e2e/test-results/
         if-no-files-found: ignore
         retention-days: 7
@@ -204,14 +237,14 @@ jobs:
       if: failure()
       uses: actions/upload-artifact@v7
       with:
-        name: e2e-playwright-report
+        name: e2e-playwright-report-${{ matrix.browser }}-${{ matrix.shard }}
         path: e2e/playwright-report/
         if-no-files-found: ignore
         retention-days: 7
 
   # Deploys what the jobs above built and tested. Server side: deployment/README.md.
   deploy:
-    needs: [test, build-frontend, build-backend, lint, e2e]
+    needs: [test, build-frontend, build-backend, lint, e2e-build, e2e]
     if: github.event_name == 'push' && github.ref == 'refs/heads/master' && vars.DEPLOY_HOST != ''
     runs-on: ubuntu-latest
     environment:
