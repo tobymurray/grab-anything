@@ -34,8 +34,7 @@ the others. Opening it also sends the edits that were waiting on that device.
 
 The key can only run `receive-release.sh`; it cannot open a shell. Changes to the files in
 this directory are not deployed by CI: rerun `setup-server.sh` for the scripts and unit,
-edit `/etc/grab-anything.env` for settings, and install `Caddyfile` by hand, because it
-also serves other sites.
+edit `/etc/grab-anything.env` for settings, and install `Caddyfile` by hand.
 
 ## Backups
 

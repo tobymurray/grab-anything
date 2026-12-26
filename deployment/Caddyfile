@@ -1,19 +1,6 @@
-pack.technicallyrural.com {
-        handle /privacy-policy.html {
-                root * /home/toby
-                file_server
-        }
-
-        reverse_proxy localhost:4000
-}
-
-faktory.technicallyrural.com {
-        reverse_proxy localhost:7420
-}
-
-grabanything.technicallyrural.com {
+grab-anything.technicallyrural.com {
         log {
-                output file /var/lib/caddy/logs/grabanything.log
+                output file /var/lib/caddy/logs/grab-anything.log
                 format json
         }
 
@@ -66,4 +53,8 @@ grabanything.technicallyrural.com {
         }
 
         encode zstd gzip
+}
+
+grabanything.technicallyrural.com {
+        redir https://grab-anything.technicallyrural.com{uri} permanent
 }

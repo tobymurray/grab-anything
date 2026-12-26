@@ -68,7 +68,7 @@ jobs:
     - name: Build frontend with Trunk
       working-directory: ./crates/frontend
       env:
-        API_URL: https://grabanything.technicallyrural.com
+        API_URL: https://grab-anything.technicallyrural.com
         ENVIRONMENT: production
       run: trunk build --release
 
@@ -249,7 +249,7 @@ jobs:
     runs-on: ubuntu-latest
     environment:
       name: production
-      url: https://grabanything.technicallyrural.com
+      url: https://grab-anything.technicallyrural.com
     concurrency:
       group: production
       cancel-in-progress: false
@@ -297,4 +297,4 @@ jobs:
       if: steps.master.outputs.head == 'true'
       run: |
         curl -fsS --retry 5 --retry-all-errors --max-time 10 \
-          https://grabanything.technicallyrural.com/api/versions | grep "$GITHUB_SHA"
+          https://grab-anything.technicallyrural.com/api/versions | grep "$GITHUB_SHA"
