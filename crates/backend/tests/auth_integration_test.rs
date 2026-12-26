@@ -501,3 +501,55 @@ async fn test_sync_rejects_changes_to_an_item_in_another_list() {
     }
     assert!(broadcasts.try_recv().is_err(), "a rejected change reaches no device");
 }
+
+/// Ids are chosen by clients, so an item can carry a list's id and a list an item's.
+#[tokio::test]
+async fn an_id_shared_by_a_list_and_an_item_gives_no_hold_over_either() {
+    let (app, state) = build_test_app().await;
+    let (mine, theirs, shared_id) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+    let my_token = create_list(app.clone(), mine).await;
+    let their_token = create_list(app.clone(), theirs).await;
+    let sync = async |token: &str, mutations: Vec<shared::Mutation>| {
+        let body = serde_json::json!({ "mutations": mutations, "since": 0, "device_id": "d" });
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/sync")
+                    .header("Authorization", format!("Bearer {token}"))
+                    .header("Content-Type", "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+            .status()
+    };
+    let item = |id, list_id| shared::Item {
+        id,
+        list_id,
+        title: "milk".into(),
+        completed: false,
+        position: "a0".into(),
+        updated_at: 1,
+    };
+
+    let named_after_their_list = shared::Mutation::ItemAdd(item(theirs, mine));
+    assert_eq!(sync(&my_token, vec![named_after_their_list]).await, StatusCode::OK);
+    let rename = shared::Mutation::ListUpdateName {
+        id: theirs,
+        name: "Renamed".into(),
+        updated_at: i64::MAX / 2,
+    };
+    assert_eq!(sync(&their_token, vec![rename]).await, StatusCode::OK);
+
+    let their_item = shared::Mutation::ItemAdd(item(shared_id, theirs));
+    assert_eq!(sync(&their_token, vec![their_item]).await, StatusCode::OK);
+    let token = create_list(app.clone(), shared_id).await;
+    let delete = shared::Mutation::ItemDelete {
+        id: shared_id,
+        list_id: shared_id,
+    };
+    assert_ne!(sync(&token, vec![delete]).await, StatusCode::OK);
+    assert!(state.db.get_item(shared_id).await.unwrap().is_some());
+}

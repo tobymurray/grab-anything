@@ -323,7 +323,7 @@ test("edits by others arrive while the server refuses the live connection", asyn
   // Past the round every page load runs.
   await page.waitForTimeout(3_000);
   await apiAddItem(token, listId, "Eggs");
-  await expect(page.locator(".todo-list li")).toHaveCount(1, { timeout: 15_000 });
+  await expect(page.locator(".todo-list li")).toHaveCount(1, { timeout: 30_000 });
 
   const before = attempts;
   await page.waitForTimeout(10_000);

@@ -971,13 +971,21 @@ impl ItemStore {
         let sync_interval = self.config.sync_interval_ms;
 
         leptos::task::spawn_local(async move {
+            let mut rounds_offline = 0;
             loop {
                 gloo_timers::future::TimeoutFuture::new(sync_interval).await;
-                // Without a socket nothing else brings in other people's edits.
+                // Without a socket nothing else brings in other people's edits. That is one request per
+                // list, so not every round: the server limits requests per address.
                 let scope = if store_copy.ws.connected_signal().get_untracked() {
+                    rounds_offline = 0;
                     SyncScope::PendingOnly
                 } else {
-                    SyncScope::AllKnownLists
+                    rounds_offline += 1;
+                    if rounds_offline % 4 == 1 {
+                        SyncScope::AllKnownLists
+                    } else {
+                        SyncScope::PendingOnly
+                    }
                 };
                 store_copy.run_sync("periodic", scope);
             }
@@ -1260,6 +1268,9 @@ impl ItemStore {
     }
 
     pub fn import_token(&self, list_id: Uuid, token: String, permission: String) {
+        self.revoked_lists.update_value(|r| {
+            r.remove(&list_id);
+        });
         self.remember_token(list_id, token.clone(), permission);
         self.run_sync("join", SyncScope::AllKnownLists);
     }
