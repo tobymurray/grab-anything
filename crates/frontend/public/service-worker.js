@@ -3,8 +3,6 @@ const CACHE_PREFIX = 'grab-anything-';
 const CACHE_NAME = `${CACHE_PREFIX}${VERSION}`;
 
 const STATIC_ASSETS = [
-  '/',
-  '/index.html',
   '/public/manifest.json',
   '/public/style.css',
   '/public/vendor/Sortable.min.js',
@@ -18,15 +16,15 @@ const SCRIPT_SRC_OR_LINK_HREF_RE = /<(?:script|link)\b[^>]*?\b(?:src|href)\s*=\s
 const QUOTED_WASM_PATH_RE = /["'](\/[^"']+_bg\.wasm)["']/g;
 const HASHED_ASSET_RE = /\/frontend-[a-f0-9]+/;
 
-/** @returns {Promise<string[]>} sorted, de-duplicated paths: STATIC_ASSETS plus every same-origin asset index.html references */
+/** @returns index.html, and the sorted paths of STATIC_ASSETS plus every same-origin asset it references */
 async function discoverAssets() {
   const found = new Set(STATIC_ASSETS);
 
-  const response = await fetch('/index.html', { cache: 'no-cache' });
+  const response = await fetch('/index.html', { cache: 'reload' });
   if (!response.ok) {
     throw new Error(`index.html fetch returned ${response.status}`);
   }
-  const html = (await response.text()).replace(HTML_COMMENT_RE, '');
+  const html = (await response.clone().text()).replace(HTML_COMMENT_RE, '');
 
   for (const match of html.matchAll(SCRIPT_SRC_OR_LINK_HREF_RE)) {
     addIfLocal(found, match[1]);
@@ -39,7 +37,7 @@ async function discoverAssets() {
     throw new Error('index.html references no hashed Trunk assets');
   }
 
-  return [...found].sort();
+  return { index: response, assets: [...found].sort() };
 }
 
 function addIfLocal(set, value) {
@@ -55,13 +53,23 @@ self.addEventListener('install', (event) => {
   event.waitUntil(
     (async () => {
       try {
-        const assets = await discoverAssets();
+        const { index, assets } = await discoverAssets();
 
         console.log(`[SW] Caching ${assets.length} assets to ${CACHE_NAME}`);
 
         const cache = await caches.open(CACHE_NAME);
         // 'reload' skips the HTTP cache, which can still hold the previous release's files.
-        await cache.addAll(assets.map(path => new Request(path, { cache: 'reload' })));
+        const responses = await Promise.all(assets.map(path => fetch(path, { cache: 'reload' })));
+        // The server answers a missing file with index.html, so a deploy that lands now looks like success.
+        const missing = responses.find(r => !r.ok || r.headers.get('content-type')?.startsWith('text/html'));
+        if (missing) {
+          throw new Error(`${missing.url} is not available`);
+        }
+        await Promise.all([
+          cache.put('/', index.clone()),
+          cache.put('/index.html', index.clone()),
+          ...assets.map((path, i) => cache.put(path, responses[i]))
+        ]);
 
         console.log('[SW] All assets cached successfully');
         console.log('[SW] Cache name:', CACHE_NAME);
