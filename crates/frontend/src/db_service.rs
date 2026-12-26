@@ -32,7 +32,7 @@ fn read_tokens(record: JsValue) -> Option<StoredTokens> {
         .ok()
 }
 
-/// In `pending_mutations`: the ids of the latest saves of all tabs, to tell which were committed.
+/// Key in `pending_mutations` of the ids of the latest saves of all tabs, to tell which were committed.
 const RECENT_SAVES_KEY: &str = "recent_saves";
 const RECENT_SAVES: usize = 20;
 
@@ -45,7 +45,7 @@ async fn recent_saves(pending: &ObjectStore<()>) -> Result<Vec<Uuid>, DbError<()
 
 /// Requests for the DB task
 pub enum DbRequest {
-    /// Save rows, and change the stored queue of pending mutations, keeping what other tabs put there
+    /// Save rows and change the stored queue, keeping what other tabs put there
     Save(Save, QueueChange),
     LoadAll(mpsc::UnboundedSender<Vec<Item>>),
     /// Load pending mutations on startup
