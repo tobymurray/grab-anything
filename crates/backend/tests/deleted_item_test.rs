@@ -1,0 +1,308 @@
+//! Once an item is deleted from a list, a late or repeated add must not bring it back.
+
+use axum::{
+    Router,
+    body::{Body, to_bytes},
+    http::{Request, StatusCode, header},
+};
+use backend::{
+    capability::create_token,
+    db::{COMPACT_AFTER_MS, Database},
+    rate_limit::RateLimits,
+    router::{RouterOptions, build_router},
+    state::AppState,
+};
+use futures::{SinkExt, StreamExt};
+use serde_json::{Value, json};
+use shared::{Item, List, Mutation, Permission, SyncResponse, WsMessage};
+use std::time::Duration;
+use tokio_tungstenite::tungstenite::Message;
+use tower::ServiceExt;
+use uuid::Uuid;
+
+struct Server {
+    app: Router,
+    state: AppState,
+}
+
+struct TestList {
+    id: Uuid,
+    token: String,
+}
+
+impl Server {
+    async fn new() -> Self {
+        Self::with(Database::new(":memory:").await.unwrap())
+    }
+
+    fn with(db: Database) -> Self {
+        let state = AppState::new(db);
+        let options = RouterOptions {
+            rate_limits: RateLimits::disabled(),
+            static_files_path: None,
+        };
+        Self {
+            app: build_router(state.clone(), options),
+            state,
+        }
+    }
+
+    async fn list(&self) -> TestList {
+        let list = List::new("L", "a0", false);
+        let id = list.id;
+        self.apply(&Mutation::ListAdd(list)).await;
+        let token = create_token(self.state.db.pool(), id, Permission::Write, None, None)
+            .await
+            .unwrap()
+            .token;
+        TestList { id, token }
+    }
+
+    async fn apply(&self, mutation: &Mutation) {
+        self.state.db.apply_mutation(mutation, 1, "d", 0).await.unwrap();
+    }
+
+    async fn request(&self, method: &str, uri: &str, token: &str, body: Value) -> (StatusCode, Value) {
+        let request = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        let resp = self.app.clone().oneshot(request).await.unwrap();
+        let status = resp.status();
+        let bytes = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+    }
+
+    async fn sync(&self, list: &TestList, since: Option<i64>, mutations: &[Mutation]) -> SyncResponse {
+        let body = json!({ "mutations": mutations, "since": since, "device_id": "d",
+                           "protocol": shared::PROTOCOL_VERSION });
+        let (status, body) = self.request("POST", "/api/sync", &list.token, body).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        serde_json::from_value(body).unwrap()
+    }
+
+    async fn titles(&self, list: &TestList) -> Vec<String> {
+        let items = self.state.db.get_items_for_list(list.id).await.unwrap();
+        items.into_iter().map(|i| i.title).collect()
+    }
+
+    async fn head(&self, list: &TestList) -> i64 {
+        self.state.db.list_cursor(list.id).await.unwrap()
+    }
+}
+
+fn add(list: &TestList, title: &str) -> Mutation {
+    Mutation::ItemAdd(Item::new(list.id, title, "a0"))
+}
+
+fn delete(list: &TestList, added: &Mutation) -> Mutation {
+    Mutation::ItemDelete {
+        id: added.target_id(),
+        list_id: list.id,
+    }
+}
+
+#[tokio::test]
+async fn a_repeated_add_is_refused_without_a_trace_and_the_rest_of_the_batch_lands() {
+    let server = Server::new().await;
+    let list = server.list().await;
+    let gone = add(&list, "gone");
+    server.sync(&list, None, &[gone.clone(), delete(&list, &gone)]).await;
+    let head = server.head(&list).await;
+
+    let mut broadcasts = server.state.subscribe_mutations();
+    let eggs = add(&list, "eggs");
+    let response = server
+        .sync(&list, Some(head), &[add(&list, "milk"), gone.clone(), eggs.clone()])
+        .await;
+
+    assert_eq!(server.titles(&list).await, ["milk", "eggs"]);
+    assert_eq!(server.head(&list).await, head + 2, "a refused add takes no number");
+    assert_eq!(response.cursor, head + 2);
+    assert_eq!(broadcasts.recv().await.unwrap().seq, head + 1);
+    assert_eq!(broadcasts.recv().await.unwrap().mutation, eggs);
+    assert!(broadcasts.try_recv().is_err());
+    // The device may have the item, with a cursor already past its deletion.
+    assert_eq!(response.mutations.last(), Some(&delete(&list, &gone)));
+
+    let snapshot = server.sync(&list, None, std::slice::from_ref(&gone)).await;
+    assert_eq!(snapshot.snapshot.unwrap().items.len(), 2);
+    assert_eq!(snapshot.mutations, [delete(&list, &gone)]);
+}
+
+#[tokio::test]
+async fn a_deletion_is_remembered_after_the_log_is_pruned() {
+    let server = Server::new().await;
+    let list = server.list().await;
+    let gone = add(&list, "gone");
+    server.sync(&list, None, &[gone.clone(), delete(&list, &gone)]).await;
+    let far_future = shared::current_timestamp_ms() + 1_000_000;
+    server
+        .state
+        .db
+        .compact(far_future, COMPACT_AFTER_MS, 1_000)
+        .await
+        .unwrap();
+    let log = server.state.db.mutations_after(list.id, 0).await.unwrap();
+    assert!(log.is_empty());
+
+    server.sync(&list, None, &[gone]).await;
+    assert!(server.titles(&list).await.is_empty());
+}
+
+#[tokio::test]
+async fn an_add_that_arrives_after_its_deletion_is_refused() {
+    let server = Server::new().await;
+    let list = server.list().await;
+    let gone = add(&list, "gone");
+    server.sync(&list, None, &[delete(&list, &gone)]).await;
+    server.sync(&list, None, &[gone]).await;
+    assert!(server.titles(&list).await.is_empty());
+}
+
+#[tokio::test]
+async fn an_item_deleted_over_rest_stays_deleted() {
+    let server = Server::new().await;
+    let list = server.list().await;
+    let gone = add(&list, "gone");
+    server.sync(&list, None, std::slice::from_ref(&gone)).await;
+    let uri = format!("/api/items/{}", gone.target_id());
+    let (status, _) = server.request("DELETE", &uri, &list.token, Value::Null).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    server.sync(&list, None, &[gone]).await;
+    assert!(server.titles(&list).await.is_empty());
+}
+
+#[tokio::test]
+async fn an_add_repeated_over_the_websocket_is_neither_applied_nor_broadcast() {
+    let server = Server::new().await;
+    let list = server.list().await;
+    let gone = add(&list, "gone");
+    server.sync(&list, None, &[gone.clone(), delete(&list, &gone)]).await;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://{}/api/ws", listener.local_addr().unwrap());
+    let app = server.app.clone();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let (mut ws, _) = tokio_tungstenite::connect_async(url).await.unwrap();
+    let eggs = add(&list, "eggs");
+    let mutate = |mutation| WsMessage::Mutate {
+        mutation,
+        device_id: "d".into(),
+    };
+    for message in [
+        WsMessage::Auth {
+            tokens: vec![list.token.clone()],
+            protocol: shared::PROTOCOL_VERSION,
+        },
+        mutate(gone),
+        mutate(eggs.clone()),
+    ] {
+        let text = serde_json::to_string(&message).unwrap();
+        ws.send(Message::Text(text.into())).await.unwrap();
+    }
+
+    let first = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Message::Text(text) = ws.next().await.unwrap().unwrap()
+                && let WsMessage::Mutated { mutation, .. } = serde_json::from_str(&text).unwrap()
+            {
+                return mutation;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(first, eggs);
+    assert_eq!(server.titles(&list).await, ["eggs"]);
+}
+
+#[tokio::test]
+async fn a_deletion_only_counts_in_its_own_list() {
+    let server = Server::new().await;
+    let (list, other) = (server.list().await, server.list().await);
+    let gone = add(&list, "gone");
+    server.sync(&list, None, &[gone.clone(), delete(&list, &gone)]).await;
+
+    // Another list may use the id, and that must not fail a late add here.
+    let mut reused = Item::new(other.id, "reused", "a0");
+    reused.id = gone.target_id();
+    server.sync(&other, None, &[Mutation::ItemAdd(reused)]).await;
+    assert_eq!(server.titles(&other).await, ["reused"]);
+    server.sync(&list, None, &[gone, add(&list, "eggs")]).await;
+    assert_eq!(server.titles(&list).await, ["eggs"]);
+
+    // Deleting an id in advance blocks nobody else from adding it.
+    let milk = add(&list, "milk");
+    server.sync(&other, None, &[delete(&other, &milk)]).await;
+    server.sync(&list, None, &[milk]).await;
+    assert_eq!(server.titles(&list).await, ["eggs", "milk"]);
+}
+
+async fn remembered(db: &Database) -> i64 {
+    sqlx::query_scalar("SELECT COUNT(*) FROM deleted_items")
+        .fetch_one(db.pool())
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn deleting_the_list_forgets_its_deleted_items() {
+    let server = Server::new().await;
+    let list = server.list().await;
+    let gone = add(&list, "gone");
+    server.sync(&list, None, &[gone.clone(), delete(&list, &gone)]).await;
+    assert_eq!(remembered(&server.state.db).await, 1);
+    server.apply(&Mutation::ListDelete(list.id)).await;
+    server.apply(&delete(&list, &gone)).await;
+    assert_eq!(remembered(&server.state.db).await, 0);
+}
+
+#[tokio::test]
+async fn an_older_database_learns_its_deletions_from_the_log() {
+    let path = std::env::temp_dir().join(format!("deleted-items-{}.db", Uuid::new_v4()));
+    let url = format!("sqlite:{}", path.display());
+    let server = Server::with(Database::new(&url).await.unwrap());
+    let (list, dropped) = (server.list().await, server.list().await);
+    let (gone, returned, elsewhere) = (add(&list, "gone"), add(&list, "returned"), add(&dropped, "elsewhere"));
+    for m in [
+        &gone,
+        &returned,
+        &elsewhere,
+        &delete(&list, &gone),
+        &delete(&list, &returned),
+        &delete(&dropped, &elsewhere),
+        &Mutation::ListDelete(dropped.id),
+    ] {
+        server.apply(m).await;
+    }
+    // What the bug left behind: an item that came back after its deletion.
+    sqlx::query("DROP TABLE IF EXISTS deleted_items")
+        .execute(server.state.db.pool())
+        .await
+        .unwrap();
+    let Mutation::ItemAdd(item) = &returned else {
+        unreachable!()
+    };
+    sqlx::query(
+        "INSERT INTO items (id, list_id, title, position, created_at, updated_at) VALUES (?, ?, ?, 'a0', 1, 1)",
+    )
+    .bind(item.id.to_string())
+    .bind(item.list_id.to_string())
+    .bind(&item.title)
+    .execute(server.state.db.pool())
+    .await
+    .unwrap();
+    server.state.db.pool().close().await;
+
+    let server = Server::with(Database::new(&url).await.unwrap());
+    let response = server.sync(&list, None, &[gone, returned]).await;
+    assert_eq!(server.titles(&list).await, ["returned"]);
+    assert_eq!(response.snapshot.unwrap().items.len(), 1);
+    assert_eq!(remembered(&server.state.db).await, 1);
+    server.state.db.pool().close().await;
+    std::fs::remove_file(&path).unwrap();
+}

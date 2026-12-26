@@ -277,8 +277,9 @@ pub async fn update_item(
 
     let now = chrono::Utc::now().timestamp_millis();
     for (idx, mutation) in mutations.into_iter().enumerate() {
-        let seq = state.db.apply_mutation(&mutation, now, "api", idx as i64).await?;
-        state.broadcast_to_list(list_id, seq, "api", mutation);
+        if let Some(seq) = state.db.apply_mutation(&mutation, now, "api", idx as i64).await? {
+            state.broadcast_to_list(list_id, seq, "api", mutation);
+        }
     }
 
     let item = state.db.get_item(id).await?.ok_or(ApiError::NotFound)?;
@@ -293,8 +294,7 @@ pub async fn delete_item(
 ) -> Result<StatusCode, ApiError> {
     require_write(&token).map_err(ApiError::from)?;
 
-    // Read the item to check the token owns its list. delete_item() is a no-op
-    // if the row is already gone, so a missing item is reported as NotFound.
+    // Read the item to check the token owns its list.
     let item = state.db.get_item(id).await?.ok_or(ApiError::NotFound)?;
     let list_id = item.list_id;
 
@@ -304,12 +304,11 @@ pub async fn delete_item(
         ));
     }
 
-    state.db.delete_item(id).await?;
-
     let mutation = Mutation::ItemDelete { id, list_id };
     let timestamp = chrono::Utc::now().timestamp_millis();
-    let seq = state.db.log_unified_mutation(&mutation, timestamp, "api", 0).await?;
-    state.broadcast_to_list(list_id, seq, "api", mutation);
+    if let Some(seq) = state.db.apply_mutation(&mutation, timestamp, "api", 0).await? {
+        state.broadcast_to_list(list_id, seq, "api", mutation);
+    }
 
     Ok(StatusCode::NO_CONTENT)
 }
@@ -318,6 +317,7 @@ pub async fn delete_item(
 /// mutations after `since` or, when `since` is missing or older than the retained
 /// history, a snapshot of the list. A read token may pull; a request carrying any
 /// mutation needs a write token and is otherwise rejected before anything is applied.
+/// Either answer also carries an `ItemDelete` for each add of an already deleted item.
 pub async fn sync_mutations(
     ExtractToken(token): ExtractToken,
     State(state): State<AppState>,
@@ -338,6 +338,8 @@ pub async fn sync_mutations(
     );
 
     let device_id = req.device_id.as_deref().unwrap_or("unknown");
+    // The deletions of items the client tried to add again: its cursor may already be past the logged ones.
+    let mut already_deleted = Vec::new();
     for (idx, mutation) in req.mutations.iter().enumerate() {
         let list_id = mutation.list_id();
 
@@ -371,7 +373,11 @@ pub async fn sync_mutations(
             .apply_mutation(mutation, timestamp, device_id, idx as i64)
             .await
         {
-            Ok(seq) => {
+            Ok(None) => already_deleted.push(Mutation::ItemDelete {
+                id: mutation.target_id(),
+                list_id,
+            }),
+            Ok(Some(seq)) => {
                 tracing::debug!(
                     mutation_type = mutation.mutation_type(),
                     target_id = %mutation.target_id(),
@@ -399,7 +405,7 @@ pub async fn sync_mutations(
         let rows = state.db.mutations_after_any_list(since).await?;
         let cursor = rows.last().map(|(_, id)| *id).unwrap_or(since);
         return Ok(Json(SyncResponse {
-            mutations: rows.into_iter().map(|(m, _)| m).collect(),
+            mutations: rows.into_iter().map(|(m, _)| m).chain(already_deleted).collect(),
             cursor,
             snapshot: None,
             reset: false,
@@ -416,7 +422,7 @@ pub async fn sync_mutations(
             let rows = state.db.mutations_after(token.list_id, since).await?;
             let cursor = rows.last().map(|(_, seq)| *seq).unwrap_or(since);
             SyncResponse {
-                mutations: rows.into_iter().map(|(m, _)| m).collect(),
+                mutations: rows.into_iter().map(|(m, _)| m).chain(already_deleted).collect(),
                 cursor,
                 snapshot: None,
                 reset: false,
@@ -426,7 +432,7 @@ pub async fn sync_mutations(
         None => {
             let (snapshot, cursor) = state.db.snapshot(token.list_id).await?.ok_or(ApiError::NotFound)?;
             SyncResponse {
-                mutations: Vec::new(),
+                mutations: already_deleted,
                 cursor,
                 snapshot: Some(snapshot),
                 reset: req.since.is_some(),
@@ -705,7 +711,9 @@ async fn handle_websocket(socket: WebSocket, state: AppState) {
                                 }
 
                                 match process_unified_mutation(&recv_state, &mutation, &device_id).await {
-                                    Ok(seq) => {
+                                    // No answer: the add stays queued on the client, and its next HTTP sync settles it.
+                                    Ok(None) => {}
+                                    Ok(Some(seq)) => {
                                         recv_state.broadcast_to_list(list_id, seq, &device_id, mutation);
                                     }
                                     Err(e) => {
@@ -736,10 +744,16 @@ async fn handle_websocket(socket: WebSocket, state: AppState) {
     info!(ws_clients, "WebSocket client disconnected");
 }
 
-/// Applies a WebSocket client's mutation; returns the per-list sequence number it received.
-async fn process_unified_mutation(state: &AppState, mutation: &Mutation, device_id: &str) -> anyhow::Result<i64> {
+/// Applies a WebSocket client's mutation; returns the per-list sequence number it received, if any.
+async fn process_unified_mutation(
+    state: &AppState,
+    mutation: &Mutation,
+    device_id: &str,
+) -> anyhow::Result<Option<i64>> {
     let timestamp = chrono::Utc::now().timestamp_millis();
-    let seq = state.db.apply_mutation(mutation, timestamp, device_id, 0).await?;
+    let Some(seq) = state.db.apply_mutation(mutation, timestamp, device_id, 0).await? else {
+        return Ok(None);
+    };
     tracing::info!(
         mutation_type = mutation.mutation_type(),
         target_id = %mutation.target_id(),
@@ -748,7 +762,7 @@ async fn process_unified_mutation(state: &AppState, mutation: &Mutation, device_
         source = "websocket",
         "Applied mutation"
     );
-    Ok(seq)
+    Ok(Some(seq))
 }
 
 // ============================================================================

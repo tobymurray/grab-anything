@@ -114,7 +114,7 @@ async fn edits_after_retention_empties_the_log_reach_a_current_device() {
         .await
         .unwrap();
     device.sync(&app, &t, vec![]).await;
-    assert_eq!(device.titles, ["eggs", "milk"], "eggs was logged as seq {seq}");
+    assert_eq!(device.titles, ["eggs", "milk"], "eggs was logged as seq {seq:?}");
 
     let quiet = device.sync(&app, &t, vec![]).await;
     assert!(
@@ -157,7 +157,7 @@ async fn edits_after_compaction_drops_the_newest_row_reach_a_current_device() {
         .await
         .unwrap();
     device.sync(&app, &t, vec![]).await;
-    assert_eq!(device.titles, ["eggs"], "eggs was logged as seq {seq}");
+    assert_eq!(device.titles, ["eggs"], "eggs was logged as seq {seq:?}");
 }
 
 /// The newest row can be the losing one: an edit made offline earlier but sent later.

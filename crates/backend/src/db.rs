@@ -182,6 +182,34 @@ impl Database {
         .execute(&self.pool)
         .await?;
 
+        // Kept apart from the log, which is pruned. An id only counts in its own list: ids are chosen by
+        // clients, and a token covers one list.
+        sqlx::query(
+            r#"
+            CREATE TABLE IF NOT EXISTS deleted_items (
+                list_id TEXT NOT NULL,
+                item_id TEXT NOT NULL,
+                PRIMARY KEY (list_id, item_id),
+                FOREIGN KEY (list_id) REFERENCES lists(id) ON DELETE CASCADE
+            ) WITHOUT ROWID
+            "#,
+        )
+        .execute(&self.pool)
+        .await?;
+
+        // For databases from before this table. An item that came back by then is in use, so it stays.
+        sqlx::query(
+            r#"
+            INSERT OR IGNORE INTO deleted_items (list_id, item_id)
+            SELECT list_id, target_id FROM mutations
+            WHERE mutation_type = 'ItemDelete'
+              AND list_id IN (SELECT id FROM lists)
+              AND NOT EXISTS (SELECT 1 FROM items WHERE id = target_id AND items.list_id = mutations.list_id)
+            "#,
+        )
+        .execute(&self.pool)
+        .await?;
+
         // Capability tokens table: stores hashed tokens for list access control
         // This enables capability-based security: possession of a token grants access
         sqlx::query(
@@ -435,19 +463,6 @@ impl Database {
         Ok(())
     }
 
-    pub async fn delete_item(&self, id: Uuid) -> Result<()> {
-        sqlx::query(
-            r#"
-            DELETE FROM items WHERE id = ?
-            "#,
-        )
-        .bind(id.to_string())
-        .execute(&self.pool)
-        .await?;
-
-        Ok(())
-    }
-
     // List operations
     pub async fn get_all_lists(&self) -> Result<Vec<crate::models::DbList>> {
         let lists = sqlx::query_as::<_, crate::models::DbList>(
@@ -553,7 +568,8 @@ impl Database {
     }
 
     /// Apply a unified mutation with proper logging, cascade deletes, and tombstone checking
-    /// Applies `mutation` and appends it to the log; returns its per-list sequence number.
+    /// Applies `mutation` and appends it to the log; returns its per-list sequence number, or `None`
+    /// for an add of an item already deleted from the list, which leaves no trace.
     /// Updates only take effect when their `updated_at` is newer than the last write to the
     /// same item field, or to the list (last write wins, ties keep the row). This matches
     /// `Mutation::apply_to_items` / `apply_to_lists`, so a late-arriving stale update can never
@@ -564,7 +580,7 @@ impl Database {
         timestamp: i64,
         device_id: &str,
         sequence_number: i64,
-    ) -> Result<i64> {
+    ) -> Result<Option<i64>> {
         let mut tx = self.pool.begin().await?;
         let seq = self
             .apply_mutation_tx(&mut tx, mutation, timestamp, device_id, sequence_number)
@@ -609,7 +625,7 @@ impl Database {
             .apply_mutation_tx(&mut tx, &Mutation::ListAdd(list.clone()), timestamp, "api", 0)
             .await?;
         tx.commit().await?;
-        Ok(Some(seq))
+        Ok(seq)
     }
 
     async fn apply_mutation_tx(
@@ -619,7 +635,19 @@ impl Database {
         timestamp: i64,
         device_id: &str,
         sequence_number: i64,
-    ) -> Result<i64> {
+    ) -> Result<Option<i64>> {
+        if let Mutation::ItemAdd(item) = mutation {
+            let deleted: bool =
+                sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM deleted_items WHERE list_id = ? AND item_id = ?)")
+                    .bind(item.list_id.to_string())
+                    .bind(item.id.to_string())
+                    .fetch_one(&mut **tx)
+                    .await?;
+            if deleted {
+                return Ok(None);
+            }
+        }
+
         let seq = self
             .log_unified_mutation_tx(tx, mutation, timestamp, device_id, sequence_number)
             .await?;
@@ -717,7 +745,7 @@ impl Database {
                         .await?;
 
                 if tombstone.is_some() {
-                    return Ok(seq);
+                    return Ok(Some(seq));
                 }
 
                 // Delete the list (CASCADE handles items via FK constraint)
@@ -878,10 +906,18 @@ impl Database {
                     .bind(list_id.to_string())
                     .execute(&mut **tx)
                     .await?;
+                // Even if there was no such item: its add may still be on the way.
+                sqlx::query(
+                    "INSERT OR IGNORE INTO deleted_items (list_id, item_id) SELECT id, ? FROM lists WHERE id = ?",
+                )
+                .bind(id.to_string())
+                .bind(list_id.to_string())
+                .execute(&mut **tx)
+                .await?;
             }
         }
 
-        Ok(seq)
+        Ok(Some(seq))
     }
 
     /// Appends `mutation` to the log without applying it; returns its per-list sequence number.
