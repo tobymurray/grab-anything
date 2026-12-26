@@ -205,6 +205,26 @@ fn a_change_that_overtakes_the_first_snapshot_is_kept() {
 }
 
 #[test]
+fn a_first_snapshot_from_before_a_deletion_does_not_bring_the_item_back() {
+    passes(&[
+        edit(0, Edit::AddList),
+        edit(0, Edit::AddItem(0)),
+        catch_up(0, 0),
+        catch_up(1, 0),
+        Step::Join { device: 1, list: 0 },
+        Step::LoseRequest { device: 1, tab: 0 },
+        let_happen(1, 0, Wait::Connect, 1),
+        let_happen(1, 0, Wait::ServerReads, 1),
+        let_happen(1, 0, Wait::Frame, 1),
+        let_happen(1, 0, Wait::Request, 1),
+        edit(0, Edit::DeleteItem(0)),
+        catch_up(0, 0),
+        let_happen(1, 0, Wait::Frame, 1),
+        let_happen(1, 0, Wait::Answer, 1),
+    ]);
+}
+
+#[test]
 fn an_edit_of_an_item_missing_from_the_snapshot_does_not_keep_it() {
     passes_on_shared_list(&[
         edit(0, Edit::AddItem(0)),

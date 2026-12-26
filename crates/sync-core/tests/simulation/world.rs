@@ -196,7 +196,7 @@ impl World {
         match step {
             Step::Edit { device, tab, edit } => {
                 if let Some((d, t)) = self.locate(device, tab) {
-                    self.edit(d, t, edit);
+                    self.edit(d, t, edit)?;
                 }
             }
             Step::Join { device, list } => self.join(device, list).await,
@@ -326,7 +326,7 @@ impl World {
         }
     }
 
-    fn edit(&mut self, d: usize, t: usize, edit: Edit) {
+    fn edit(&mut self, d: usize, t: usize, edit: Edit) -> Result<(), String> {
         let core = &self.devices[d].tabs[t].core;
         let (lists, items) = (core.lists().to_vec(), core.items().to_vec());
         let end = |last: Option<&str>| fractional::key_between(last, None).unwrap();
@@ -345,7 +345,7 @@ impl World {
                 })
             }
             Edit::RenameList(n) => {
-                let Some(list) = pick(&lists, n) else { return };
+                let Some(list) = pick(&lists, n) else { return Ok(()) };
                 self.made += 1;
                 Mutation::ListSet {
                     id: list.id,
@@ -354,11 +354,11 @@ impl World {
                 }
             }
             Edit::DeleteList(n) => {
-                let Some(list) = pick(&lists, n) else { return };
+                let Some(list) = pick(&lists, n) else { return Ok(()) };
                 Mutation::ListDelete(list.id)
             }
             Edit::AddItem(n) => {
-                let Some(list) = pick(&lists, n) else { return };
+                let Some(list) = pick(&lists, n) else { return Ok(()) };
                 let id = self.new_id();
                 let position = shared::next_item_position(&items, list.id);
                 let at = self.stamp(d, t, id);
@@ -368,7 +368,7 @@ impl World {
                 })
             }
             Edit::Set(n, field) => {
-                let Some(item) = pick(&items, n) else { return };
+                let Some(item) = pick(&items, n) else { return Ok(()) };
                 self.made += 1;
                 let siblings = items.iter().filter(|i| i.list_id == item.list_id);
                 let text = format!("text {}", self.made);
@@ -385,7 +385,7 @@ impl World {
                 }
             }
             Edit::DeleteItem(n) => {
-                let Some(item) = pick(&items, n) else { return };
+                let Some(item) = pick(&items, n) else { return Ok(()) };
                 Mutation::ItemDelete {
                     id: item.id,
                     list_id: item.list_id,
@@ -395,6 +395,9 @@ impl World {
         self.log(format!("device {d} tab {t} makes {mutation:?}"));
         self.accepted.push(mutation.clone());
         let device = &mut self.devices[d];
+        if let Mutation::ListAdd(list) = &mutation {
+            device.had.insert(list.id);
+        }
         match mutation {
             Mutation::ListDelete(id) => {
                 device.deleted_here.insert(id);
@@ -404,8 +407,18 @@ impl World {
                 if matches!(mutation, Mutation::ItemDelete { .. }) {
                     device.deleted_here.insert(mutation.target_id());
                 }
-                device.feed(t, |c| c.edit(mutation));
+                device.feed(t, |c| c.edit(mutation.clone()));
             }
+        }
+        let core = &device.tabs[t].core;
+        let list = core.lists().iter().find(|l| l.id == mutation.list_id());
+        let shown = list.and_then(|list| {
+            let (list, items) = (list.clone(), core.items().to_vec());
+            outcome(&mutation, &Snapshot { list, items })
+        });
+        match shown {
+            Some((_, false)) => Err(format!("device {d} tab {t} does not show its own {mutation:?}")),
+            _ => Ok(()),
         }
     }
 
@@ -424,6 +437,7 @@ impl World {
         let token = self.server.share(list.id).await;
         let device = &mut self.devices[d];
         device.tokens.entry(list.id).or_default().push(token);
+        device.had.insert(list.id);
         device.reconnect_all();
         device.feed(t, |c| c.forget_cursor(list.id));
         device.start_round(t, Scope::AllKnownLists);
@@ -707,6 +721,11 @@ impl World {
 
     async fn check_agreement(&self) -> Result<(), String> {
         for (d, device) in self.devices.iter().enumerate() {
+            for id in device.had.iter().filter(|id| !device.tokens.contains_key(id)) {
+                if self.server.snapshot(*id).await.is_some() {
+                    return Err(format!("device {d} dropped {id}, which still exists"));
+                }
+            }
             let mut lists = Vec::new();
             let mut items: BTreeMap<Uuid, Vec<Item>> = BTreeMap::new();
             for id in device.tokens.keys() {

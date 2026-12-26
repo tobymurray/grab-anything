@@ -492,6 +492,17 @@ mod tests {
     }
 
     #[test]
+    fn a_deletion_is_shown_and_a_skipped_number_starts_a_round() {
+        let item = Item::new_with_timestamp(Uuid::now_v7(), "Milk", "a0", 1);
+        let (id, list_id) = (item.id, item.list_id);
+        let mut core = holding(&item);
+        core.cursors.insert(list_id, 1);
+        let effects = core.announced(&Mutation::ItemDelete { id, list_id }, 2);
+        assert!(effects.items_changed && !effects.catch_up);
+        assert!(core.announced(&set_complete(&item, true, 5), 4).catch_up);
+    }
+
+    #[test]
     fn a_newer_edit_replaces_the_queued_one_of_the_same_field_only() {
         let item = Item::new_with_timestamp(Uuid::now_v7(), "Milk", "a0", 1);
         let mut core = holding(&item);
@@ -539,6 +550,11 @@ mod tests {
         );
 
         let (request, _) = core.request(usable, false);
+        let _ = core.answered(request.clone(), Err(Refusal::Retry), false);
+        core.end_round();
+        let next = core.begin_round(Scope::PendingOnly, &access);
+        assert_eq!(next, Some(vec![doubtful, usable]), "the server may answer next time");
+
         let _ = core.answered(request, Err(Refusal::NotRecognised), false);
         core.end_round();
         let next = core.begin_round(Scope::PendingOnly, &access);
@@ -555,6 +571,31 @@ mod tests {
             ..Stored::default()
         });
         assert_eq!(core.request(list, false).0.since, None);
+    }
+
+    #[test]
+    fn the_lower_of_the_cursors_read_around_the_rows_counts() {
+        let [a, b, c] = [1, 2, 3].map(Uuid::from_u128);
+        let (before, after) = ([(a, 5), (b, 9), (c, 1)].into(), [(a, 7), (b, 8)].into());
+        assert_eq!(lower_cursors(&before, &after), [(a, 5), (b, 8)].into());
+    }
+
+    #[test]
+    fn a_refused_write_or_a_dropped_list_starts_from_a_snapshot_next_time() {
+        let item = Item::new_with_timestamp(Uuid::now_v7(), "Milk", "a0", 1);
+        let list_id = item.list_id;
+        let edit = set_complete(&item, true, 5);
+        let mut core = holding(&item);
+        let _ = core.edit(edit.clone());
+        core.cursors.insert(list_id, 5);
+        let (request, _) = core.request(list_id, false);
+        let effects = core.answered(request, Err(Refusal::ReadOnly), true);
+        assert_eq!(effects.failed, [edit]);
+        assert_eq!(core.request(list_id, true).0.since, None);
+
+        core.cursors.insert(list_id, 5);
+        let _ = core.forget_list(list_id);
+        assert_eq!(core.request(list_id, false).0.since, None);
     }
 
     #[test]

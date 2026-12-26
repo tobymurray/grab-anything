@@ -18,6 +18,8 @@ pub struct Device {
     /// Shared by the tabs at once; how they really pass tokens on is not simulated.
     /// The last of a list's tokens is the one in use.
     pub tokens: BTreeMap<Uuid, Vec<String>>,
+    /// Lists this device made or joined.
+    pub had: BTreeSet<Uuid>,
     /// Items and lists deleted by this device's user.
     pub deleted_here: BTreeSet<Uuid>,
     /// Applied by the server for a connection that closed since, but not announced yet.
@@ -126,6 +128,7 @@ impl Device {
             disk: Disk::default(),
             tabs: Vec::new(),
             tokens: BTreeMap::new(),
+            had: BTreeSet::new(),
             deleted_here: BTreeSet::new(),
             unannounced: Vec::new(),
         }
