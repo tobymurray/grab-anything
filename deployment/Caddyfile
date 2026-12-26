@@ -1,16 +1,3 @@
-pack.technicallyrural.com {
-        handle /privacy-policy.html {
-                root * /home/toby
-                file_server
-        }
-
-        reverse_proxy localhost:4000
-}
-
-faktory.technicallyrural.com {
-        reverse_proxy localhost:7420
-}
-
 grabanything.technicallyrural.com {
         log {
                 output file /var/lib/caddy/logs/grabanything.log
