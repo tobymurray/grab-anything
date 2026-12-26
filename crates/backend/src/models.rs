@@ -124,15 +124,6 @@ pub struct UpdateItemRequest {
     pub position: Option<String>,
 }
 
-/// Request to create a new list
-#[derive(Debug, Deserialize)]
-pub struct CreateListRequest {
-    pub id: Uuid,
-    pub name: String,
-    pub position: String,
-    pub is_default: bool,
-}
-
 /// Request to create a capability token
 #[derive(Debug, Deserialize)]
 pub struct CreateTokenRequest {

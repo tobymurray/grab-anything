@@ -243,6 +243,8 @@ impl WebSocketService {
         }
 
         connected.set(true);
+        // `open` and the first `send` succeed even when the server then refuses the connection.
+        let mut heard_from_server = false;
 
         loop {
             select! {
@@ -250,6 +252,7 @@ impl WebSocketService {
                 msg = read.next().fuse() => {
                     match msg {
                         Some(Ok(Message::Text(text))) => {
+                            heard_from_server = true;
                             log_debug!("📥 WS received: {}", text);
                             if let Ok(ws_msg) = serde_json::from_str::<WsMessage>(&text) {
                                 match ws_msg {
@@ -352,7 +355,11 @@ impl WebSocketService {
         connected.set(false);
         authenticated.set(false);
         subscribed.set(Vec::new());
-        Ok(())
+        if heard_from_server {
+            Ok(())
+        } else {
+            Err("The server closed the connection without answering".to_string())
+        }
     }
 
     pub fn send_mutation(&self, mutation: Mutation, device_id: String) {

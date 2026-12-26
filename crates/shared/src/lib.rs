@@ -575,7 +575,7 @@ pub enum WsMessage {
 
 /// The wire-protocol version this build speaks. Bump it on any change to the sync or
 /// WebSocket message shapes; clients that see a newer server version reload themselves.
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 2;
 
 /// How a client at `client` relates to a server at `server`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -593,6 +593,19 @@ pub fn check_protocol(client: u32, server: u32) -> ProtocolCheck {
         std::cmp::Ordering::Less => ProtocolCheck::ClientOutdated,
         std::cmp::Ordering::Greater => ProtocolCheck::ServerOutdated,
     }
+}
+
+/// `list_id` was `id` before `token` existed. A server that old must refuse this request: it would
+/// ignore `token` and create a list nobody can open.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CreateListRequest {
+    pub list_id: Uuid,
+    pub name: String,
+    pub position: String,
+    pub is_default: bool,
+    /// The list's first write token, as [`validate_new_token`] allows.
+    pub token: String,
+    pub device_id: Option<String>,
 }
 
 /// `POST /api/sync` body: pending mutations plus the list's last seen cursor.
@@ -637,6 +650,24 @@ pub fn validate_text(field: &str, value: &str) -> Result<(), String> {
     }
     if value.chars().any(|c| c.is_control() && c != '\t') {
         return Err(format!("{field} contains control characters"));
+    }
+    Ok(())
+}
+
+/// 128 bits in base64url without padding.
+pub const MIN_TOKEN_LEN: usize = 22;
+pub const MAX_TOKEN_LEN: usize = 64;
+
+/// Checks the shape only; it cannot tell whether the token is random.
+pub fn validate_new_token(token: &str) -> Result<(), String> {
+    if !(MIN_TOKEN_LEN..=MAX_TOKEN_LEN).contains(&token.len()) {
+        return Err(format!("token must be {MIN_TOKEN_LEN} to {MAX_TOKEN_LEN} characters"));
+    }
+    if !token
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err("token must be base64url or hex".to_string());
     }
     Ok(())
 }

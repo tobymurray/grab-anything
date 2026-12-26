@@ -42,10 +42,7 @@ pub fn build_router(state: AppState, opts: RouterOptions) -> Router {
             post(handlers::sync_mutations).layer(DefaultBodyLimit::max(SYNC_BODY_LIMIT)),
         )
         .route("/api/ws", get(handlers::websocket_handler))
-        .route(
-            "/api/lists/{list_id}/tokens",
-            post(handlers::create_list_token).get(handlers::list_list_tokens),
-        )
+        .route("/api/lists/{list_id}/tokens", get(handlers::list_list_tokens))
         .route(
             "/api/lists/{list_id}/tokens/{token_id}",
             delete(handlers::revoke_list_token_by_id),

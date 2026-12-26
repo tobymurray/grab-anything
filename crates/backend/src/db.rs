@@ -535,19 +535,80 @@ impl Database {
         sequence_number: i64,
     ) -> Result<i64> {
         let mut tx = self.pool.begin().await?;
-
         let seq = self
-            .log_unified_mutation_tx(&mut tx, mutation, timestamp, device_id, sequence_number)
+            .apply_mutation_tx(&mut tx, mutation, timestamp, device_id, sequence_number)
+            .await?;
+        tx.commit().await?;
+        Ok(seq)
+    }
+
+    /// Returns the `ListAdd`'s sequence number, or `None` if the list id was ever used or the token exists.
+    pub async fn register_list(
+        &self,
+        list: &shared::List,
+        token_hash: &str,
+        timestamp: i64,
+        device_id: Option<&str>,
+    ) -> Result<Option<i64>> {
+        let mut tx = self.pool.begin().await?;
+        // The token goes first: a write takes SQLite's lock, so the checks cannot race.
+        let id = list.id.to_string();
+        let inserted = sqlx::query(
+            r#"
+            INSERT OR IGNORE INTO share_tokens (token_hash, list_id, permission, created_at, created_by_device_id)
+            SELECT ?, ?, 'write', ?, ?
+            WHERE NOT EXISTS (SELECT 1 FROM lists WHERE id = ?)
+              AND NOT EXISTS (SELECT 1 FROM deleted_lists WHERE list_id = ?)
+              AND NOT EXISTS (SELECT 1 FROM share_tokens WHERE list_id = ?)
+            "#,
+        )
+        .bind(token_hash)
+        .bind(&id)
+        .bind(timestamp)
+        .bind(device_id)
+        .bind(&id)
+        .bind(&id)
+        .bind(&id)
+        .execute(&mut *tx)
+        .await?;
+        if inserted.rows_affected() == 0 {
+            return Ok(None);
+        }
+        let seq = self
+            .apply_mutation_tx(&mut tx, &Mutation::ListAdd(list.clone()), timestamp, "api", 0)
+            .await?;
+        tx.commit().await?;
+        Ok(Some(seq))
+    }
+
+    async fn apply_mutation_tx(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        mutation: &Mutation,
+        timestamp: i64,
+        device_id: &str,
+        sequence_number: i64,
+    ) -> Result<i64> {
+        let seq = self
+            .log_unified_mutation_tx(tx, mutation, timestamp, device_id, sequence_number)
             .await?;
 
-        // `list_id` comes from the client, and is all that its token was checked against.
+        // `list_id` comes from the client, and is all that its token was checked against. List changes are
+        // exempt: anyone could block a list by adding an item with its id elsewhere.
+        let changes_a_list = matches!(
+            mutation,
+            Mutation::ListAdd(_)
+                | Mutation::ListUpdateName { .. }
+                | Mutation::ListUpdatePosition { .. }
+                | Mutation::ListDelete(_)
+        );
         let item_is_in_another_list: bool =
             sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM items WHERE id = ? AND list_id != ?)")
                 .bind(mutation.target_id().to_string())
                 .bind(mutation.list_id().to_string())
-                .fetch_one(&mut *tx)
+                .fetch_one(&mut **tx)
                 .await?;
-        if item_is_in_another_list {
+        if item_is_in_another_list && !changes_a_list {
             return Err(anyhow::anyhow!("The item is not in list {}", mutation.list_id()));
         }
 
@@ -565,7 +626,7 @@ impl Database {
                 .bind(list.updated_at)
                 .bind(&list.position)
                 .bind(list.is_default as i64)
-                .execute(&mut *tx)
+                .execute(&mut **tx)
                 .await?;
             }
 
@@ -581,7 +642,7 @@ impl Database {
                 .bind(updated_at)
                 .bind(id.to_string())
                 .bind(updated_at)
-                .execute(&mut *tx)
+                .execute(&mut **tx)
                 .await?;
             }
 
@@ -601,7 +662,7 @@ impl Database {
                 .bind(updated_at)
                 .bind(id.to_string())
                 .bind(updated_at)
-                .execute(&mut *tx)
+                .execute(&mut **tx)
                 .await?;
             }
 
@@ -610,7 +671,7 @@ impl Database {
                 let is_default: Option<(i64,)> =
                     sqlx::query_as("SELECT is_default FROM lists WHERE id = ? AND is_default = 1")
                         .bind(list_id.to_string())
-                        .fetch_optional(&mut *tx)
+                        .fetch_optional(&mut **tx)
                         .await?;
 
                 if is_default.is_some() {
@@ -621,18 +682,17 @@ impl Database {
                 let tombstone: Option<(i64,)> =
                     sqlx::query_as("SELECT deleted_at FROM deleted_lists WHERE list_id = ?")
                         .bind(list_id.to_string())
-                        .fetch_optional(&mut *tx)
+                        .fetch_optional(&mut **tx)
                         .await?;
 
                 if tombstone.is_some() {
-                    tx.commit().await?;
                     return Ok(seq);
                 }
 
                 // Delete the list (CASCADE handles items via FK constraint)
                 sqlx::query("DELETE FROM lists WHERE id = ?")
                     .bind(list_id.to_string())
-                    .execute(&mut *tx)
+                    .execute(&mut **tx)
                     .await?;
 
                 // Create tombstone to prevent resurrection
@@ -644,7 +704,7 @@ impl Database {
                 )
                 .bind(list_id.to_string())
                 .bind(timestamp)
-                .execute(&mut *tx)
+                .execute(&mut **tx)
                 .await?;
 
                 tracing::info!("🗑️  Deleted list {} with CASCADE (tombstone created)", list_id);
@@ -655,7 +715,7 @@ impl Database {
                 let is_deleted: Option<(i64,)> =
                     sqlx::query_as("SELECT deleted_at FROM deleted_lists WHERE list_id = ?")
                         .bind(item.list_id.to_string())
-                        .fetch_optional(&mut *tx)
+                        .fetch_optional(&mut **tx)
                         .await?;
 
                 if is_deleted.is_some() {
@@ -665,7 +725,7 @@ impl Database {
                 // Verify list exists
                 let list_exists: Option<(String,)> = sqlx::query_as("SELECT id FROM lists WHERE id = ?")
                     .bind(item.list_id.to_string())
-                    .fetch_optional(&mut *tx)
+                    .fetch_optional(&mut **tx)
                     .await?;
 
                 if list_exists.is_none() {
@@ -686,7 +746,7 @@ impl Database {
                 .bind(&item.position)
                 .bind(shared::current_timestamp_ms())
                 .bind(item.updated_at)
-                .execute(&mut *tx)
+                .execute(&mut **tx)
                 .await?;
             }
 
@@ -704,7 +764,7 @@ impl Database {
                 .bind(updated_at)
                 .bind(id.to_string())
                 .bind(updated_at)
-                .execute(&mut *tx)
+                .execute(&mut **tx)
                 .await?;
             }
 
@@ -725,7 +785,7 @@ impl Database {
                 .bind(updated_at)
                 .bind(id.to_string())
                 .bind(updated_at)
-                .execute(&mut *tx)
+                .execute(&mut **tx)
                 .await?;
             }
 
@@ -746,19 +806,18 @@ impl Database {
                 .bind(updated_at)
                 .bind(id.to_string())
                 .bind(updated_at)
-                .execute(&mut *tx)
+                .execute(&mut **tx)
                 .await?;
             }
 
             Mutation::ItemDelete { id, .. } => {
                 sqlx::query("DELETE FROM items WHERE id = ?")
                     .bind(id.to_string())
-                    .execute(&mut *tx)
+                    .execute(&mut **tx)
                     .await?;
             }
         }
 
-        tx.commit().await?;
         Ok(seq)
     }
 

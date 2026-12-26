@@ -76,4 +76,11 @@ if [[ -f $CADDYFILE ]] && grep -q "$OLD/frontend" $CADDYFILE; then
         exit 1
     fi
 fi
+unclaimed=
+# sqlite3 would create a missing database, owned by root.
+[[ ! -f $ROOT/data/grocery_list.db ]] || unclaimed=$(sqlite3 $ROOT/data/grocery_list.db "SELECT name FROM lists WHERE id NOT IN (SELECT list_id FROM share_tokens)" || true)
+if [[ -n $unclaimed ]]; then
+    echo "Before the first deploy, open each of these lists on a device that has it. No device can sync them afterwards:"
+    echo "$unclaimed"
+fi
 echo "Ready for deploys"

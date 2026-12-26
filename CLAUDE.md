@@ -141,7 +141,10 @@ pub enum Mutation {
   queue by `list_id()` and makes one request per list. The server rejects a batch with
   403 if any mutation targets a different list
 - A local list with no token is first registered (`POST /api/lists`, unauthenticated,
-  idempotent) and given a bootstrap token (`ItemStore::ensure_token`) before its first sync
+  idempotent) with a write token this device generates (`ItemStore::ensure_token`) before its
+  first sync. The token is kept in `localStorage` (`list_claim:v1:<list id>`) until a later startup
+  finds it in IndexedDB, so a lost response or an unfinished write is retried with the
+  same token
 - **Cursors, not timestamps.** Every applied mutation gets a per-list sequence number
   (`mutations.list_seq`). The response carries `cursor` (the highest seq covered) and the
   client stores it per list (`localStorage` key `sync_cursors:v2`) and sends it back as
@@ -210,7 +213,7 @@ pub fn apply_unified_mutation(&self, mutation: Mutation) {
 
 **Important**: `create_list()` and `delete_list()` route through `apply_unified_mutation()`.
 `create_list()` then triggers a sync round, which registers the list with the server
-(`POST /api/lists`, the one unauthenticated write) and mints its bootstrap token via
+(`POST /api/lists`, the one unauthenticated write) together with its first token via
 `ensure_token()` before the `ListAdd` is synced. Every user-entered string is passed
 through `sanitize_text()` and every mutation through `Mutation::validate()` before it is
 queued, mirroring the server's rules.
@@ -278,9 +281,10 @@ queued, mirroring the server's rules.
   the mutation. Dashboard "Remove" forgets the list on this device only. Snapshots replace
   the local copy. `import_token` keeps a valid held token unless the link grants more
   (write beats read, then later expiry)
-- Bootstrap: `POST /api/lists` needs no token; `POST /api/lists/{id}/tokens` mints the
-  first token for a list with no auth **only while the list has zero tokens**. After that,
-  `POST /api/lists/{id}/tokens/authorized` (write token) is required
+- Bootstrap: `POST /api/lists` needs no `Authorization`; the client generates the list's
+  first write token and sends it in the body, and `Database::register_list` stores list and
+  token in one transaction. The same id with any other token gets 409 `LIST_TAKEN`. More
+  tokens come from `POST /api/lists/{id}/tokens/authorized` (write token)
 - Management: `GET /api/lists/{id}/tokens` lists a list's tokens (metadata, `is_current`)
   and `DELETE /api/lists/{id}/tokens/{token_id}` revokes one; both need a write token for
   that list. The list view's "Access" button (`access_panel.rs`) is the UI for it
@@ -291,7 +295,8 @@ queued, mirroring the server's rules.
   header on every HTTP call (never in the URL — the request span logs the path only)
 - Abuse limits: per-client rate limiting (`rate_limit.rs`; `RATE_LIMIT_PER_MINUTE`,
   `RATE_LIMIT_UNAUTH_PER_MINUTE`, `TRUST_PROXY_HEADERS`), 16 KiB / 2 MiB body limits,
-  256 KiB WebSocket frames, `shared::validate_*` on every write
+  256 KiB WebSocket frames, `WS_MAX_CONNECTIONS_PER_CLIENT` open sockets per client, sockets
+  that answer no ping for 90 s are closed, `shared::validate_*` on every write
 
 Threat model and known gaps: [SECURITY.md](./SECURITY.md).
 
@@ -367,7 +372,8 @@ STATIC_FILES_PATH=../frontend/dist  # Path to frontend build
 RUST_LOG=backend=info               # Logging level
 BOOTSTRAP_AUTH=on                   # Default on. "off" bypasses all token checks (warned)
 RATE_LIMIT_PER_MINUTE=600           # Per-client cap on authenticated /api routes; 0 disables
-RATE_LIMIT_UNAUTH_PER_MINUTE=60     # Per-client cap on POST /api/lists, bootstrap mint, WS upgrade
+RATE_LIMIT_UNAUTH_PER_MINUTE=60     # Per-client cap on POST /api/lists and WS upgrades
+WS_MAX_CONNECTIONS_PER_CLIENT=50    # Open WebSockets per client; 0 disables
 TRUST_PROXY_HEADERS=off             # "on" behind a reverse proxy so X-Forwarded-For identifies the client
 MUTATION_RETENTION_DAYS=30          # Log rows older than this are pruned (0 keeps everything)
 COMPACTION_INTERVAL_SECS=3600       # Seconds between compaction passes (0 disables)
@@ -403,6 +409,7 @@ pub struct AppState {
     pub ws_client_count: Arc<AtomicUsize>,
     pub mutation_count: Arc<AtomicU64>,
     pub ws_auth_timeout: Duration,   // 5 s in production
+    pub ws_idle_timeout: Duration,   // 90 s; pings go out every third of it
     pub auth_required: bool,         // false only under BOOTSTRAP_AUTH=off
 }
 ```

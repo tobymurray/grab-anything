@@ -23,7 +23,9 @@ the others. Opening it also sends the edits that were waiting on that device.
 2. Copy this directory to the server and run, as root,
    `./setup-server.sh "<contents of ci-key.pub>"`. It copies the old
    `~/grab-anything` install to `/srv/grab-anything`, runs it as its own user, and turns
-   token checks on. The old install is left in place.
+   token checks on. The old install is left in place. If it names lists that no device has a
+   token for, open each on a device that has it before the first deploy; no device can sync
+   them afterwards.
 3. In the GitHub repository, create an environment `production`, limited to the `master`
    branch, with the secrets `DEPLOY_SSH_KEY` (contents of `ci-key`) and
    `DEPLOY_KNOWN_HOSTS` (output of `ssh-keyscan -t ed25519 <host>`, checked against the
