@@ -1,7 +1,7 @@
 use crate::log_debug;
 use crate::{
     config::AppConfig,
-    db_service::DbService,
+    db_service::{DbService, change_pending},
     device_id,
     sync_service::{SyncError, SyncService},
     ws_service::WebSocketService,
@@ -24,6 +24,8 @@ pub struct ItemStore {
     /// Pending mutations to sync (unified: lists + items)
     /// Sorted by dependency before syncing (lists first, then items)
     pending_mutations: RwSignal<Vec<Mutation>>,
+    /// The part of the stored queue that this tab knows about.
+    stored_pending: StoredValue<Vec<Mutation>>,
     /// Mutations that failed permanently (non-retriable errors)
     /// These need user intervention or special handling
     failed_mutations: RwSignal<Vec<(Mutation, SyncError)>>,
@@ -60,6 +62,7 @@ impl ItemStore {
         let items = RwSignal::new(Vec::new());
         let lists = RwSignal::new(Vec::new());
         let pending_mutations = RwSignal::new(Vec::new());
+        let stored_pending = StoredValue::new(Vec::new());
         let failed_mutations = RwSignal::new(Vec::new());
         let db_stored = StoredValue::new(db);
 
@@ -123,7 +126,7 @@ impl ItemStore {
                                 "✅ Removed {} mutation(s) from pending queue (confirmed by server)",
                                 removed
                             );
-                            db.with_value(|db| persist_pending(pending, db));
+                            db.with_value(|db| persist_pending(pending, stored_pending, db));
                         }
                     });
 
@@ -196,6 +199,7 @@ impl ItemStore {
             sync,
             ws,
             pending_mutations,
+            stored_pending,
             failed_mutations,
             config,
             network_online,
@@ -260,12 +264,17 @@ impl ItemStore {
         self.items.update(|items| mutation.apply_to_items(items));
     }
 
+    fn persist_pending(&self, pending: &[Mutation]) {
+        self.db
+            .with_value(|db| persist_pending(pending, self.stored_pending, db));
+    }
+
     fn enqueue_pending(&self, mutation: &Mutation) {
         self.pending_mutations.update(|pending| {
             pending.retain(|m: &Mutation| !m.equals_for_dedup(mutation));
             pending.push(mutation.clone());
             log_debug!("📝 Queued mutation (pending: {})", pending.len());
-            self.db.with_value(|db| persist_pending(pending, db));
+            self.persist_pending(pending);
         });
     }
 
@@ -325,6 +334,7 @@ impl ItemStore {
                             store.apply_locally(m);
                             store.persist_entity(m);
                         }
+                        store.stored_pending.set_value(mutations.clone());
                         store.pending_mutations.set(mutations);
                     } else {
                         log_debug!("ℹ️  No pending mutations to restore");
@@ -688,7 +698,7 @@ impl ItemStore {
         self.lists.update(|lists| lists.retain(|l| l.id != list_id));
         self.pending_mutations.update(|pending| {
             pending.retain(|m| m.list_id() != list_id);
-            self.db.with_value(|db| persist_pending(pending, db));
+            self.persist_pending(pending);
         });
         let token = self.tokens_by_list.with_untracked(|t| t.get(&list_id).cloned());
         self.tokens_by_list.update(|t| {
@@ -735,7 +745,7 @@ impl ItemStore {
     fn remove_from_pending(&self, group: &[Mutation]) {
         self.pending_mutations.update(|pending| {
             pending.retain(|m| !group.contains(m));
-            self.db.with_value(|db| persist_pending(pending, db));
+            self.persist_pending(pending);
         });
     }
 
@@ -815,8 +825,10 @@ impl ItemStore {
         let merged_lists = self
             .lists
             .with_untracked(|local| shared::merge_lists_lww(local.clone(), vec![snapshot.list]));
-        self.lists.set(merged_lists.clone());
-        self.db.with_value(|db| db.save_lists(merged_lists));
+        if let Some(list) = merged_lists.iter().find(|l| l.id == list_id) {
+            self.db.with_value(|db| db.update_list(list.clone()));
+        }
+        self.lists.set(merged_lists);
 
         let pending_targets: HashSet<Uuid> = self
             .pending_mutations
@@ -979,7 +991,7 @@ impl ItemStore {
                 }
             });
             self.pending_mutations
-                .with_untracked(|pending| self.db.with_value(|db| persist_pending(pending, db)));
+                .with_untracked(|pending| self.persist_pending(pending));
         });
         log_debug!("♻️  Moved failed mutations back to pending queue for retry");
     }
@@ -1276,7 +1288,7 @@ impl ItemStore {
                 cleaned_count
             );
             self.pending_mutations
-                .with_untracked(|mutations| self.db.with_value(|db| persist_pending(mutations, db)));
+                .with_untracked(|mutations| self.persist_pending(mutations));
         }
 
         if self.current_list_id.get() == list_id
@@ -1399,19 +1411,18 @@ fn cursors_write(cursors: &HashMap<Uuid, i64>) {
 
 const PENDING_JOURNAL_KEY: &str = "pending_mutations_journal:v1";
 
-fn persist_pending(pending: &[Mutation], db: &DbService) {
-    if pending.is_empty() {
-        db.clear_pending_mutations();
-    } else {
-        db.save_pending_mutations(pending.to_vec());
+fn persist_pending(pending: &[Mutation], stored: StoredValue<Vec<Mutation>>, db: &DbService) {
+    let before = stored.get_value();
+    let removed: Vec<Mutation> = before.iter().filter(|m| !pending.contains(m)).cloned().collect();
+    let added: Vec<Mutation> = pending.iter().filter(|m| !before.contains(m)).cloned().collect();
+    stored.set_value(pending.to_vec());
+
+    if let Some(storage) = web_sys::window().and_then(|w| w.local_storage().ok().flatten())
+        && let Ok(json) = serde_json::to_string(&change_pending(read_pending_journal(), &removed, &added))
+    {
+        let _ = storage.set_item(PENDING_JOURNAL_KEY, &json);
     }
-    if let Some(storage) = web_sys::window().and_then(|w| w.local_storage().ok().flatten()) {
-        if pending.is_empty() {
-            let _ = storage.remove_item(PENDING_JOURNAL_KEY);
-        } else if let Ok(json) = serde_json::to_string(pending) {
-            let _ = storage.set_item(PENDING_JOURNAL_KEY, &json);
-        }
-    }
+    db.change_pending_mutations(removed, added);
 }
 
 fn read_pending_journal() -> Vec<Mutation> {
@@ -1455,6 +1466,7 @@ fn sanitize_text(input: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use crate::db_service::change_pending;
     use shared::{Item, Mutation};
     use uuid::Uuid;
 
@@ -1486,6 +1498,17 @@ mod tests {
         assert_eq!(pending, vec![later.clone()]);
         super::confirm_pending(&mut pending, &later);
         assert!(pending.is_empty());
+    }
+
+    #[test]
+    fn changing_the_stored_queue_keeps_what_other_tabs_put_there() {
+        let list = Uuid::new_v4();
+        let [ours, theirs, new] = ["ours", "theirs", "new"].map(|t| Mutation::ItemAdd(Item::new(list, t, "a0")));
+        let stored = vec![ours.clone(), theirs.clone()];
+        assert_eq!(
+            change_pending(stored, &[ours], std::slice::from_ref(&new)),
+            [theirs, new]
+        );
     }
 
     #[test]
