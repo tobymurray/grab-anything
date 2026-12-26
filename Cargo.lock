@@ -188,6 +188,7 @@ dependencies = [
  "futures",
  "hex",
  "http",
+ "proptest",
  "rand 0.10.5",
  "serde",
  "serde_json",

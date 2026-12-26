@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 
 [dev-dependencies]
+proptest = "1"
 tokio-tungstenite = "0.30"
 
 [dependencies]
