@@ -27,7 +27,9 @@ struct StoredTokens {
 
 fn read_tokens(record: JsValue) -> Option<StoredTokens> {
     serde_wasm_bindgen::from_value(record)
-        .inspect_err(|_e| log_debug!("❌ Failed to deserialize tokens: {:?}", _e))
+        .inspect_err(|_e| {
+            log_debug!("❌ Failed to deserialize tokens: {:?}", _e);
+        })
         .ok()
 }
 
