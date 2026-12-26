@@ -1,5 +1,5 @@
 import { v4 as uuidv4 } from "uuid";
-import { test, expect, navigateToList, addItem, apiCreateListWithToken, waitForApp } from "../fixtures/base";
+import { test, expect, navigateToList, addItem, apiCreateListWithToken, backendUrl, waitForApp } from "../fixtures/base";
 
 /**
  * Items are persisted individually to IndexedDB and survive page reload.
@@ -107,4 +107,41 @@ test("a browser holding an older schema starts empty and can use share links aga
   await addItem(page, "Still works");
   await page.reload();
   await expect(page.locator("li.item .summary-text", { hasText: "Still works" })).toBeVisible({ timeout: 10_000 });
+});
+
+test("closing the page while a list is being stored does not hide its items afterwards", async ({ browser }) => {
+  const listId = uuidv4();
+  const token = await apiCreateListWithToken(listId, "Interrupted");
+  const milk = { id: uuidv4(), list_id: listId, title: "Milk", completed: false, position: "a0", updated_at: 1000 };
+  const added = await fetch(backendUrl("sync"), {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+    body: JSON.stringify({ mutations: [{ ItemAdd: milk }], since: null, protocol: 3 }),
+  });
+  expect(added.status).toBe(200);
+
+  const context = await browser.newContext();
+  const page = await context.newPage();
+  // Stands in for the page closing: from the first item on, nothing more is stored in IndexedDB.
+  await page.addInitScript(() => {
+    if (sessionStorage.getItem("reopened")) return;
+    let closed = false;
+    const put = IDBObjectStore.prototype.put;
+    IDBObjectStore.prototype.put = function (...args: Parameters<typeof put>) {
+      closed ||= this.name === "store";
+      if (closed) throw new DOMException("closed", "AbortError");
+      return put.apply(this, args);
+    };
+  });
+  await page.goto(`/join#${token}`);
+  await page.locator("button.join-accept").click();
+  const titles = page.locator("li.item .summary-text");
+  await expect(titles).toHaveText(["Milk"], { timeout: 15_000 });
+  const cursor = () => page.evaluate((id) => JSON.parse(localStorage.getItem("sync_cursors:v2") ?? "{}")[id], listId);
+  await expect.poll(cursor).toBeGreaterThan(0);
+
+  await page.evaluate(() => sessionStorage.setItem("reopened", "1"));
+  await page.goto(`/list/${listId}`);
+  await expect(titles).toHaveText(["Milk"], { timeout: 15_000 });
+  await context.close();
 });

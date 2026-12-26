@@ -386,6 +386,11 @@ impl ItemStore {
         db.load_lists(move |mut loaded_lists| {
             log_debug!("📦 Loaded {} lists from IndexedDB", loaded_lists.len());
             loaded_lists.sort_by(|a, b| a.position.cmp(&b.position));
+            // The cursor of a list that is no longer stored would hide the list's items.
+            store
+                .cursors
+                .update_value(|c| c.retain(|id, _| loaded_lists.iter().any(|l| l.id == *id)));
+            cursors_write(&store.cursors.get_value());
             if !loaded_lists.is_empty() {
                 let cached_default = Self::get_cached_default_list_id();
                 if cached_default != Uuid::nil() && loaded_lists.iter().any(|l| l.id == cached_default) {
@@ -994,9 +999,7 @@ impl ItemStore {
             local_lists.retain(|l| l.id != list_id);
         }
         let merged_lists = shared::merge_lists_lww(local_lists, vec![snapshot.list]);
-        if let Some(list) = merged_lists.iter().find(|l| l.id == list_id) {
-            self.db.with_value(|db| db.update_list(list.clone()));
-        }
+        let merged_list = merged_lists.iter().find(|l| l.id == list_id).cloned();
         self.lists.set(merged_lists);
 
         let pending_targets: HashSet<Uuid> = self
@@ -1016,6 +1019,10 @@ impl ItemStore {
             }
             for item in merged_items.iter().filter(|i| i.list_id == list_id) {
                 db.update(item.clone());
+            }
+            // Last: a stored list keeps its cursor, which would hide items that were not stored in time.
+            if let Some(list) = merged_list {
+                db.update_list(list);
             }
         });
         self.items.set(merged_items);
