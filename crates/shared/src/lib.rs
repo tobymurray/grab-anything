@@ -93,9 +93,7 @@ pub struct Item {
     pub field_times: FieldTimes,
 }
 
-/// What an [`Item`] is read from. Items from before notes and per-field times existed
-/// (the server's log may hold some) have neither; every field of such an
-/// item was last written at `updated_at`.
+/// What an [`Item`] is read from: where `field_times` is missing, every field was last written at `updated_at`.
 #[derive(Deserialize)]
 struct StoredItem {
     id: Uuid,
@@ -150,7 +148,6 @@ impl Item {
     }
 
     /// Write one field if `at` is strictly later than its last write; ties keep what is there.
-    /// The server's `UPDATE` in `apply_mutation_tx` applies the same rule.
     pub fn set(&mut self, field: ItemField, at: i64) {
         fn write<T>(current: &mut T, written_at: &mut i64, value: T, at: i64) {
             if *written_at < at {
@@ -242,8 +239,8 @@ impl List {
     }
 }
 
-/// A new value for one field of a [`List`]. A list resolves as a whole, so setting one field
-/// also beats older writes to the others.
+/// A new value for one field of a [`List`], which resolves as a whole: setting one field also beats
+/// older writes to the others.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub enum ListField {
     Name(String),
@@ -391,8 +388,8 @@ impl Mutation {
         }
     }
 
-    /// Names the operation and the field it sets. The server's log is compacted by this name, so
-    /// two fields must not share one.
+    /// Names the operation and the field it sets; two fields must not share a name, or
+    /// [`Self::equals_for_dedup`] would drop one of them.
     pub fn mutation_type(&self) -> &'static str {
         match self {
             Mutation::ListAdd(_) => "ListAdd",
@@ -412,10 +409,8 @@ impl Mutation {
         }
     }
 
-    /// Sort mutations by dependency to ensure correct application order.
-    /// This prevents foreign key errors when syncing list+item operations together.
-    ///
-    /// Mutations of the same kind keep their order, so several updates of one list stay oldest first.
+    /// Puts what a mutation needs before it, and keeps the order of mutations of the same kind: a list's
+    /// older update loses if a newer one is applied first.
     pub fn sort_by_dependency(mutations: &mut [Mutation]) {
         mutations.sort_by_key(|m| match m {
             Mutation::ListAdd(_) => 0,
@@ -1043,7 +1038,7 @@ mod tests {
         let mutation2 = Mutation::ItemSet {
             id: item_id,
             list_id,
-            field: ItemField::Title("Title 2".to_string()), // Different title, but same target ID
+            field: ItemField::Title("Title 2".to_string()),
             updated_at: 200,
         };
 
