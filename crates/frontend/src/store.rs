@@ -68,9 +68,8 @@ pub struct ItemStore {
     snapshot_cursors: StoredValue<HashMap<Uuid, i64>>,
 }
 
-/// Items the server has said are deleted. Its messages can overtake each other, so one sent before a
-/// deletion may arrive after it and still carry the item. Our own unsent deletions are not included:
-/// the server may refuse them.
+/// Items the server has said are deleted, since a message it sent before a deletion can arrive after it and
+/// still carry the item. Our own unsent deletions are not included: the server may refuse them.
 #[derive(Default)]
 struct DeletedItems(HashSet<(Uuid, Uuid)>);
 
@@ -1260,7 +1259,7 @@ impl ItemStore {
 
     /// Hide the item now and delete it once [`UNDO_WINDOW_MS`] has passed without
     /// [`Self::undo_delete`]. The `ItemDelete` is held back rather than undone by re-adding
-    /// the item: the server refuses to add an item that was already deleted.
+    /// the item: a deleted item cannot be added again.
     ///
     /// Only the latest deletion can be undone; an earlier one still waiting goes through.
     pub fn delete_item_with_undo(&self, id: Uuid, neighbour: Option<Uuid>) {

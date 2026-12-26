@@ -1,4 +1,4 @@
-//! Once an item is deleted from a list, a late or repeated add must not bring it back.
+//! Once an item is deleted from a list, no late or repeated change may bring it back.
 
 use axum::{
     Router,

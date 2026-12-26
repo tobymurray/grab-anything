@@ -294,7 +294,6 @@ pub async fn delete_item(
 ) -> Result<StatusCode, ApiError> {
     require_write(&token).map_err(ApiError::from)?;
 
-    // Read the item to check the token owns its list.
     let item = state.db.get_item(id).await?.ok_or(ApiError::NotFound)?;
     let list_id = item.list_id;
 
@@ -317,7 +316,6 @@ pub async fn delete_item(
 /// mutations after `since` or, when `since` is missing or older than the retained
 /// history, a snapshot of the list. A read token may pull; a request carrying any
 /// mutation needs a write token and is otherwise rejected before anything is applied.
-/// Either answer also carries an `ItemDelete` for each add of an already deleted item.
 pub async fn sync_mutations(
     ExtractToken(token): ExtractToken,
     State(state): State<AppState>,
@@ -338,7 +336,7 @@ pub async fn sync_mutations(
     );
 
     let device_id = req.device_id.as_deref().unwrap_or("unknown");
-    // The deletions of items the client tried to add again: its cursor may already be past the logged ones.
+    // The client may still hold these items with a cursor already past their logged deletion.
     let mut already_deleted = Vec::new();
     for (idx, mutation) in req.mutations.iter().enumerate() {
         let list_id = mutation.list_id();
@@ -711,7 +709,7 @@ async fn handle_websocket(socket: WebSocket, state: AppState) {
                                 }
 
                                 match process_unified_mutation(&recv_state, &mutation, &device_id).await {
-                                    // No answer: the add stays queued on the client, and its next HTTP sync settles it.
+                                    // Only `/api/sync` tells the client.
                                     Ok(None) => {}
                                     Ok(Some(seq)) => {
                                         recv_state.broadcast_to_list(list_id, seq, &device_id, mutation);
@@ -744,7 +742,7 @@ async fn handle_websocket(socket: WebSocket, state: AppState) {
     info!(ws_clients, "WebSocket client disconnected");
 }
 
-/// Applies a WebSocket client's mutation; returns the per-list sequence number it received, if any.
+/// Applies a WebSocket client's mutation; returns the per-list sequence number it received, or `None` if refused.
 async fn process_unified_mutation(
     state: &AppState,
     mutation: &Mutation,

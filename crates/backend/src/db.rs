@@ -182,8 +182,7 @@ impl Database {
         .execute(&self.pool)
         .await?;
 
-        // Kept apart from the log, which is pruned. An id only counts in its own list: ids are chosen by
-        // clients, and a token covers one list.
+        // Not in the log, which is pruned, and per list, because clients choose the ids and a token covers one list.
         sqlx::query(
             r#"
             CREATE TABLE IF NOT EXISTS deleted_items (
@@ -554,9 +553,8 @@ impl Database {
         Ok(items)
     }
 
-    /// Apply a unified mutation with proper logging, cascade deletes, and tombstone checking
-    /// Applies `mutation` and appends it to the log; returns its per-list sequence number, or `None`
-    /// for an add of an item already deleted from the list, which leaves no trace.
+    /// Applies `mutation` and appends it to the log; returns its per-list sequence number, or `None` if it
+    /// was refused, unlogged, because its item was already deleted from the list.
     /// Updates only take effect when their `updated_at` is newer than the last write to the
     /// same item field, or to the list (last write wins, ties keep the row). This matches
     /// `Mutation::apply_to_items` / `apply_to_lists`, so a late-arriving stale update can never
@@ -624,6 +622,7 @@ impl Database {
         device_id: &str,
         sequence_number: i64,
     ) -> Result<Option<i64>> {
+        // Anyone could block changes to a list by adding or deleting an item with its id, so they skip both checks.
         let changes_a_list = matches!(
             mutation,
             Mutation::ListAdd(_)
@@ -647,8 +646,7 @@ impl Database {
             .log_unified_mutation_tx(tx, mutation, timestamp, device_id, sequence_number)
             .await?;
 
-        // `list_id` comes from the client, and is all that its token was checked against. List changes are
-        // exempt: anyone could block a list by adding an item with its id elsewhere.
+        // `list_id` comes from the client, and is all that its token was checked against.
         let item_is_in_another_list: bool =
             sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM items WHERE id = ? AND list_id != ?)")
                 .bind(mutation.target_id().to_string())
