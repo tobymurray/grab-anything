@@ -1,12 +1,12 @@
 //! Several devices and one server, moved along one [`Step`] at a time, and what must hold.
 
 use crate::{
-    device::{Device, Flight, Frame, Socket, Tab, claim},
+    device::{Device, Flight, Frame, Socket, Tab, claim, deleted_item},
     server::{DAY_MS, Server},
 };
-use shared::{Item, ItemField, List, ListField, Mutation, Snapshot, fractional};
+use shared::{Item, ItemField, List, ListField, Mutation, Snapshot, SyncResponse, fractional};
 use std::collections::{BTreeMap, BTreeSet};
-use sync_core::Scope;
+use sync_core::{Scope, SyncCore};
 use uuid::Uuid;
 
 /// The numbers pick one of what is there, counting round; a step with nothing to do does nothing.
@@ -17,8 +17,13 @@ pub enum Step {
         tab: u8,
         edit: Edit,
     },
-    /// The device opens a share link.
+    /// The device opens a share link, perhaps a second one to the same list.
     Join {
+        device: u8,
+        list: u8,
+    },
+    /// The server revokes the token a device uses for a list it has another one for.
+    Revoke {
         device: u8,
         list: u8,
     },
@@ -74,11 +79,13 @@ pub enum Step {
     },
 }
 
+/// EXCLUDED: moving a list. Nothing in the app does, and it would not work: a list has one time for
+/// its name and its position, so of a rename and a move made on two devices, or offline on one, the
+/// server drops the older while its author keeps it. Lists would need a time for each field.
 #[derive(Debug, Clone)]
 pub enum Edit {
     AddList,
     RenameList(u8),
-    MoveList(u8),
     DeleteList(u8),
     AddItem(u8),
     Set(u8, Field),
@@ -131,6 +138,7 @@ pub struct World {
     /// The changes users made, with the text of each unique.
     accepted: Vec<Mutation>,
     stamps: BTreeSet<(Uuid, i64)>,
+    revoked: BTreeSet<String>,
     made: u32,
     trace: Vec<String>,
 }
@@ -140,12 +148,13 @@ fn pick<T>(from: &[T], n: u8) -> Option<&T> {
 }
 
 impl World {
-    pub async fn new(devices: usize) -> Self {
+    pub async fn new(devices: u8) -> Self {
         let mut world = Self {
             server: Server::new(START).await,
             devices: (0..devices).map(|_| Device::new(START)).collect(),
             accepted: Vec::new(),
             stamps: BTreeSet::new(),
+            revoked: BTreeSet::new(),
             made: 0,
             trace: Vec::new(),
         };
@@ -191,6 +200,16 @@ impl World {
                 }
             }
             Step::Join { device, list } => self.join(device, list).await,
+            Step::Revoke { device, list } => {
+                let d = device as usize % self.devices.len();
+                let good = |t: &&String| !self.revoked.contains(*t);
+                let held = self.devices[d].tokens.values();
+                let spare: Vec<_> = held.filter(|t| t.iter().filter(good).count() > 1).collect();
+                if let Some(token) = pick(&spare, list).and_then(|t| t.last()).cloned() {
+                    self.server.revoke(&token).await;
+                    self.revoked.insert(token);
+                }
+            }
             Step::Offline(device) => {
                 let d = device as usize % self.devices.len();
                 self.devices[d].online = false;
@@ -242,7 +261,7 @@ impl World {
                 if let Some((d, t)) = self.locate(device, tab) {
                     for _ in 0..events {
                         self.event(d, t, what).await;
-                        self.check_cursors(d)?;
+                        self.check_tabs(d)?;
                     }
                 }
             }
@@ -283,7 +302,7 @@ impl World {
             }
         }
         for d in 0..self.devices.len() {
-            self.check_cursors(d)?;
+            self.check_tabs(d)?;
         }
         Ok(())
     }
@@ -331,14 +350,6 @@ impl World {
                 Mutation::ListSet {
                     id: list.id,
                     field: ListField::Name(format!("name {}", self.made)),
-                    updated_at: self.stamp(d, t, list.id),
-                }
-            }
-            Edit::MoveList(n) => {
-                let Some(list) = pick(&lists, n) else { return };
-                Mutation::ListSet {
-                    id: list.id,
-                    field: ListField::Position(start(lists.iter().map(|l| l.position.as_str()).min())),
                     updated_at: self.stamp(d, t, list.id),
                 }
             }
@@ -402,13 +413,17 @@ impl World {
         let lists = self.server.lists().await;
         let Some(list) = pick(&lists, list) else { return };
         let Some((d, t)) = self.locate(device, 0) else { return };
-        let device = &mut self.devices[d];
         // `import_token` waits until storage has been read.
-        if device.tokens.contains_key(&list.id) || !device.tabs[t].core.is_restored() || !device.online {
+        let device = &self.devices[d];
+        if device.tokens.get(&list.id).is_some_and(|t| t.len() > 1)
+            || !device.tabs[t].core.is_restored()
+            || !device.online
+        {
             return;
         }
         let token = self.server.share(list.id).await;
-        device.tokens.insert(list.id, token);
+        let device = &mut self.devices[d];
+        device.tokens.entry(list.id).or_default().push(token);
         device.reconnect_all();
         device.feed(t, |c| c.forget_cursor(list.id));
         device.start_round(t, Scope::AllKnownLists);
@@ -416,17 +431,20 @@ impl World {
 
     fn disconnect(&mut self, d: usize, t: usize, lost: u8) {
         let tab = &mut self.devices[d].tabs[t];
-        let Some(socket) = tab.socket.take() else { return };
+        if tab.socket.is_none() {
+            return;
+        }
         for _ in 0..lost {
             tab.outbox.pop_front();
         }
-        if let Some((seq, mutation)) = socket.unannounced {
-            self.server.announce(seq, mutation);
-        }
+        self.devices[d].close_socket(t);
     }
 
     /// Move what the server announced into the connection's messages.
     fn receive(&mut self, d: usize, t: usize) {
+        for (seq, mutation) in self.devices.iter_mut().flat_map(|d| d.unannounced.drain(..)) {
+            self.server.announce(seq, mutation);
+        }
         let Some(s) = &mut self.devices[d].tabs[t].socket else {
             return;
         };
@@ -448,7 +466,7 @@ impl World {
                 let Some(cursors) = device.tabs[t].loading.take() else {
                     return false;
                 };
-                let stored = device.disk.load(cursors);
+                let stored = device.load(&cursors);
                 self.trace.push(format!("    {who} loads {stored:?}"));
                 device.feed(t, |c| c.restore(stored));
                 device.start_round(t, Scope::AllKnownLists);
@@ -504,7 +522,10 @@ impl World {
                     self.trace.push(format!("    the server announces #{seq} {mutation:?}"));
                     self.server.announce(seq, mutation);
                 } else if let Some(mutation) = tab.outbox.pop_front() {
-                    let seq = self.server.apply(&mutation, s.tokens.get(&mutation.list_id())).await;
+                    let seq = self
+                        .server
+                        .apply(&mutation, s.tokens.get(&mutation.list_id()).map_or(&[], Vec::as_slice))
+                        .await;
                     self.trace
                         .push(format!("    the server reads {mutation:?} from {who}: {seq:?}"));
                     s.unannounced = seq.map(|seq| (seq, mutation));
@@ -522,7 +543,10 @@ impl World {
                 match frame {
                     Frame::AuthAck(lists) => s.subscribed = lists,
                     Frame::ResyncRequired => device.start_round(t, Scope::AllKnownLists),
-                    Frame::Mutated(seq, m) => device.feed(t, |c| c.announced(&m, seq)),
+                    Frame::Mutated(seq, m) => {
+                        tab.told_deleted.extend(deleted_item(&m));
+                        device.feed(t, |c| c.announced(&m, seq));
+                    }
                 }
             }
             Wait::Request => {
@@ -568,7 +592,7 @@ impl World {
             for what in EVERYTHING {
                 while self.event(d, t, what).await {
                     busy = true;
-                    self.check_cursors(d)?;
+                    self.check_tabs(d)?;
                     if what == Wait::Timer || !self.devices[d].online {
                         break;
                     }
@@ -603,7 +627,7 @@ impl World {
             // Open tabs do not see what a closed one left unsent; the next one to open sends it.
             let Some(d) = self.devices.iter_mut().find(|d| {
                 let unsent = |t: &Tab| t.core.queue().is_empty();
-                !d.disk.load(BTreeMap::new()).queue.is_empty() && d.tabs.iter().all(unsent)
+                !d.load(&BTreeMap::new()).queue.is_empty() && d.tabs.iter().all(unsent)
             }) else {
                 return Ok(());
             };
@@ -614,43 +638,57 @@ impl World {
     }
 
     /// Everything up to a list's cursor must already show, in memory and in storage: repeating it
-    /// changes nothing.
-    fn check_cursors(&self, d: usize) -> Result<(), String> {
+    /// changes nothing. And an item the server called deleted must not show, not even for a moment.
+    fn check_tabs(&self, d: usize) -> Result<(), String> {
         let device = &self.devices[d];
         for (t, tab) in device.tabs.iter().enumerate() {
-            let (lists, items) = (tab.core.lists(), tab.core.items());
+            let told = |i: &&Item| tab.told_deleted.contains(&(i.list_id, i.id));
+            if let Some(item) = tab.core.items().iter().find(told) {
+                return Err(format!("device {d} tab {t}: a deleted item is back: {item:?}"));
+            }
             for (id, cursor) in tab.core.cursors() {
-                self.check_seen(d, *id, *cursor, lists, items)
+                self.check_seen(d, *id, *cursor, &tab.core)
                     .map_err(|e| format!("device {d} tab {t}: {e}"))?;
             }
         }
-        // A tab that starts now replays the stored queue over the stored rows.
-        let mut fresh = sync_core::SyncCore::default();
-        let _ = fresh.restore(device.disk.load(device.disk.cursors.clone()));
+        let fresh = device.stored_state();
         for (id, cursor) in fresh.cursors() {
-            self.check_seen(d, *id, *cursor, fresh.lists(), fresh.items())
+            self.check_seen(d, *id, *cursor, &fresh)
                 .map_err(|e| format!("device {d} storage: {e}"))?;
         }
         Ok(())
     }
 
-    fn check_seen(&self, d: usize, id: Uuid, cursor: i64, lists: &[List], items: &[Item]) -> Result<(), String> {
+    fn check_seen(&self, d: usize, id: Uuid, cursor: i64, core: &SyncCore) -> Result<(), String> {
+        let (lists, items) = (core.lists(), core.items());
         let Some(history) = self.server.history.get(&id) else {
             return Ok(());
         };
+        // Rows can be newer than the cursor, so a deletion after it may show already.
         let deleted_here = &self.devices[d].deleted_here;
-        if deleted_here.contains(&id) {
+        let deleted: BTreeSet<Uuid> = history
+            .values()
+            .filter(|m| matches!(m, Mutation::ItemDelete { .. } | Mutation::ListDelete(_)))
+            .map(Mutation::target_id)
+            .chain(deleted_here.iter().copied())
+            .collect();
+        if deleted.contains(&id) {
             return Ok(());
         }
-        let seen: Vec<&Mutation> = history.range(..=cursor).map(|(_, m)| m).collect();
-        let deleted: BTreeSet<Uuid> = seen
-            .iter()
-            .filter(|m| matches!(m, Mutation::ItemDelete { .. }))
-            .map(|m| m.target_id())
-            .collect();
-        for m in seen {
-            let gone = deleted.contains(&m.target_id()) || deleted_here.contains(&m.target_id());
-            if gone && !matches!(m, Mutation::ItemDelete { .. }) {
+        for (seq, m) in history.range(..=cursor) {
+            if deleted.contains(&m.target_id()) && !matches!(m, Mutation::ItemDelete { .. }) {
+                continue;
+            }
+            // A change that arrived before its item's add did nothing then.
+            let added = history
+                .iter()
+                .find(|(_, a)| matches!(a, Mutation::ItemAdd(i) if i.id == m.target_id()));
+            if m.target_id() != id && added.is_none_or(|(at, _)| at > seq) {
+                continue;
+            }
+            // Sent again, an add of a deleted item is answered with the deletion.
+            let resent = |q: &Mutation| matches!(q, Mutation::ItemAdd(i) if i.id == m.target_id());
+            if deleted.contains(&m.target_id()) && core.queue().iter().any(resent) {
                 continue;
             }
             let (mut l, mut i) = (lists.to_vec(), items.to_vec());
@@ -667,20 +705,25 @@ impl World {
 
     async fn check_agreement(&self) -> Result<(), String> {
         for (d, device) in self.devices.iter().enumerate() {
-            let mut lists = BTreeMap::new();
+            let mut lists = Vec::new();
             let mut items: BTreeMap<Uuid, Vec<Item>> = BTreeMap::new();
             for id in device.tokens.keys() {
                 let Some((snapshot, _)) = self.server.snapshot(*id).await else {
                     return Err(format!("device {d} still has a token for the deleted list {id}"));
                 };
-                lists.insert(*id, comparable(snapshot.list));
-                items.insert(*id, snapshot.items);
+                lists.push(snapshot.list);
+                let mut in_order = snapshot.items;
+                in_order.sort_by_key(|i| (i.position.clone(), i.id));
+                items.insert(*id, in_order);
             }
+            lists.sort_by_key(|l| (l.position.clone(), l.id));
             for (t, tab) in device.tabs.iter().enumerate() {
                 let who = format!("device {d} tab {t}");
-                let ours: BTreeMap<Uuid, List> =
-                    tab.core.lists().iter().map(|l| (l.id, comparable(l.clone()))).collect();
-                same(&format!("{who} and the server: lists"), &ours, &lists)?;
+                same(
+                    &format!("{who} and the server: lists"),
+                    &tab.core.lists().to_vec(),
+                    &lists,
+                )?;
                 for (id, theirs) in &items {
                     let ours: Vec<Item> = tab.core.items().iter().filter(|i| i.list_id == *id).cloned().collect();
                     same(&format!("{who} and the server: items of {id}"), &ours, theirs)?;
@@ -692,10 +735,9 @@ impl World {
                 )?;
                 same(&format!("{who}: queue"), &tab.core.queue(), &&[][..])?;
 
-                let ours: BTreeMap<Uuid, List> = tab.core.lists().iter().map(|l| (l.id, l.clone())).collect();
-                same(&format!("{who} and storage: lists"), &ours, &device.disk.lists)?;
-                let ours: BTreeMap<Uuid, Item> = tab.core.items().iter().map(|i| (i.id, i.clone())).collect();
-                same(&format!("{who} and storage: items"), &ours, &device.disk.items)?;
+                let stored = device.stored_state();
+                same(&format!("{who} and storage: lists"), &tab.core.lists(), &stored.lists())?;
+                same(&format!("{who} and storage: items"), &tab.core.items(), &stored.items())?;
             }
             same(&format!("device {d}: stored queue"), &device.disk.queue, &vec![])?;
             same(&format!("device {d}: queue journal"), &device.disk.journal, &vec![])?;
@@ -703,8 +745,7 @@ impl World {
         Ok(())
     }
 
-    /// An edit may only lose to a later write of the same field or to a deletion. A list has one
-    /// time for all of its fields, so there a later write of either field counts.
+    /// An edit may only lose to a later write of the same field or to a deletion.
     async fn check_nothing_was_lost(&self) -> Result<(), String> {
         let deleted: BTreeSet<Uuid> = self
             .accepted
@@ -728,11 +769,11 @@ impl World {
                 }
             }
         }
-        self.check_values_were_written().await
+        self.check_names().await
     }
 
-    /// The winner of a field must be one of the edits made to it, not just any later time.
-    async fn check_values_were_written(&self) -> Result<(), String> {
+    /// A list shows the latest of the names its users gave it.
+    async fn check_names(&self) -> Result<(), String> {
         for list in self.server.lists().await {
             let names = self.accepted.iter().filter_map(|m| match m {
                 Mutation::ListAdd(l) if l.id == list.id => Some((l.updated_at, &l.name)),
@@ -743,13 +784,8 @@ impl World {
                 } if *id == list.id => Some((*updated_at, name)),
                 _ => None,
             });
-            // A move of the list can beat a later-made rename, but not one it had already seen.
-            let latest = names.clone().max().map(|(_, name)| name);
-            let moved = self
-                .accepted
-                .iter()
-                .any(|m| matches!(m, Mutation::ListSet { id, field: ListField::Position(_), .. } if *id == list.id));
-            if !moved && latest != Some(&list.name) {
+            let latest = names.max().map(|(_, name)| name);
+            if latest != Some(&list.name) {
                 return Err(format!("{} is named {:?}, not {latest:?}", list.id, list.name));
             }
         }
@@ -763,9 +799,16 @@ impl World {
                 let tab = &mut device.tabs[t];
                 let before = (tab.core.lists().to_vec(), tab.core.items().to_vec());
                 for id in device.tokens.keys() {
-                    for (seq, m) in &self.server.history[id] {
-                        let _ = tab.core.announced(m, *seq);
-                    }
+                    let history = &self.server.history[id];
+                    let (request, _) = tab.core.request(*id, false);
+                    let again = SyncResponse {
+                        mutations: history.values().cloned().collect(),
+                        cursor: *history.keys().last().unwrap(),
+                        snapshot: None,
+                        reset: false,
+                        protocol: shared::PROTOCOL_VERSION,
+                    };
+                    let _ = tab.core.answered(request, Ok(again), false);
                 }
                 let after = (tab.core.lists().to_vec(), tab.core.items().to_vec());
                 same(&format!("device {d} tab {t} before and after repeats"), &before, &after)?;
@@ -773,11 +816,6 @@ impl World {
         }
         Ok(())
     }
-}
-
-/// The server dates a list's creation itself, and nothing shows that date.
-fn comparable(list: List) -> List {
-    List { created_at: 0, ..list }
 }
 
 fn same<T: PartialEq + std::fmt::Debug>(what: &str, a: &T, b: &T) -> Result<(), String> {

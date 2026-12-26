@@ -1,0 +1,142 @@
+//! Cases the simulation found in the code it was written for, each cut down to what matters.
+
+use crate::{
+    run,
+    world::{Edit, Field, Step, Wait},
+};
+
+fn edit_in(tab: u8, device: u8, edit: Edit) -> Step {
+    Step::Edit { device, tab, edit }
+}
+
+fn edit(device: u8, edit: Edit) -> Step {
+    edit_in(0, device, edit)
+}
+
+fn let_happen(device: u8, tab: u8, what: Wait, events: u8) -> Step {
+    Step::Run {
+        device,
+        tab,
+        what,
+        events,
+    }
+}
+
+fn catch_up(device: u8, tab: u8) -> Step {
+    Step::CatchUp { device, tab }
+}
+
+/// Device 0 has made a list, and device 1 has joined it.
+pub fn shared_list() -> Vec<Step> {
+    vec![
+        edit(0, Edit::AddList),
+        catch_up(0, 0),
+        catch_up(1, 0),
+        Step::Join { device: 1, list: 0 },
+        catch_up(1, 0),
+    ]
+}
+
+#[track_caller]
+fn passes(steps: &[Step]) {
+    if let Err(e) = run(2, steps) {
+        panic!("{e}");
+    }
+}
+
+#[track_caller]
+fn passes_on_shared_list(steps: &[Step]) {
+    passes(&[&shared_list(), steps].concat());
+}
+
+#[test]
+fn a_tab_that_is_behind_does_not_leave_old_rows_under_a_new_cursor() {
+    passes_on_shared_list(&[
+        Step::OpenTab(0),
+        catch_up(0, 1),
+        edit_in(1, 0, Edit::AddItem(0)),
+        catch_up(0, 1),
+        catch_up(0, 0),
+        edit_in(1, 0, Edit::Set(0, Field::Title)),
+        catch_up(0, 1),
+        edit(0, Edit::Set(0, Field::Notes)),
+        let_happen(0, 0, Wait::Disk, 1),
+        edit_in(1, 0, Edit::AddItem(0)),
+        catch_up(0, 1),
+    ]);
+}
+
+#[test]
+fn a_reload_that_interrupts_saving_does_not_skip_changes() {
+    passes_on_shared_list(&[
+        edit(1, Edit::AddItem(0)),
+        catch_up(1, 0),
+        let_happen(0, 0, Wait::Frame, 1),
+        Step::Reload {
+            device: 0,
+            tab: 0,
+            saved: 0,
+        },
+    ]);
+}
+
+#[test]
+fn a_change_is_stored_before_it_leaves_the_stored_queue() {
+    passes(&[
+        edit(0, Edit::AddList),
+        edit(0, Edit::AddItem(0)),
+        Step::OpenTab(0),
+        catch_up(0, 1),
+        edit(0, Edit::DeleteItem(0)),
+    ]);
+}
+
+#[test]
+fn a_snapshot_removes_items_only_another_tab_had_stored() {
+    passes_on_shared_list(&[
+        edit(1, Edit::AddItem(0)),
+        edit(0, Edit::AddList),
+        Step::OpenTab(0),
+        let_happen(1, 0, Wait::ServerReads, 1),
+        Step::Compact { days: 31 },
+        edit(1, Edit::DeleteItem(0)),
+        catch_up(0, 1),
+        let_happen(1, 0, Wait::ServerReads, 2),
+        Step::CloseTab { device: 0, tab: 1 },
+    ]);
+}
+
+#[test]
+fn an_add_in_the_journal_outlasts_the_row_it_wrote() {
+    passes_on_shared_list(&[
+        Step::OpenTab(0),
+        catch_up(0, 1),
+        edit_in(1, 0, Edit::AddItem(0)),
+        let_happen(0, 1, Wait::ServerReads, 2),
+        catch_up(1, 0),
+        edit(1, Edit::DeleteItem(0)),
+        Step::CloseTab { device: 0, tab: 1 },
+    ]);
+}
+
+#[test]
+fn an_older_row_put_back_while_a_tab_starts_is_noticed() {
+    passes_on_shared_list(&[
+        Step::OpenTab(0),
+        catch_up(0, 1),
+        edit(0, Edit::RenameList(0)),
+        edit_in(1, 0, Edit::RenameList(0)),
+        catch_up(0, 1),
+        Step::Reload {
+            device: 0,
+            tab: 1,
+            saved: 0,
+        },
+        Step::Reload {
+            device: 0,
+            tab: 0,
+            saved: 1,
+        },
+        catch_up(0, 1),
+    ]);
+}

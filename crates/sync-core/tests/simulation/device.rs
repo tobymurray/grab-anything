@@ -1,9 +1,12 @@
 //! What `ItemStore` and the browser do around the core: storage, the WebSocket and HTTP.
 
+use crate::server::SyncError;
 use backend::state::AppliedMutation;
 use shared::{Item, List, Mutation, SyncResponse};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use sync_core::{Access, Cursors, Effects, QueueChange, Refusal, Request, Save, Scope, Stored, SyncCore};
+use sync_core::{
+    Access, Cursors, Effects, QueueChange, Refusal, Request, Save, Scope, Stored, SyncCore, lower_cursors,
+};
 use tokio::sync::broadcast::Receiver;
 use uuid::Uuid;
 
@@ -13,9 +16,12 @@ pub struct Device {
     pub disk: Disk,
     pub tabs: Vec<Tab>,
     /// Shared by the tabs at once; how they really pass tokens on is not simulated.
-    pub tokens: BTreeMap<Uuid, String>,
+    /// The last of a list's tokens is the one in use.
+    pub tokens: BTreeMap<Uuid, Vec<String>>,
     /// Items and lists deleted by this device's user.
     pub deleted_here: BTreeSet<Uuid>,
+    /// Applied by the server for a connection that closed since, but not announced yet.
+    pub unannounced: Vec<(i64, Mutation)>,
 }
 
 /// IndexedDB (`lists`, `items`, `queue`) and localStorage (`journal`, `cursors`).
@@ -46,11 +52,16 @@ pub struct Tab {
     /// Outlives a connection.
     pub outbox: VecDeque<Mutation>,
     pub round: Option<Round>,
+    /// Lists this tab dropped. In the app each tab also holds its own copy of the tokens, so another
+    /// tab dropping a list does not stop this one from hearing that it is gone.
+    pub forgotten: BTreeSet<Uuid>,
+    /// Items the server has told it are deleted, with their lists.
+    pub told_deleted: BTreeSet<(Uuid, Uuid)>,
 }
 
 pub struct Socket {
     /// Presented when connecting.
-    pub tokens: BTreeMap<Uuid, String>,
+    pub tokens: BTreeMap<Uuid, Vec<String>>,
     /// Set once the server has checked the tokens.
     pub feed: Option<Receiver<AppliedMutation>>,
     pub incoming: VecDeque<Frame>,
@@ -80,7 +91,7 @@ pub enum Flight {
     Sync {
         token: String,
         request: Request,
-        answer: Option<Result<SyncResponse, Refusal>>,
+        answer: Option<Result<SyncResponse, SyncError>>,
     },
 }
 
@@ -88,25 +99,26 @@ impl Disk {
     pub fn write(&mut self, write: Write) {
         match write {
             Write::Save(save) => {
+                if let Some(list_id) = save.whole_list {
+                    self.items.retain(|_, i| i.list_id != list_id);
+                }
                 self.lists.extend(save.lists.into_iter().map(|l| (l.id, l)));
                 self.items.extend(save.items.into_iter().map(|i| (i.id, i)));
                 for id in save.gone {
                     self.lists.remove(&id);
                     self.items.remove(&id);
                 }
+                // EXCLUDED: the rows are one IndexedDB transaction, but the cursors are in
+                // localStorage. A tab that is behind another and closes between the two leaves the
+                // cursor too high.
+                for change in save.cursors {
+                    change.apply_to(&mut self.cursors);
+                }
             }
-            Write::Queue(change) => self.queue = change.apply_to(std::mem::take(&mut self.queue)),
-        }
-    }
-
-    pub fn load(&self, cursors: Cursors) -> Stored {
-        let mut queue = self.queue.clone();
-        queue.extend(self.journal.iter().filter(|m| !self.queue.contains(m)).cloned());
-        Stored {
-            lists: self.lists.values().cloned().collect(),
-            items: self.items.values().cloned().collect(),
-            queue,
-            cursors,
+            Write::Queue(change) => {
+                self.queue = change.apply_to(std::mem::take(&mut self.queue));
+                self.journal = change.apply_to(std::mem::take(&mut self.journal));
+            }
         }
     }
 }
@@ -120,7 +132,27 @@ impl Device {
             tabs: Vec::new(),
             tokens: BTreeMap::new(),
             deleted_here: BTreeSet::new(),
+            unannounced: Vec::new(),
         }
+    }
+
+    pub fn load(&self, cursors: &Cursors) -> Stored {
+        let disk = &self.disk;
+        let mut queue = disk.queue.clone();
+        queue.extend(disk.journal.iter().filter(|m| !disk.queue.contains(m)).cloned());
+        Stored {
+            lists: disk.lists.values().cloned().collect(),
+            items: disk.items.values().cloned().collect(),
+            queue,
+            cursors: lower_cursors(cursors, &disk.cursors),
+        }
+    }
+
+    /// The state a tab would start with now.
+    pub fn stored_state(&self) -> SyncCore {
+        let mut core = SyncCore::default();
+        let _ = core.restore(self.load(&self.disk.cursors));
+        core
     }
 
     pub fn open_tab(&mut self) -> Tab {
@@ -133,21 +165,19 @@ impl Device {
     /// Same as `ItemStore::perform`.
     pub fn perform(&mut self, tab: usize, effects: Effects) {
         let t = &mut self.tabs[tab];
-        if !effects.queue.is_empty() {
-            self.disk.journal = effects.queue.apply_to(std::mem::take(&mut self.disk.journal));
-            t.writes.push_back(Write::Queue(effects.queue));
-        }
         if !effects.save.is_empty() {
             t.writes.push_back(Write::Save(effects.save));
         }
-        if effects.cursors_changed {
-            self.disk.cursors = t.core.cursors().clone();
+        if !effects.queue.is_empty() {
+            self.disk.journal = effects.queue.add_to(std::mem::take(&mut self.disk.journal));
+            t.writes.push_back(Write::Queue(effects.queue));
         }
         if let Some(mutation) = effects.send
             && t.is_subscribed(mutation.list_id())
         {
             t.outbox.push_back(mutation);
         }
+        t.forgotten.extend(effects.forgotten);
         if let Some(list_id) = effects.forgotten
             && self.tokens.remove(&list_id).is_some()
         {
@@ -163,11 +193,22 @@ impl Device {
         self.perform(tab, effects);
     }
 
+    fn best_token(&self, list_id: Uuid) -> Option<String> {
+        self.tokens.get(&list_id)?.last().cloned()
+    }
+
     /// Like `ItemStore`, start over when the set of tokens changes.
     pub fn reconnect_all(&mut self) {
-        for t in &mut self.tabs {
-            t.socket = None;
+        for t in 0..self.tabs.len() {
+            self.close_socket(t);
         }
+    }
+
+    /// EXCLUDED: when a connection closes, the handler can be stopped between applying a change and
+    /// announcing it. Others then miss the change until the next one. That is for the server to fix.
+    pub fn close_socket(&mut self, tab: usize) {
+        let socket = self.tabs[tab].socket.take();
+        self.unannounced.extend(socket.and_then(|s| s.unannounced));
     }
 
     /// Same as `ItemStore::run_sync` and `sync_round`, one request at a time.
@@ -196,10 +237,11 @@ impl Device {
                 t.core.end_round();
                 return;
             };
-            if let Some(token) = self.tokens.get(&list_id).cloned() {
+            if let Some(token) = self.best_token(list_id) {
                 return self.sync_list(tab, list_id, token);
             }
-            if let Some(list) = t.core.list_to_register(list_id) {
+            let t = &mut self.tabs[tab];
+            if let (Some(round), Some(list)) = (&mut t.round, t.core.list_to_register(list_id)) {
                 round.flight = Some(Flight::Register { list, answer: None });
                 return;
             }
@@ -227,7 +269,7 @@ impl Device {
             Flight::Register { list, answer } => match answer.filter(|_| !lose) {
                 Some(Ok(())) => {
                     let token = claim(list.id);
-                    self.tokens.insert(list.id, token.clone());
+                    self.tokens.insert(list.id, vec![token.clone()]);
                     self.reconnect_all();
                     return self.sync_list(tab, list.id, token);
                 }
@@ -235,12 +277,35 @@ impl Device {
                 _ => {}
             },
             Flight::Sync { token, request, answer } => {
-                let answer = answer.filter(|_| !lose).unwrap_or(Err(Refusal::Retry));
-                if self.tokens.get(&request.list_id) == Some(&token) {
-                    self.feed(tab, |c| c.answered(request, answer, false));
-                } else {
+                let lost = Err(SyncError::Refused(Refusal::Retry));
+                let answer = answer.filter(|_| !lose).unwrap_or(lost);
+                let list_id = request.list_id;
+                let held = self.best_token(list_id);
+                let dropped_elsewhere = held.is_none() && !self.tabs[tab].forgotten.contains(&list_id);
+                if held.as_ref() != Some(&token) && !dropped_elsewhere {
                     self.tabs[tab].core.owe_full_round();
+                    return self.next_request(tab);
                 }
+                let answer = match answer {
+                    Ok(response) => {
+                        let told = &mut self.tabs[tab].told_deleted;
+                        if response.reset {
+                            told.retain(|(list, _)| *list != list_id);
+                        }
+                        told.extend(response.mutations.iter().filter_map(deleted_item));
+                        Ok(response)
+                    }
+                    Err(SyncError::Refused(refusal)) => Err(refusal),
+                    Err(SyncError::TokenRevoked) if dropped_elsewhere => Err(Refusal::Final),
+                    Err(SyncError::TokenRevoked) => {
+                        self.tokens.entry(list_id).or_default().retain(|t| *t != token);
+                        if let Some(round) = &mut self.tabs[tab].round {
+                            round.targets.push_front(list_id);
+                        }
+                        return self.next_request(tab);
+                    }
+                };
+                self.feed(tab, |c| c.answered(request, answer, false));
             }
         }
         self.next_request(tab);
@@ -250,6 +315,10 @@ impl Device {
 /// The first token of a list made here. The real one is random, and stored before it is used.
 pub fn claim(list_id: Uuid) -> String {
     format!("claim-{}", list_id.simple())
+}
+
+pub fn deleted_item(mutation: &Mutation) -> Option<(Uuid, Uuid)> {
+    matches!(mutation, Mutation::ItemDelete { .. }).then(|| (mutation.list_id(), mutation.target_id()))
 }
 
 impl Tab {

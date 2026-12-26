@@ -122,18 +122,29 @@ impl DbService {
                             save.items.len(),
                             save.gone.len()
                         );
-                        let _ = db
+                        let cursors = save.cursors.clone();
+                        let saved = db
                             .transaction(&["lists", "store"])
                             .rw()
-                            .run(|tx| async move {
+                            .run(move |tx| async move {
                                 let (lists, items) = (tx.object_store("lists")?, tx.object_store("store")?);
-                                for list in &save.lists {
-                                    let row = serde_wasm_bindgen::to_value(list).expect("List serialization failed");
-                                    lists.put(&row).await?;
+                                if let Some(list_id) = save.whole_list {
+                                    for row in items.get_all(None).await? {
+                                        let Ok(item) = serde_wasm_bindgen::from_value::<Item>(row) else {
+                                            continue;
+                                        };
+                                        if item.list_id == list_id {
+                                            items.delete(&JsValue::from_str(&item.id.to_string())).await?;
+                                        }
+                                    }
                                 }
                                 for item in &save.items {
                                     let row = serde_wasm_bindgen::to_value(item).expect("Item serialization failed");
                                     items.put(&row).await?;
+                                }
+                                for list in &save.lists {
+                                    let row = serde_wasm_bindgen::to_value(list).expect("List serialization failed");
+                                    lists.put(&row).await?;
                                 }
                                 for id in &save.gone {
                                     let key = JsValue::from_str(&id.to_string());
@@ -143,6 +154,9 @@ impl DbService {
                                 Ok::<(), DbError<()>>(())
                             })
                             .await;
+                        if saved.is_ok() {
+                            crate::store::cursors_change(&cursors);
+                        }
                     }
                     DbRequest::LoadAll(resp_tx) => {
                         let _ = db
@@ -183,6 +197,7 @@ impl DbService {
                             change.removed.len(),
                             change.added.len()
                         );
+                        let stored_change = change.clone();
                         let _ = db
                             .transaction(&["pending_mutations"])
                             .rw()
@@ -202,6 +217,7 @@ impl DbService {
                                 Ok::<(), DbError<()>>(())
                             })
                             .await;
+                        crate::store::journal_change(&stored_change);
                     }
                     DbRequest::LoadPendingMutations(resp_tx) => {
                         let _ = db

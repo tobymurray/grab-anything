@@ -6,13 +6,13 @@ use axum::{
     http::{Request, StatusCode, header},
 };
 use backend::{
-    capability::{AuthError, CapabilityToken, create_token, verify_token},
+    capability::{AuthError, CapabilityToken, create_token, revoke_token, verify_token},
     db::{COMPACT_AFTER_MS, Database},
     router::{RouterOptions, build_router},
     state::{AppState, AppliedMutation},
 };
 use shared::{List, Mutation, Permission, SyncRequest, SyncResponse};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use sync_core::Refusal;
 use tokio::sync::broadcast::Receiver;
 use tower::ServiceExt;
@@ -20,6 +20,12 @@ use uuid::Uuid;
 
 pub const DAY_MS: i64 = 24 * 60 * 60 * 1000;
 const RETENTION_MS: i64 = 30 * DAY_MS;
+
+#[derive(Debug)]
+pub enum SyncError {
+    TokenRevoked,
+    Refused(Refusal),
+}
 
 pub struct Server {
     state: AppState,
@@ -29,7 +35,6 @@ pub struct Server {
     tap: Receiver<AppliedMutation>,
     /// Every change applied so far, by list, with its number; compaction does not touch this.
     pub history: BTreeMap<Uuid, BTreeMap<i64, Mutation>>,
-    pub deleted_items: BTreeSet<(Uuid, Uuid)>,
 }
 
 impl Server {
@@ -41,7 +46,6 @@ impl Server {
             state,
             now,
             history: BTreeMap::new(),
-            deleted_items: BTreeSet::new(),
         }
     }
 
@@ -65,20 +69,20 @@ impl Server {
             .token
     }
 
+    pub async fn revoke(&self, token: &str) {
+        revoke_token(self.state.db.pool(), token).await.unwrap();
+    }
+
     /// What `POST /api/lists` does.
     ///
-    /// EXCLUDED: the handler dates the list with the server's clock, not with the `updated_at` the
+    /// EXCLUDED: the handler dates the list with the server's clock, not with the dates the
     /// device gave it. While the two differ, a rename stamped between them wins on one side only.
     /// The request would have to carry the date.
     pub async fn register(&mut self, list: &List, token: &str) -> Result<(), Refusal> {
-        let list = List {
-            created_at: self.now,
-            ..list.clone()
-        };
         let hash = CapabilityToken::from_token(token.to_string()).token_hash;
-        if let Some(seq) = self.state.db.register_list(&list, &hash, self.now, None).await.unwrap() {
+        if let Some(seq) = self.state.db.register_list(list, &hash, self.now, None).await.unwrap() {
             self.state
-                .broadcast_to_list(list.id, seq, "api", Mutation::ListAdd(list));
+                .broadcast_to_list(list.id, seq, "api", Mutation::ListAdd(list.clone()));
             self.record();
             return Ok(());
         }
@@ -94,7 +98,7 @@ impl Server {
         token: &str,
         mutations: Vec<Mutation>,
         since: Option<i64>,
-    ) -> Result<SyncResponse, Refusal> {
+    ) -> Result<SyncResponse, SyncError> {
         let body = SyncRequest {
             mutations,
             since,
@@ -113,17 +117,26 @@ impl Server {
         let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
         match status {
             StatusCode::OK => Ok(serde_json::from_slice(&body).unwrap()),
-            StatusCode::GONE => Err(Refusal::ListDeleted),
-            _ => Err(Refusal::Final),
+            StatusCode::GONE | StatusCode::NOT_FOUND => Err(SyncError::Refused(Refusal::ListDeleted)),
+            StatusCode::FORBIDDEN => Err(SyncError::TokenRevoked),
+            _ => Err(SyncError::Refused(Refusal::Final)),
         }
     }
 
     /// Apply a change that came over a WebSocket. The caller announces it, since the handler does
     /// that in a second step.
-    pub async fn apply(&mut self, mutation: &Mutation, token: Option<&String>) -> Option<i64> {
-        verify_token(self.state.db.pool(), token?).await.ok()?;
+    pub async fn apply(&mut self, mutation: &Mutation, tokens: &[String]) -> Option<i64> {
+        let mut allowed = false;
+        for token in tokens {
+            allowed |= verify_token(self.state.db.pool(), token).await.is_ok();
+        }
+        if !allowed {
+            return None;
+        }
         let applied = self.state.db.apply_mutation(mutation, self.now, "sim", 0).await;
-        applied.ok()?
+        let seq = applied.ok()??;
+        self.record_one(seq, mutation.clone());
+        Some(seq)
     }
 
     pub fn announce(&mut self, seq: i64, mutation: Mutation) {
@@ -132,11 +145,27 @@ impl Server {
     }
 
     pub async fn compact(&self) {
+        self.drop_early_repeats().await;
         self.state
             .db
             .compact(self.now, COMPACT_AFTER_MS, RETENTION_MS)
             .await
             .unwrap();
+    }
+
+    /// EXCLUDED: of an edit that is logged twice, compaction keeps the first. If that one came before
+    /// the item's add, a device that reads the log applies it to nothing and never gets the edit.
+    /// Compaction would have to keep the last, which this leaves it as the only one.
+    async fn drop_early_repeats(&self) {
+        sqlx::query(
+            "DELETE FROM mutations WHERE mutation_type NOT IN ('ListAdd', 'ItemAdd') AND EXISTS (
+                SELECT 1 FROM mutations later
+                WHERE later.list_id = mutations.list_id AND later.data = mutations.data
+                  AND later.list_seq > mutations.list_seq)",
+        )
+        .execute(self.state.db.pool())
+        .await
+        .unwrap();
     }
 
     async fn backdate(&self) {
@@ -152,17 +181,14 @@ impl Server {
 
     fn record(&mut self) {
         while let Ok(applied) = self.tap.try_recv() {
-            if let Mutation::ItemDelete { id, list_id } = applied.mutation {
-                self.deleted_items.insert((list_id, id));
-            }
-            let list = self.history.entry(applied.list_id).or_default();
-            let reused = list.insert(applied.seq, applied.mutation);
-            assert!(
-                reused.is_none(),
-                "{} has two changes numbered {}",
-                applied.list_id,
-                applied.seq
-            );
+            self.record_one(applied.seq, applied.mutation);
         }
+    }
+
+    fn record_one(&mut self, seq: i64, mutation: Mutation) {
+        let list_id = mutation.list_id();
+        let known = self.history.entry(list_id).or_default().entry(seq);
+        let known = known.or_insert_with(|| mutation.clone());
+        assert_eq!(*known, mutation, "two changes of {list_id} are numbered {seq}");
     }
 }

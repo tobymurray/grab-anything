@@ -10,7 +10,7 @@ use crate::{
 use leptos::prelude::*;
 use shared::{Item, ItemField, List, ListField, Mutation, Permission};
 use std::collections::{HashMap, VecDeque};
-use sync_core::{Access, Cursors, Effects, Refusal, Scope, Stored, SyncCore};
+use sync_core::{Access, CursorChange, Cursors, Effects, QueueChange, Refusal, Scope, Stored, SyncCore, lower_cursors};
 use uuid::Uuid;
 use wasm_bindgen::JsCast;
 
@@ -169,17 +169,16 @@ impl ItemStore {
             self.items.set(self.core.with_value(|c| c.items().to_vec()));
         }
         self.db.with_value(|db| {
-            if !effects.queue.is_empty() {
-                journal_write(&effects.queue.apply_to(journal_read()));
-                db.change_queue(effects.queue);
-            }
+            // In this order: a change leaves the stored queue only once its outcome is stored.
             if !effects.save.is_empty() {
                 db.save(effects.save);
             }
+            if !effects.queue.is_empty() {
+                // What is removed stays in the journal too until then.
+                journal_write(&effects.queue.add_to(journal_read()));
+                db.change_queue(effects.queue);
+            }
         });
-        if effects.cursors_changed {
-            self.core.with_value(|c| cursors_write(c.cursors()));
-        }
         if let Some(list_id) = effects.forgotten {
             self.drop_access(list_id);
         }
@@ -248,8 +247,7 @@ impl ItemStore {
         let store = *self;
         let db = self.db.with_value(|db| db.clone());
         let db_for_items = db.clone();
-        // Before the rows: another tab may be saving, and a cursor must not be ahead of them.
-        let cursors = cursors_read();
+        let cursors_before = cursors_read();
         db.load_lists(move |lists| {
             let db_for_queue = db_for_items.clone();
             db_for_items.load_all(move |items| {
@@ -270,7 +268,7 @@ impl ItemStore {
                             lists,
                             items,
                             queue,
-                            cursors,
+                            cursors: lower_cursors(&cursors_before, &cursors_read()),
                         })
                     });
                     store.pick_current_list();
@@ -1145,9 +1143,13 @@ fn cursors_read() -> Cursors {
         .unwrap_or_default()
 }
 
-fn cursors_write(cursors: &Cursors) {
+pub(crate) fn cursors_change(changes: &[CursorChange]) {
+    let mut cursors = cursors_read();
+    for change in changes {
+        change.apply_to(&mut cursors);
+    }
     if let Some(storage) = local_storage()
-        && let Ok(json) = serde_json::to_string(cursors)
+        && let Ok(json) = serde_json::to_string(&cursors)
     {
         let _ = storage.set_item(CURSORS_KEY, &json);
     }
@@ -1212,6 +1214,10 @@ fn journal_write(queue: &[Mutation]) {
     {
         let _ = storage.set_item(PENDING_JOURNAL_KEY, &json);
     }
+}
+
+pub(crate) fn journal_change(change: &QueueChange) {
+    journal_write(&change.apply_to(journal_read()));
 }
 
 fn journal_read() -> Vec<Mutation> {

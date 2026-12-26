@@ -1,3 +1,4 @@
+use crate::Cursors;
 use shared::{Item, List, Mutation};
 use uuid::Uuid;
 
@@ -9,7 +10,6 @@ pub struct Effects {
     pub items_changed: bool,
     pub save: Save,
     pub queue: QueueChange,
-    pub cursors_changed: bool,
     /// Send this over the WebSocket if it covers the list; it is queued either way.
     pub send: Option<Mutation>,
     /// Changes were missed: start a round over every list.
@@ -20,18 +20,23 @@ pub struct Effects {
     pub forgotten: Option<Uuid>,
 }
 
-/// Rows to write to storage and ids to delete from it.
+/// Rows to write to storage and ids to delete from it, and then the cursors to store.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Save {
     pub lists: Vec<List>,
     pub items: Vec<Item>,
     /// Lists or items.
     pub gone: Vec<Uuid>,
+    /// `items` holds every item of this list: delete the others, which another tab may have saved
+    /// without this one knowing.
+    pub whole_list: Option<Uuid>,
+    /// One for each list with rows here. Store these only once the rows are safe.
+    pub cursors: Vec<CursorChange>,
 }
 
 impl Save {
     pub fn is_empty(&self) -> bool {
-        self.lists.is_empty() && self.items.is_empty() && self.gone.is_empty()
+        *self == Self::default()
     }
 }
 
@@ -59,8 +64,40 @@ impl QueueChange {
     }
 
     pub fn apply_to(&self, mut stored: Vec<Mutation>) -> Vec<Mutation> {
-        stored.retain(|m| !self.removed.contains(m) && !self.added.contains(m));
+        stored.retain(|m| !self.removed.contains(m));
+        self.add_to(stored)
+    }
+
+    pub fn add_to(&self, mut stored: Vec<Mutation>) -> Vec<Mutation> {
+        stored.retain(|m| !self.added.contains(m));
         stored.extend_from_slice(&self.added);
         stored
+    }
+}
+
+/// What a tab knew of a list before and after the rows it saves; `None` calls for a snapshot.
+///
+/// Tabs share the stored rows, and one that is behind can put back an older row. So a stored
+/// cursor only goes up if no other tab moved it, and otherwise ends at the lower of the two: one
+/// that is too low costs a replay on the next start, one that is too high hides changes for good.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CursorChange {
+    pub list_id: Uuid,
+    pub before: Option<i64>,
+    pub after: Option<i64>,
+}
+
+impl CursorChange {
+    pub fn apply_to(&self, stored: &mut Cursors) {
+        let current = stored.get(&self.list_id).copied();
+        let cursor = if current == self.before {
+            self.after
+        } else {
+            current.min(self.after)
+        };
+        match cursor {
+            Some(cursor) => stored.insert(self.list_id, cursor),
+            None => stored.remove(&self.list_id),
+        };
     }
 }

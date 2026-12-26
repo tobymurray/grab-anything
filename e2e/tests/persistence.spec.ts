@@ -129,6 +129,7 @@ test("closing the page while a list is being stored does not hide its items afte
     const put = IDBObjectStore.prototype.put;
     IDBObjectStore.prototype.put = function (...args: Parameters<typeof put>) {
       closed ||= this.name === "store";
+      if (closed) document.documentElement.dataset.closed = "";
       if (closed) throw new DOMException("closed", "AbortError");
       return put.apply(this, args);
     };
@@ -137,8 +138,7 @@ test("closing the page while a list is being stored does not hide its items afte
   await page.locator("button.join-accept").click();
   const titles = page.locator("li.item .summary-text");
   await expect(titles).toHaveText(["Milk"], { timeout: 15_000 });
-  const cursor = () => page.evaluate((id) => JSON.parse(localStorage.getItem("sync_cursors:v2") ?? "{}")[id], listId);
-  await expect.poll(cursor).toBeGreaterThan(0);
+  await expect(page.locator("html[data-closed]")).toBeAttached();
 
   await page.evaluate(() => sessionStorage.setItem("reopened", "1"));
   await page.goto(`/list/${listId}`);

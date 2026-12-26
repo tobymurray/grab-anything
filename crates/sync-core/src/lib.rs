@@ -3,7 +3,7 @@
 
 mod effects;
 
-pub use effects::{Effects, QueueChange, Save};
+pub use effects::{CursorChange, Effects, QueueChange, Save};
 
 use shared::{Item, List, Mutation, Snapshot, SyncResponse};
 use std::collections::{BTreeMap, BTreeSet};
@@ -19,7 +19,17 @@ pub struct Stored {
     pub lists: Vec<List>,
     pub items: Vec<Item>,
     pub queue: Vec<Mutation>,
+    /// See [`lower_cursors`].
     pub cursors: Cursors,
+}
+
+/// The cursors that hold for rows read in between: another tab may be saving meanwhile, which can
+/// put back an older row as well as a newer one.
+pub fn lower_cursors(before_rows: &Cursors, after_rows: &Cursors) -> Cursors {
+    let both = before_rows
+        .iter()
+        .filter_map(|(id, a)| Some((*id, *a.min(after_rows.get(id)?))));
+    both.collect()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -60,6 +70,9 @@ pub enum Refusal {
     Final,
 }
 
+/// The entities an event may have changed, each with its list.
+type Touched = BTreeSet<(Uuid, Uuid)>;
+
 #[derive(Debug, Default)]
 pub struct SyncCore {
     lists: Vec<List>,
@@ -69,10 +82,12 @@ pub struct SyncCore {
     /// The part of the stored queue that this tab knows about.
     stored_queue: Vec<Mutation>,
     cursors: Cursors,
-    /// Items the server has said are deleted, as list and item, since a message it sent before a
+    /// Items the server has said are deleted, each with its list, since a message it sent before a
     /// deletion can arrive after it and still carry the item. Our own unsent deletions are not
     /// included: the server may refuse them.
     deleted: BTreeSet<(Uuid, Uuid)>,
+    /// The cursors this tab last read from storage or had it save.
+    stored_cursors: Cursors,
     /// Highest `updated_at` this tab has stamped, so stamps never go backwards.
     last_stamp: i64,
     restored: bool,
@@ -105,6 +120,7 @@ impl SyncCore {
 
     /// Take in what storage held. Changes made before it was read are kept.
     pub fn restore(&mut self, stored: Stored) -> Effects {
+        self.stored_cursors = stored.cursors.clone();
         self.cursors = stored.cursors;
         // The cursor of a list that is no longer stored would hide the list's items.
         self.cursors.retain(|id, _| stored.lists.iter().any(|l| l.id == *id));
@@ -114,7 +130,7 @@ impl SyncCore {
         Mutation::sort_by_dependency(&mut self.queue);
         self.stored_queue = self.queue.clone();
         self.restored = true;
-        let mut touched = BTreeSet::new();
+        let mut touched = Touched::new();
         for m in self.queue.clone() {
             self.apply(&m, &mut touched);
         }
@@ -140,7 +156,7 @@ impl SyncCore {
         if mutation.validate().is_err() {
             return Effects::default();
         }
-        let mut touched = BTreeSet::new();
+        let mut touched = Touched::new();
         self.apply(&mutation, &mut touched);
         self.queue.retain(|m| !m.equals_for_dedup(&mutation));
         self.queue.push(mutation.clone());
@@ -158,47 +174,39 @@ impl SyncCore {
 
     /// Drop this device's copy of a list, with everything known about it.
     pub fn forget_list(&mut self, list_id: Uuid) -> Effects {
-        let mut touched = BTreeSet::new();
+        let mut touched = Touched::new();
         self.apply(&Mutation::ListDelete(list_id), &mut touched);
         self.queue.retain(|m| m.list_id() != list_id);
-        let cursors_changed = self.cursors.remove(&list_id).is_some();
+        self.cursors.remove(&list_id);
         Effects {
             forgotten: Some(list_id),
-            cursors_changed,
             ..self.effects(touched)
         }
     }
 
     /// Make the list's next sync start from a snapshot.
     pub fn forget_cursor(&mut self, list_id: Uuid) -> Effects {
-        Effects {
-            cursors_changed: self.cursors.remove(&list_id).is_some(),
-            ..Effects::default()
-        }
+        self.cursors.remove(&list_id);
+        self.effects(Touched::new())
     }
 
     /// Queue changes again that the server had refused.
     pub fn requeue(&mut self, mutations: impl IntoIterator<Item = Mutation>) -> Effects {
         self.queue.extend(mutations);
-        self.effects(BTreeSet::new())
+        self.effects(Touched::new())
     }
 
     /// A change the server announced over the WebSocket, as number `seq` of its list.
     pub fn announced(&mut self, mutation: &Mutation, seq: i64) -> Effects {
         let list_id = mutation.list_id();
         let cursor = self.cursors.get(&list_id).copied();
-        let next = cursor.is_some_and(|c| seq == c + 1);
-        if next {
+        if cursor.is_some_and(|c| seq == c + 1) {
             self.cursors.insert(list_id, seq);
         }
         self.queue.retain(|m| !mutation.settles(m));
-        let mut touched = BTreeSet::new();
-        // A snapshot leaves out items deleted before it, so an add from before it could bring one back.
-        if cursor.is_none_or(|c| seq > c) {
-            self.apply_from_server(mutation, &mut touched);
-        }
+        let mut touched = Touched::new();
+        self.apply_from_server(mutation, &mut touched);
         Effects {
-            cursors_changed: next,
             catch_up: cursor.is_some_and(|c| seq > c + 1),
             ..self.effects(touched)
         }
@@ -252,11 +260,8 @@ impl SyncCore {
         Mutation::sort_by_dependency(&mut mutations);
         let mut effects = Effects::default();
         if read_only && !mutations.is_empty() {
-            let cursors_changed = self.cursors.remove(&list_id).is_some();
-            effects = Effects {
-                cursors_changed,
-                ..self.fail(std::mem::take(&mut mutations))
-            };
+            self.cursors.remove(&list_id);
+            effects = self.fail(std::mem::take(&mut mutations));
         }
         let since = self.cursors.get(&list_id).copied();
         let request = Request {
@@ -274,9 +279,10 @@ impl SyncCore {
         match answer {
             Ok(response) => {
                 self.queue.retain(|m| !mutations.contains(m));
-                let mut touched = BTreeSet::new();
+                let mut touched = Touched::new();
+                let whole_list = response.snapshot.is_some().then_some(list_id);
                 if response.reset {
-                    // The server may have been restored from a backup that still has them.
+                    // The server may have been restored from a backup: one that still has the items.
                     self.deleted.retain(|(list, _)| *list != list_id);
                 }
                 if let Some(snapshot) = response.snapshot {
@@ -286,10 +292,9 @@ impl SyncCore {
                     self.apply_from_server(m, &mut touched);
                 }
                 self.cursors.insert(list_id, response.cursor);
-                Effects {
-                    cursors_changed: true,
-                    ..self.effects(touched)
-                }
+                let mut effects = self.effects(touched);
+                effects.save.whole_list = whole_list;
+                effects
             }
             Err(Refusal::Retry) => {
                 self.full_round_owed = true;
@@ -299,11 +304,8 @@ impl SyncCore {
             Err(Refusal::ListDeleted) => self.forget_list(list_id),
             Err(Refusal::ReadOnly) => {
                 self.full_round_owed |= !mutations.is_empty();
-                let cursors_changed = self.cursors.remove(&list_id).is_some();
-                Effects {
-                    cursors_changed,
-                    ..self.fail(mutations)
-                }
+                self.cursors.remove(&list_id);
+                self.fail(mutations)
             }
             Err(Refusal::Final) => self.fail(mutations),
         }
@@ -314,11 +316,11 @@ impl SyncCore {
         self.queue.retain(|m| !mutations.contains(m));
         Effects {
             failed: mutations,
-            ..self.effects(BTreeSet::new())
+            ..self.effects(Touched::new())
         }
     }
 
-    fn apply_from_server(&mut self, mutation: &Mutation, touched: &mut BTreeSet<Uuid>) {
+    fn apply_from_server(&mut self, mutation: &Mutation, touched: &mut Touched) {
         let target = (mutation.list_id(), mutation.target_id());
         match mutation {
             Mutation::ItemDelete { .. } => {
@@ -332,24 +334,24 @@ impl SyncCore {
 
     /// The one way a change reaches the lists and items, wherever it came from. A deleted list
     /// takes its items along.
-    fn apply(&mut self, mutation: &Mutation, touched: &mut BTreeSet<Uuid>) {
+    fn apply(&mut self, mutation: &Mutation, touched: &mut Touched) {
         mutation.apply_to_lists(&mut self.lists);
         mutation.apply_to_items(&mut self.items);
-        touched.insert(mutation.target_id());
+        touched.insert((mutation.list_id(), mutation.target_id()));
         if let Mutation::ListDelete(list_id) = mutation {
-            touched.extend(self.items.iter().filter(|i| i.list_id == *list_id).map(|i| i.id));
+            touched.extend(self.items_of(*list_id));
             self.items.retain(|i| i.list_id != *list_id);
         }
     }
 
     /// Merge the server's current state of one list, and drop local items of that list the server
     /// no longer has unless a queued change still refers to them.
-    fn apply_snapshot(&mut self, mut snapshot: Snapshot, read_only: bool, touched: &mut BTreeSet<Uuid>) {
+    fn apply_snapshot(&mut self, mut snapshot: Snapshot, read_only: bool, touched: &mut Touched) {
         let list_id = snapshot.list.id;
         snapshot.items.retain(|i| !self.deleted.contains(&(list_id, i.id)));
-        touched.insert(list_id);
-        touched.extend(self.items.iter().filter(|i| i.list_id == list_id).map(|i| i.id));
-        touched.extend(snapshot.items.iter().map(|i| i.id));
+        touched.insert((list_id, list_id));
+        touched.extend(self.items_of(list_id));
+        touched.extend(snapshot.items.iter().map(|i| (list_id, i.id)));
         if read_only {
             self.lists.retain(|l| l.id != list_id);
         }
@@ -362,11 +364,17 @@ impl SyncCore {
         self.items = shared::merge_items_lww(std::mem::take(&mut self.items), snapshot.items);
     }
 
+    fn items_of(&self, list_id: Uuid) -> impl Iterator<Item = (Uuid, Uuid)> {
+        let items = self.items.iter().filter(move |i| i.list_id == list_id);
+        items.map(move |i| (list_id, i.id))
+    }
+
     /// What storage and the UI need to follow, read off the resulting state: a change that lost
     /// against a newer one must not be stored either.
-    fn effects(&mut self, touched: BTreeSet<Uuid>) -> Effects {
+    fn effects(&mut self, touched: Touched) -> Effects {
         let mut effects = Effects::default();
-        for id in touched {
+        let mut lists: BTreeSet<Uuid> = touched.iter().map(|(list_id, _)| *list_id).collect();
+        for (_, id) in touched {
             let list = self.lists.iter().find(|l| l.id == id);
             let item = self.items.iter().find(|i| i.id == id);
             effects.save.lists.extend(list.cloned());
@@ -377,6 +385,18 @@ impl SyncCore {
         }
         effects.lists_changed = !effects.save.lists.is_empty() || !effects.save.gone.is_empty();
         effects.items_changed = !effects.save.items.is_empty() || !effects.save.gone.is_empty();
+        let cursor_in = |cursors: &Cursors, id: &Uuid| cursors.get(id).copied();
+        let known = self.stored_cursors.keys().chain(self.cursors.keys());
+        lists.extend(known.filter(|id| cursor_in(&self.stored_cursors, id) != cursor_in(&self.cursors, id)));
+        effects
+            .save
+            .cursors
+            .extend(lists.into_iter().map(|list_id| CursorChange {
+                list_id,
+                before: cursor_in(&self.stored_cursors, &list_id),
+                after: cursor_in(&self.cursors, &list_id),
+            }));
+        self.stored_cursors.clone_from(&self.cursors);
         effects.queue = QueueChange::between(&self.stored_queue, &self.queue);
         self.stored_queue.clone_from(&self.queue);
         effects
@@ -448,6 +468,31 @@ mod tests {
         }
         let (request, _) = core.request(list.id, false);
         assert_eq!(request.mutations, [add_list, add_item]);
+    }
+
+    #[test]
+    fn a_round_leaves_out_lost_lists_and_always_asks_about_doubtful_tokens() {
+        let [usable, doubtful, lost] = [1, 2, 3].map(Uuid::from_u128);
+        let access = Access {
+            usable: [usable].into(),
+            doubtful: [doubtful].into(),
+            lost: [lost].into(),
+        };
+        let mut core = SyncCore::default();
+        let _ = core.restore(Stored::default());
+        let _ = core.requeue([Mutation::ListDelete(lost)]);
+        assert_eq!(core.begin_round(Scope::PendingOnly, &access), Some(vec![doubtful]));
+        core.end_round();
+        assert_eq!(
+            core.begin_round(Scope::AllKnownLists, &access),
+            Some(vec![doubtful, usable])
+        );
+
+        let (request, _) = core.request(usable, false);
+        let _ = core.answered(request, Err(Refusal::NotRecognised), false);
+        core.end_round();
+        let next = core.begin_round(Scope::PendingOnly, &access);
+        assert_eq!(next, Some(vec![doubtful]), "the server may never recognise the token");
     }
 
     #[test]
