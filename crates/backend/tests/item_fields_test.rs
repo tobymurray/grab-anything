@@ -281,7 +281,8 @@ async fn write_old_database(url: &str, list_id: Uuid, milk: Uuid, eggs: Uuid) {
             updated_at INTEGER NOT NULL, FOREIGN KEY (list_id) REFERENCES lists(id) ON DELETE CASCADE)",
         "CREATE TABLE mutations (id INTEGER PRIMARY KEY AUTOINCREMENT, mutation_type TEXT NOT NULL,
             target_id TEXT NOT NULL, list_id TEXT, data TEXT NOT NULL, timestamp INTEGER NOT NULL,
-            device_id TEXT NOT NULL, sequence_number INTEGER NOT NULL, list_seq INTEGER NOT NULL DEFAULT 0)",
+            device_id TEXT NOT NULL, sequence_number INTEGER NOT NULL, list_seq INTEGER NOT NULL DEFAULT 0,
+            updated_at INTEGER)",
     ] {
         sqlx::query(ddl).execute(&pool).await.unwrap();
     }
