@@ -1117,7 +1117,6 @@ mod tests {
 
         // Simulate client sending dependency-ordered mutations
         let mutations = [
-            // Step 1: Create the list FIRST
             Mutation::ListAdd(List {
                 id: list_id,
                 name: "Shopping".to_string(),
@@ -1126,7 +1125,6 @@ mod tests {
                 position: "a0".to_string(),
                 is_default: false,
             }),
-            // Step 2: Add items AFTER list exists
             Mutation::ItemAdd(Item {
                 id: item1_id,
                 list_id,
@@ -1147,7 +1145,6 @@ mod tests {
                 updated_at: 102,
                 field_times: shared::FieldTimes::all(102),
             }),
-            // Step 3: Update items
             Mutation::ItemSet {
                 id: item1_id,
                 list_id,
