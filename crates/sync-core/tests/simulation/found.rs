@@ -55,7 +55,20 @@ fn passes_on_shared_list(steps: &[Step]) {
 
 #[test]
 fn a_list_deleted_before_it_was_registered_leaves_the_queue() {
-    passes(&[edit(0, Edit::AddList), edit(0, Edit::DeleteList(0))]);
+    passes(&[
+        let_happen(0, 0, Wait::Load, 1),
+        edit(0, Edit::AddList),
+        edit(0, Edit::DeleteList(0)),
+    ]);
+}
+
+#[test]
+fn a_late_frame_does_not_put_a_deleted_item_back() {
+    passes(&[
+        edit(0, Edit::AddList),
+        edit(0, Edit::AddItem(0)),
+        edit(0, Edit::DeleteItem(0)),
+    ]);
 }
 
 #[test]
@@ -122,6 +135,20 @@ fn a_change_is_stored_before_it_leaves_the_stored_queue() {
 }
 
 #[test]
+fn an_edit_that_arrives_before_its_item_is_sent_again() {
+    passes_on_shared_list(&[
+        edit(0, Edit::AddItem(0)),
+        edit(0, Edit::Set(0, Field::Title)),
+        break_connection(0, 1),
+        let_happen(0, 0, Wait::Connect, 1),
+        let_happen(0, 0, Wait::ServerReads, 3),
+        let_happen(0, 0, Wait::Frame, 1),
+        Step::LoseRequest { device: 0, tab: 0 },
+        let_happen(0, 0, Wait::Frame, 1),
+    ]);
+}
+
+#[test]
 fn a_snapshot_removes_items_only_another_tab_had_stored() {
     passes_on_shared_list(&[
         edit(1, Edit::AddItem(0)),
@@ -131,7 +158,7 @@ fn a_snapshot_removes_items_only_another_tab_had_stored() {
         Step::Compact { days: 31 },
         edit(1, Edit::DeleteItem(0)),
         catch_up(0, 1),
-        let_happen(1, 0, Wait::ServerReads, 2),
+        let_happen(1, 0, Wait::ServerReads, 3),
         Step::CloseTab { device: 0, tab: 1 },
     ]);
 }
@@ -144,6 +171,39 @@ fn a_change_made_while_a_device_reconnects_reaches_it() {
         let_happen(1, 0, Wait::Request, 1),
         edit(0, Edit::AddItem(0)),
         catch_up(0, 0),
+    ]);
+}
+
+#[test]
+fn a_change_that_overtakes_the_first_snapshot_is_kept() {
+    passes(&[
+        edit(0, Edit::AddList),
+        catch_up(0, 0),
+        catch_up(1, 0),
+        Step::Join { device: 1, list: 0 },
+        Step::LoseRequest { device: 1, tab: 0 },
+        let_happen(1, 0, Wait::Connect, 1),
+        let_happen(1, 0, Wait::ServerReads, 1),
+        let_happen(1, 0, Wait::Frame, 1),
+        let_happen(1, 0, Wait::Request, 1),
+        edit(0, Edit::AddItem(0)),
+        catch_up(0, 0),
+        let_happen(1, 0, Wait::Frame, 1),
+    ]);
+}
+
+#[test]
+fn an_edit_of_an_item_missing_from_the_snapshot_does_not_keep_it() {
+    passes_on_shared_list(&[
+        edit(0, Edit::AddItem(0)),
+        catch_up(0, 0),
+        catch_up(1, 0),
+        Step::Offline(1),
+        edit(0, Edit::DeleteItem(0)),
+        catch_up(0, 0),
+        Step::Compact { days: 31 },
+        Step::Online(1),
+        edit(1, Edit::Set(0, Field::Title)),
     ]);
 }
 
@@ -190,5 +250,73 @@ fn a_list_deleted_while_a_device_reconnects_is_dropped() {
         let_happen(1, 0, Wait::Timer, 1),
         let_happen(1, 0, Wait::Request, 1),
         edit(0, Edit::DeleteList(0)),
+    ]);
+}
+
+#[test]
+fn a_late_echo_does_not_take_a_newer_edit_out_of_the_queue() {
+    passes_on_shared_list(&[
+        edit(1, Edit::AddItem(0)),
+        catch_up(1, 0),
+        break_connection(1, 0),
+        edit(1, Edit::Set(0, Field::Title)),
+        let_happen(1, 0, Wait::Connect, 1),
+        let_happen(1, 0, Wait::ServerReads, 1),
+        let_happen(1, 0, Wait::Timer, 1),
+        edit(1, Edit::Set(0, Field::Title)),
+        let_happen(1, 0, Wait::Request, 1),
+        let_happen(1, 0, Wait::Frame, 2),
+    ]);
+}
+
+#[test]
+fn an_item_deleted_before_its_echo_arrives_is_gone() {
+    passes_on_shared_list(&[
+        Step::Online(1),
+        edit(1, Edit::AddItem(0)),
+        let_happen(1, 0, Wait::ServerReads, 2),
+        Step::Compact { days: 31 },
+        catch_up(0, 0),
+        edit(0, Edit::DeleteItem(0)),
+        catch_up(0, 0),
+    ]);
+}
+
+#[test]
+fn an_answer_from_before_a_deletion_does_not_bring_the_item_back() {
+    passes_on_shared_list(&[
+        edit(0, Edit::AddItem(0)),
+        catch_up(0, 0),
+        Step::Online(1),
+        let_happen(1, 0, Wait::Request, 1),
+        edit(0, Edit::DeleteItem(0)),
+        catch_up(0, 0),
+        let_happen(1, 0, Wait::Frame, 2),
+        let_happen(1, 0, Wait::Answer, 1),
+    ]);
+}
+
+#[test]
+fn an_add_sent_again_after_the_deletion_is_answered_with_it() {
+    passes_on_shared_list(&[
+        break_connection(1, 0),
+        edit(1, Edit::AddItem(0)),
+        let_happen(1, 0, Wait::Timer, 1),
+        let_happen(1, 0, Wait::Request, 1),
+        Step::LoseRequest { device: 1, tab: 0 },
+        catch_up(0, 0),
+        edit(0, Edit::DeleteItem(0)),
+        catch_up(0, 0),
+    ]);
+}
+
+#[test]
+fn an_edit_refused_with_a_revoked_token_goes_out_with_the_next_one() {
+    passes_on_shared_list(&[
+        Step::Join { device: 1, list: 0 },
+        catch_up(1, 0),
+        break_connection(1, 0),
+        Step::Revoke { device: 1, list: 0 },
+        edit(1, Edit::AddItem(0)),
     ]);
 }

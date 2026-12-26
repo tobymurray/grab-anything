@@ -88,6 +88,8 @@ pub struct SyncCore {
     /// deletion can arrive after it and still carry the item. Our own unsent deletions are not
     /// included: the server may refuse them.
     deleted: BTreeSet<(Uuid, Uuid)>,
+    /// The highest number announced for each list, which can be past its cursor.
+    announced: Cursors,
     /// The cursors this tab last read from storage or had it save.
     stored_cursors: Cursors,
     /// Highest `updated_at` this tab has stamped, so stamps never go backwards.
@@ -218,10 +220,22 @@ impl SyncCore {
             return self.forget_list(list_id);
         }
         let cursor = self.cursors.get(&list_id).copied();
+        // It may since have been undone: a deleted item would come back, and an add of one that is
+        // still queued here has to stay queued to be answered with the deletion. Only deletions last.
+        if cursor.is_some_and(|c| seq <= c) && !matches!(mutation, Mutation::ItemDelete { .. }) {
+            return Effects::default();
+        }
         if cursor.is_some_and(|c| seq == c + 1) {
             self.cursors.insert(list_id, seq);
         }
-        self.queue.retain(|m| !mutation.settles(m));
+        let heard = self.announced.entry(list_id).or_default();
+        *heard = seq.max(*heard);
+        // While the add of its item is unconfirmed, a change may have been applied to nothing.
+        let target = mutation.target_id();
+        let add_queued = |m: &Mutation| matches!(m, Mutation::ItemAdd(i) if i.id == target);
+        if matches!(mutation, Mutation::ItemAdd(_)) || !self.queue.iter().any(add_queued) {
+            self.queue.retain(|m| !mutation.settles(m));
+        }
         let mut touched = Touched::new();
         self.apply_from_server(mutation, &mut touched);
         Effects {
@@ -309,9 +323,13 @@ impl SyncCore {
                 self.queue.retain(|m| !mutations.contains(m));
                 let mut touched = Touched::new();
                 let whole_list = response.snapshot.is_some().then_some(list_id);
+                // A snapshot older than what was announced meanwhile has undone it.
+                self.full_round_owed |= self.announced.get(&list_id) > Some(&response.cursor);
                 if response.reset {
-                    // The server may have been restored from a backup: one that still has the items.
+                    // The server may have been restored from a backup: one that still has the items, and
+                    // numbers its changes from lower down.
                     self.deleted.retain(|(list, _)| *list != list_id);
+                    self.announced.remove(&list_id);
                 }
                 if let Some(snapshot) = response.snapshot {
                     self.apply_snapshot(snapshot, read_only, &mut touched);
@@ -373,7 +391,7 @@ impl SyncCore {
     }
 
     /// Merge the server's current state of one list, and drop local items of that list the server
-    /// no longer has unless a queued change still refers to them.
+    /// does not have, unless it has yet to be told of them.
     fn apply_snapshot(&mut self, mut snapshot: Snapshot, read_only: bool, touched: &mut Touched) {
         let list_id = snapshot.list.id;
         snapshot.items.retain(|i| !self.deleted.contains(&(list_id, i.id)));
@@ -386,9 +404,10 @@ impl SyncCore {
         self.lists = shared::merge_lists_lww(std::mem::take(&mut self.lists), vec![snapshot.list]);
 
         let on_server: BTreeSet<Uuid> = snapshot.items.iter().map(|i| i.id).collect();
-        let queued: BTreeSet<Uuid> = self.queue.iter().map(Mutation::target_id).collect();
+        let adds = self.queue.iter().filter(|m| matches!(m, Mutation::ItemAdd(_)));
+        let new: BTreeSet<Uuid> = adds.map(Mutation::target_id).collect();
         self.items
-            .retain(|i| i.list_id != list_id || (!read_only && (on_server.contains(&i.id) || queued.contains(&i.id))));
+            .retain(|i| i.list_id != list_id || (!read_only && (on_server.contains(&i.id) || new.contains(&i.id))));
         self.items = shared::merge_items_lww(std::mem::take(&mut self.items), snapshot.items);
     }
 
