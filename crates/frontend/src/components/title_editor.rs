@@ -3,7 +3,7 @@ use leptos::prelude::*;
 
 /// How a [`TitleEditor`] was closed.
 pub struct EditOutcome {
-    /// The trimmed text, or `None` if the edit was cancelled.
+    /// The trimmed text, or `None` if the edit was cancelled or changed nothing.
     pub value: Option<String>,
     /// Closed with Enter or Escape, so focus should go back to the button that opened it.
     pub by_keyboard: bool,
@@ -20,16 +20,21 @@ pub fn TitleEditor(
     let input_ref = NodeRef::<leptos::html::Input>::new();
     // Removing a focused input fires focusout too, after the edit is already over.
     let closed = StoredValue::new(false);
+    let opened_with = StoredValue::new(initial.clone());
     let close = move |save: bool, by_keyboard: bool| {
-        if closed.get_value() {
+        // Chromium fires that focusout once the component, and this value, are disposed.
+        if closed.try_get_value().unwrap_or(true) {
             return;
         }
         let Some(input) = input_ref.get_untracked() else {
             return;
         };
         closed.set_value(true);
+        let text = input.value().trim().to_string();
+        // Compared with the text it opened with, not the live one, which a peer may have changed.
+        let changed = opened_with.with_value(|opened| opened.trim() != text);
         on_close.run(EditOutcome {
-            value: save.then(|| input.value().trim().to_string()),
+            value: (save && changed).then_some(text),
             by_keyboard,
         });
     };
