@@ -552,3 +552,17 @@ async fn replaying_the_log_with_the_client_rule_matches_the_server_state() {
     );
     assert!(server[0].completed);
 }
+
+#[tokio::test]
+async fn a_cursor_ahead_of_the_server_gets_a_reset_snapshot() {
+    let (app, state) = build_app().await;
+    let list_id = Uuid::new_v4();
+    create_list(&app, list_id).await;
+    let token = write_token(&state, list_id).await;
+
+    // What a device sees after the server's database was restored from a backup.
+    let ahead = sync(&app, &token, vec![], Some(50)).await;
+    assert!(ahead.reset);
+    assert!(ahead.snapshot.is_some());
+    assert_eq!(ahead.cursor, 1);
+}

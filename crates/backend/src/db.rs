@@ -11,8 +11,8 @@ use crate::models::DbItem;
 
 /// Retention can empty the log, so the floor counts too: a reused number would hide the new mutation from
 /// every device already past it.
-const LIST_HEAD: &str = "SELECT MAX(COALESCE((SELECT MAX(list_seq) FROM mutations WHERE list_id = ?), 0), \
-                                COALESCE((SELECT compaction_floor FROM lists WHERE id = ?), 0))";
+const LIST_HEAD: &str = "SELECT MAX(COALESCE((SELECT MAX(list_seq) FROM mutations WHERE list_id = ?1), 0), \
+                                COALESCE((SELECT compaction_floor FROM lists WHERE id = ?1), 0))";
 
 #[derive(Clone)]
 pub struct Database {
@@ -789,7 +789,6 @@ impl Database {
         let list_id = mutation.list_id().to_string();
         let (last_seq,): (i64,) = sqlx::query_as(LIST_HEAD)
             .bind(&list_id)
-            .bind(&list_id)
             .fetch_one(&mut **tx)
             .await?;
         let seq = last_seq + 1;
@@ -862,9 +861,9 @@ impl Database {
             .collect()
     }
 
-    /// The highest `list_seq` logged for the list (0 if none).
+    /// The list's highest sequence number so far (0 if none).
     pub async fn list_cursor(&self, list_id: Uuid) -> Result<i64> {
-        let (seq,): (i64,) = sqlx::query_as("SELECT COALESCE(MAX(list_seq), 0) FROM mutations WHERE list_id = ?")
+        let (seq,): (i64,) = sqlx::query_as(LIST_HEAD)
             .bind(list_id.to_string())
             .fetch_one(&self.pool)
             .await?;
@@ -908,7 +907,6 @@ impl Database {
         .fetch_all(&mut *tx)
         .await?;
         let (cursor,): (i64,) = sqlx::query_as(LIST_HEAD)
-            .bind(list_id.to_string())
             .bind(list_id.to_string())
             .fetch_one(&mut *tx)
             .await?;
