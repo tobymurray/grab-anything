@@ -1148,7 +1148,12 @@ fn cursors_read() -> Cursors {
         .unwrap_or_default()
 }
 
+/// Like [`journal_change`], leaves storage alone if there is nothing to change: another tab may write to
+/// it between the read and the write.
 pub(crate) fn cursors_change(changes: &[CursorChange]) {
+    if changes.is_empty() {
+        return;
+    }
     let mut cursors = cursors_read();
     for change in changes {
         change.apply_to(&mut cursors);
@@ -1222,6 +1227,9 @@ fn journal_write(queue: &[Mutation]) {
 }
 
 pub(crate) fn journal_change(change: &QueueChange) {
+    if change.is_empty() {
+        return;
+    }
     journal_write(&change.apply_to(journal_read()));
 }
 
