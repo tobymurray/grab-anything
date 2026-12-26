@@ -144,7 +144,7 @@ pub enum Mutation {
   idempotent) and given a bootstrap token (`ItemStore::ensure_token`) before its first sync
 - **Cursors, not timestamps.** Every applied mutation gets a per-list sequence number
   (`mutations.list_seq`). The response carries `cursor` (the highest seq covered) and the
-  client stores it per list (`localStorage` key `sync_cursors:v1`) and sends it back as
+  client stores it per list (`localStorage` key `sync_cursors:v2`) and sends it back as
   `since`. `since: null` (first contact with a list) returns a **snapshot** of the list's
   current state instead of history, so bootstrap cost is O(state). A `since` below the
   list's `compaction_floor` also returns a snapshot with `reset: true`
@@ -227,7 +227,7 @@ queued, mirroring the server's rules.
   - `tokens`: Capability tokens for list access
 - Schema version 6 (bumping it clears items, lists and the pending queue; v6 introduced
   string positions)
-- Sync cursors live in `localStorage` (`sync_cursors:v1`), as does a synchronous journal of
+- Sync cursors live in `localStorage` (`sync_cursors:v2`), as does a synchronous journal of
   the pending queue (`pending_mutations_journal:v1`) that survives a reload racing an
   IndexedDB write
 

@@ -9,6 +9,11 @@ use uuid::Uuid;
 
 use crate::models::DbItem;
 
+/// The highest `list_seq` a list has used. Retention can empty the log, so the floor counts
+/// too: a reused number would hide the new mutation from every device already past it.
+const LIST_HEAD: &str = "SELECT MAX(COALESCE((SELECT MAX(list_seq) FROM mutations WHERE list_id = ?), 0), \
+                                COALESCE((SELECT compaction_floor FROM lists WHERE id = ?), 0))";
+
 #[derive(Clone)]
 pub struct Database {
     pool: SqlitePool,
@@ -772,7 +777,8 @@ impl Database {
         sequence_number: i64,
     ) -> Result<i64> {
         let list_id = mutation.list_id().to_string();
-        let (last_seq,): (i64,) = sqlx::query_as("SELECT COALESCE(MAX(list_seq), 0) FROM mutations WHERE list_id = ?")
+        let (last_seq,): (i64,) = sqlx::query_as(LIST_HEAD)
+            .bind(&list_id)
             .bind(&list_id)
             .fetch_one(&mut **tx)
             .await?;
@@ -891,7 +897,8 @@ impl Database {
         .bind(list_id.to_string())
         .fetch_all(&mut *tx)
         .await?;
-        let (cursor,): (i64,) = sqlx::query_as("SELECT COALESCE(MAX(list_seq), 0) FROM mutations WHERE list_id = ?")
+        let (cursor,): (i64,) = sqlx::query_as(LIST_HEAD)
+            .bind(list_id.to_string())
             .bind(list_id.to_string())
             .fetch_one(&mut *tx)
             .await?;
@@ -938,6 +945,7 @@ impl Database {
             DELETE FROM mutations
             WHERE timestamp < ?
               AND mutation_type NOT IN ('ItemDelete', 'ListDelete')
+              AND list_seq < (SELECT MAX(list_seq) FROM mutations newest WHERE newest.list_id = mutations.list_id)
               AND (
                   target_id IN (SELECT target_id FROM mutations WHERE mutation_type = 'ItemDelete')
                   OR list_id IN (SELECT target_id FROM mutations WHERE mutation_type = 'ListDelete')

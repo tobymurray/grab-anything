@@ -1367,7 +1367,9 @@ async fn refresh_service_worker() {
     }
 }
 
-const CURSORS_KEY: &str = "sync_cursors:v1";
+/// Cursors under `v1` may be row ids from a server run with `BOOTSTRAP_AUTH=off`, or predate a
+/// restart of the list's numbering, and would hide edits. Dropping them costs one snapshot.
+const CURSORS_KEY: &str = "sync_cursors:v2";
 
 fn cursors_read() -> HashMap<Uuid, i64> {
     web_sys::window()
