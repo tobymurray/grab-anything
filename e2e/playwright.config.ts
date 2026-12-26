@@ -4,7 +4,9 @@ const FRONTEND_PORT = Number(process.env.E2E_FRONTEND_PORT ?? 17380);
 
 export default defineConfig({
   testDir: "./tests",
-  fullyParallel: false,
+  // Lets --shard split a file between jobs. Tests still run one at a time: `workers` is 1
+  // because they share a backend, which some of them stop.
+  fullyParallel: true,
   forbidOnly: !!process.env.CI,
   retries: 0,
   workers: 1,
