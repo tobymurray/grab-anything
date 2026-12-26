@@ -69,8 +69,14 @@ ln -sfn /srv/grab-anything/releases/<release> /srv/grab-anything/current
 systemctl start grab-anything
 ```
 
-If the newer release changed the schema, also copy its backup (taken just before that
-release started, and named after it) over `data/grocery_list.db` while the service is stopped.
+If the newer release changed the schema, replace the last two commands with a restore of the
+backup taken just before that release started, which is named after it:
+
+```bash
+ln -sfn /srv/grab-anything/releases/<release> /srv/grab-anything/current
+grab-anything-restore /srv/grab-anything/data/backups/<newer release>.db
+```
+
 That discards every edit made since.
 
 Logs: `journalctl -u grab-anything`.

@@ -9,11 +9,12 @@ DB=$DATA/grocery_list.db
 
 [[ $EUID -eq 0 ]] || { echo "Run as root"; exit 1; }
 [[ -f $BACKUP ]] || { echo "No such file: $BACKUP"; exit 1; }
-exec 9>/srv/grab-anything/releases/.lock
+exec 9>>/srv/grab-anything/releases/.lock
 flock -n 9 || { echo "A deploy is running"; exit 1; }
 
-# On a new server this file is ours, and the deploy user has to be able to open it.
-chown --reference=/srv/grab-anything/releases /srv/grab-anything/releases/.lock
+# On a new server this file is ours, and the deploy user has to be able to open it. That user owns the
+# directory, so do not write through a link left there.
+chown -h --reference=/srv/grab-anything/releases /srv/grab-anything/releases/.lock
 
 work=$(mktemp -d "$DATA/.restore.XXXXXX")
 stopped= installed= saved=
@@ -21,6 +22,8 @@ stopped= installed= saved=
 trap '' HUP PIPE
 finish() {
     set +e
+    # A second Ctrl-C must not cut the recovery short.
+    trap '' INT TERM
     if [[ -n $stopped ]]; then
         if [[ -n $installed && -f $saved ]]; then
             systemctl stop grab-anything
