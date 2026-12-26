@@ -18,6 +18,8 @@ pub fn ItemView(
 ) -> impl IntoView {
     let (editing, set_editing) = signal(false);
     let id = item.id;
+    let list_id = item.list_id;
+    let locked = move || reordering.get() || store.is_read_only(list_id);
     let initial_title = item.title.clone();
     let title = Memo::new(move |_| {
         store
@@ -69,14 +71,14 @@ pub fn ItemView(
                     class="toggle"
                     aria-label=toggle_label
                     prop:checked=move || completed.get()
-                    prop:disabled=move || reordering.get()
+                    prop:disabled=locked
                     on:change=move |ev| {
                         let input: web_sys::HtmlInputElement = ev.target().unwrap().unchecked_into();
                         store.set_complete(id, input.checked());
                     }
                 />
                 <label on:dblclick=move |_| {
-                    if !reordering.get() {
+                    if !locked() {
                         set_editing.set(true);
                     }
                 }>
