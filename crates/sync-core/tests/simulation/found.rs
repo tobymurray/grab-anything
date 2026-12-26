@@ -332,3 +332,20 @@ fn an_edit_refused_with_a_revoked_token_goes_out_with_the_next_one() {
         edit(1, Edit::AddItem(0)),
     ]);
 }
+
+/// Passes only because `Server::drop_early_repeats` works around the server.
+#[test]
+fn an_edit_logged_before_and_after_its_items_add_survives_compaction() {
+    passes_on_shared_list(&[
+        Step::Offline(0),
+        edit(1, Edit::AddItem(0)),
+        edit(1, Edit::Set(0, Field::Title)),
+        break_connection(1, 1),
+        let_happen(1, 0, Wait::Connect, 1),
+        let_happen(1, 0, Wait::ServerReads, 3),
+        catch_up(1, 0),
+        edit(1, Edit::AddItem(0)),
+        catch_up(1, 0),
+        Step::Compact { days: 1 },
+    ]);
+}

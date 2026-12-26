@@ -547,6 +547,18 @@ mod tests {
     }
 
     #[test]
+    fn a_list_that_is_not_stored_is_fetched_whole() {
+        let list = Uuid::now_v7();
+        let mut core = SyncCore::default();
+        let _ = core.restore(Stored {
+            cursors: [(list, 5)].into(),
+            with_access: [list].into(),
+            ..Stored::default()
+        });
+        assert_eq!(core.request(list, false).0.since, None);
+    }
+
+    #[test]
     fn a_late_add_does_not_undo_a_deletion_the_server_confirmed() {
         let gone = Item::new_with_timestamp(Uuid::now_v7(), "gone", "a0", 1);
         let (id, list_id) = (gone.id, gone.list_id);
