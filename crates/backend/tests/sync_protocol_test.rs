@@ -10,7 +10,7 @@ use backend::{
     router::{RouterOptions, build_router},
     state::AppState,
 };
-use shared::{Item, List, Mutation, Permission, SyncResponse, fractional};
+use shared::{Item, ItemField, List, ListField, Mutation, Permission, SyncResponse, fractional};
 use tower::ServiceExt;
 use uuid::Uuid;
 
@@ -129,10 +129,10 @@ async fn sequence_numbers_are_per_list_and_contiguous() {
         state
             .db
             .apply_mutation(
-                &Mutation::ItemSetComplete {
+                &Mutation::ItemSet {
                     id: ia.id,
                     list_id: a,
-                    completed: true,
+                    field: ItemField::Completed(true),
                     updated_at: 4
                 },
                 4,
@@ -163,17 +163,17 @@ async fn first_sync_returns_a_snapshot_not_history() {
         &token,
         vec![
             Mutation::ItemAdd(milk.clone()),
-            Mutation::ItemUpdateTitle {
+            Mutation::ItemSet {
                 id: milk.id,
                 list_id,
-                title: "Oat milk".into(),
+                field: ItemField::Title("Oat milk".into()),
                 updated_at: 11,
             },
         ],
         Some(0),
     )
     .await;
-    assert_eq!(response.cursor, 3, "ListAdd + ItemAdd + ItemUpdateTitle");
+    assert_eq!(response.cursor, 3, "ListAdd + ItemAdd + ItemSetTitle");
     assert!(response.snapshot.is_none());
     assert_eq!(
         response.mutations.len(),
@@ -237,10 +237,10 @@ async fn compaction_keeps_the_latest_update_per_target_and_tombstones() {
         .unwrap();
     for (i, title) in ["one", "two", "three"].iter().enumerate() {
         db.apply_mutation(
-            &Mutation::ItemUpdateTitle {
+            &Mutation::ItemSet {
                 id: keep.id,
                 list_id,
-                title: title.to_string(),
+                field: ItemField::Title(title.to_string()),
                 updated_at: 2_000 + i as i64,
             },
             2_000 + i as i64,
@@ -251,10 +251,10 @@ async fn compaction_keeps_the_latest_update_per_target_and_tombstones() {
         .unwrap();
     }
     db.apply_mutation(
-        &Mutation::ItemSetComplete {
+        &Mutation::ItemSet {
             id: gone.id,
             list_id,
-            completed: true,
+            field: ItemField::Completed(true),
             updated_at: 2_100,
         },
         2_100,
@@ -302,7 +302,10 @@ async fn compaction_keeps_the_latest_update_per_target_and_tombstones() {
     let titles: Vec<&str> = remaining
         .iter()
         .filter_map(|m| match m {
-            Mutation::ItemUpdateTitle { title, .. } => Some(title.as_str()),
+            Mutation::ItemSet {
+                field: ItemField::Title(title),
+                ..
+            } => Some(title.as_str()),
             _ => None,
         })
         .collect();
@@ -378,10 +381,10 @@ async fn server_applies_an_update_only_when_it_is_newer_than_the_field() {
         .await
         .unwrap();
 
-    let rename = |title: &str, updated_at: i64| Mutation::ItemUpdateTitle {
+    let rename = |title: &str, updated_at: i64| Mutation::ItemSet {
         id: milk.id,
         list_id,
-        title: title.to_string(),
+        field: ItemField::Title(title.to_string()),
         updated_at,
     };
     db.apply_mutation(&rename("Oat milk", 300), 2, "fast-device", 0)
@@ -410,10 +413,10 @@ async fn server_applies_an_update_only_when_it_is_newer_than_the_field() {
     assert_eq!(db.get_item(milk.id).await.unwrap().unwrap().title, "Almond milk");
 
     db.apply_mutation(
-        &Mutation::ItemSetComplete {
+        &Mutation::ItemSet {
             id: milk.id,
             list_id,
-            completed: true,
+            field: ItemField::Completed(true),
             updated_at: 100,
         },
         6,
@@ -427,10 +430,10 @@ async fn server_applies_an_update_only_when_it_is_newer_than_the_field() {
         "stale completion ignored"
     );
     db.apply_mutation(
-        &Mutation::ItemUpdatePosition {
+        &Mutation::ItemSet {
             id: milk.id,
             list_id,
-            position: "a1".to_string(),
+            field: ItemField::Position("a1".to_string()),
             updated_at: 100,
         },
         7,
@@ -446,9 +449,9 @@ async fn server_applies_an_update_only_when_it_is_newer_than_the_field() {
     );
 
     db.apply_mutation(
-        &Mutation::ListUpdateName {
+        &Mutation::ListSet {
             id: list_id,
-            name: "Renamed".to_string(),
+            field: ListField::Name("Renamed".to_string()),
             updated_at: 50,
         },
         8,
@@ -458,9 +461,9 @@ async fn server_applies_an_update_only_when_it_is_newer_than_the_field() {
     .await
     .unwrap();
     db.apply_mutation(
-        &Mutation::ListUpdateName {
+        &Mutation::ListSet {
             id: list_id,
-            name: "Stale".to_string(),
+            field: ListField::Name("Stale".to_string()),
             updated_at: 20,
         },
         9,
@@ -495,46 +498,46 @@ async fn replaying_the_log_with_the_client_rule_matches_the_server_state() {
         .await
         .unwrap();
     let ops = [
-        Mutation::ItemUpdateTitle {
+        Mutation::ItemSet {
             id: a.id,
             list_id,
-            title: "a3".into(),
+            field: ItemField::Title("a3".into()),
             updated_at: 30,
         },
-        Mutation::ItemUpdateTitle {
+        Mutation::ItemSet {
             id: a.id,
             list_id,
-            title: "a1".into(),
+            field: ItemField::Title("a1".into()),
             updated_at: 11,
         },
-        Mutation::ItemSetComplete {
+        Mutation::ItemSet {
             id: b.id,
             list_id,
-            completed: true,
+            field: ItemField::Completed(true),
             updated_at: 40,
         },
-        Mutation::ItemSetComplete {
+        Mutation::ItemSet {
             id: b.id,
             list_id,
-            completed: false,
+            field: ItemField::Completed(false),
             updated_at: 35,
         },
-        Mutation::ItemUpdatePosition {
+        Mutation::ItemSet {
             id: b.id,
             list_id,
-            position: "Zz".into(),
+            field: ItemField::Position("Zz".into()),
             updated_at: 50,
         },
-        Mutation::ItemUpdatePosition {
+        Mutation::ItemSet {
             id: b.id,
             list_id,
-            position: "a2".into(),
+            field: ItemField::Position("a2".into()),
             updated_at: 45,
         },
-        Mutation::ItemUpdateTitle {
+        Mutation::ItemSet {
             id: a.id,
             list_id,
-            title: "a2".into(),
+            field: ItemField::Title("a2".into()),
             updated_at: 20,
         },
     ];

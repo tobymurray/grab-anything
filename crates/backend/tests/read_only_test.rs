@@ -14,7 +14,7 @@ use backend::{
     state::AppState,
 };
 use futures::{SinkExt, StreamExt};
-use shared::{Item, Mutation, Permission, SyncRequest, SyncResponse, WsMessage};
+use shared::{Item, ItemField, Mutation, Permission, SyncRequest, SyncResponse, WsMessage};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, tungstenite::Message as Frame};
 use tower::ServiceExt;
@@ -166,10 +166,10 @@ async fn socket_is_closed(socket: &mut Socket) -> bool {
 }
 
 fn rename(item: &Item, list_id: Uuid, title: &str) -> Mutation {
-    Mutation::ItemUpdateTitle {
+    Mutation::ItemSet {
         id: item.id,
         list_id,
-        title: title.to_string(),
+        field: ItemField::Title(title.to_string()),
         updated_at: item.updated_at + 1_000,
     }
 }
@@ -275,16 +275,16 @@ async fn a_write_token_for_one_list_cannot_change_another_lists_items() {
 
     let forged = vec![
         rename(&f.item, own_list, "Defaced"),
-        Mutation::ItemSetComplete {
+        Mutation::ItemSet {
             id: f.item.id,
             list_id: own_list,
-            completed: true,
+            field: ItemField::Completed(true),
             updated_at: 3_000,
         },
-        Mutation::ItemUpdatePosition {
+        Mutation::ItemSet {
             id: f.item.id,
             list_id: own_list,
-            position: "b00".to_string(),
+            field: ItemField::Position("b00".to_string()),
             updated_at: 4_000,
         },
         Mutation::ItemDelete {

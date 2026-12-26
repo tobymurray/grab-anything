@@ -11,13 +11,13 @@ async function peer(mutation: unknown) {
   const res = await fetch(backendUrl("sync"), {
     method: "POST",
     headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
-    body: JSON.stringify({ mutations: [mutation], since: 0, device_id: "peer", protocol: 1 }),
+    body: JSON.stringify({ mutations: [mutation], since: 0, device_id: "peer", protocol: 3 }),
   });
   expect(res.status).toBe(200);
 }
 
 function peerRenamesList(newName = "Renamed by peer") {
-  return peer({ ListUpdateName: { id: listId, name: newName, updated_at: Date.now() } });
+  return peer({ ListSet: { id: listId, field: { Name: newName }, updated_at: Date.now() } });
 }
 
 function peerAddsItem(title: string) {
@@ -75,7 +75,7 @@ test("leaving an item edit with only a space added keeps a peer's new title", as
   const field = row.locator("input.edit-title");
   await field.press("End");
   await page.keyboard.type(" ");
-  await peer({ ItemUpdateTitle: { id, list_id: listId, title: "Oat milk", updated_at: Date.now() } });
+  await peer({ ItemSet: { id, list_id: listId, field: { Title: "Oat milk" }, updated_at: Date.now() } });
   await expect(row.locator(".summary-text")).toHaveText("Oat milk", { timeout: 10_000 });
   await expect(field).toHaveValue("Milk ");
 

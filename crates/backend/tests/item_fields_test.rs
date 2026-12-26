@@ -11,7 +11,7 @@ use backend::{
     router::{RouterOptions, build_router},
     state::AppState,
 };
-use shared::{FieldTimes, Item, List, MAX_NOTES_LEN, Mutation, Permission, SyncResponse, merge_items_lww};
+use shared::{FieldTimes, Item, ItemField, List, MAX_NOTES_LEN, Mutation, Permission, SyncResponse, merge_items_lww};
 use tower::ServiceExt;
 use uuid::Uuid;
 
@@ -39,37 +39,37 @@ async fn stored(db: &Database, id: Uuid) -> Item {
 }
 
 fn set_title(item: &Item, title: &str, updated_at: i64) -> Mutation {
-    Mutation::ItemUpdateTitle {
+    Mutation::ItemSet {
         id: item.id,
         list_id: item.list_id,
-        title: title.into(),
+        field: ItemField::Title(title.into()),
         updated_at,
     }
 }
 
 fn set_complete(item: &Item, completed: bool, updated_at: i64) -> Mutation {
-    Mutation::ItemSetComplete {
+    Mutation::ItemSet {
         id: item.id,
         list_id: item.list_id,
-        completed,
+        field: ItemField::Completed(completed),
         updated_at,
     }
 }
 
 fn set_notes(item: &Item, notes: &str, updated_at: i64) -> Mutation {
-    Mutation::ItemUpdateNotes {
+    Mutation::ItemSet {
         id: item.id,
         list_id: item.list_id,
-        notes: notes.into(),
+        field: ItemField::Notes(notes.into()),
         updated_at,
     }
 }
 
 fn set_position(item: &Item, position: &str, updated_at: i64) -> Mutation {
-    Mutation::ItemUpdatePosition {
+    Mutation::ItemSet {
         id: item.id,
         list_id: item.list_id,
-        position: position.into(),
+        field: ItemField::Position(position.into()),
         updated_at,
     }
 }
@@ -281,7 +281,8 @@ async fn write_old_database(url: &str, list_id: Uuid, milk: Uuid, eggs: Uuid) {
             updated_at INTEGER NOT NULL, FOREIGN KEY (list_id) REFERENCES lists(id) ON DELETE CASCADE)",
         "CREATE TABLE mutations (id INTEGER PRIMARY KEY AUTOINCREMENT, mutation_type TEXT NOT NULL,
             target_id TEXT NOT NULL, list_id TEXT, data TEXT NOT NULL, timestamp INTEGER NOT NULL,
-            device_id TEXT NOT NULL, sequence_number INTEGER NOT NULL, list_seq INTEGER NOT NULL DEFAULT 0)",
+            device_id TEXT NOT NULL, sequence_number INTEGER NOT NULL, list_seq INTEGER NOT NULL DEFAULT 0,
+            updated_at INTEGER)",
     ] {
         sqlx::query(ddl).execute(&pool).await.unwrap();
     }
@@ -311,13 +312,15 @@ async fn write_old_database(url: &str, list_id: Uuid, milk: Uuid, eggs: Uuid) {
             ),
         ),
         (
-            "ItemUpdateTitle",
-            format!(r#"{{"ItemUpdateTitle":{{"id":"{milk}","list_id":"{list_id}","title":"Milk","updated_at":200}}}}"#),
+            "ItemSetTitle",
+            format!(
+                r#"{{"ItemSet":{{"id":"{milk}","list_id":"{list_id}","field":{{"Title":"Milk"}},"updated_at":200}}}}"#
+            ),
         ),
         (
-            "ItemSetComplete",
+            "ItemSetCompleted",
             format!(
-                r#"{{"ItemSetComplete":{{"id":"{milk}","list_id":"{list_id}","completed":true,"updated_at":150}}}}"#
+                r#"{{"ItemSet":{{"id":"{milk}","list_id":"{list_id}","field":{{"Completed":true}},"updated_at":150}}}}"#
             ),
         ),
     ];

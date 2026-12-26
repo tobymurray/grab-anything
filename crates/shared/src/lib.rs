@@ -68,7 +68,13 @@ impl FieldTimes {
     }
 
     pub fn latest(&self) -> i64 {
-        self.title.max(self.completed).max(self.notes).max(self.position)
+        let Self {
+            title,
+            completed,
+            notes,
+            position,
+        } = *self;
+        title.max(completed).max(notes).max(position)
     }
 }
 
@@ -87,9 +93,7 @@ pub struct Item {
     pub field_times: FieldTimes,
 }
 
-/// What an [`Item`] is read from. Items written before notes and per-field times existed
-/// (IndexedDB, queued mutations, the server's log) have neither; every field of such an
-/// item was last written at `updated_at`.
+/// What an [`Item`] is read from: where `field_times` is missing, every field was last written at `updated_at`.
 #[derive(Deserialize)]
 struct StoredItem {
     id: Uuid,
@@ -143,25 +147,70 @@ impl Item {
         }
     }
 
+    /// Write one field if `at` is strictly later than its last write; ties keep what is there.
+    pub fn set(&mut self, field: ItemField, at: i64) {
+        fn write<T>(current: &mut T, written_at: &mut i64, value: T, at: i64) {
+            if *written_at < at {
+                *current = value;
+                *written_at = at;
+            }
+        }
+        let times = &mut self.field_times;
+        match field {
+            ItemField::Title(v) => write(&mut self.title, &mut times.title, v, at),
+            ItemField::Completed(v) => write(&mut self.completed, &mut times.completed, v, at),
+            ItemField::Position(v) => write(&mut self.position, &mut times.position, v, at),
+            ItemField::Notes(v) => write(&mut self.notes, &mut times.notes, v, at),
+        }
+        self.updated_at = times.latest();
+    }
+
+    /// Every field with the time it was last written.
+    pub fn into_fields(self) -> [(ItemField, i64); 4] {
+        // No `..`: a new field must not compile until it is listed below.
+        let Item {
+            id: _,
+            list_id: _,
+            title,
+            completed,
+            position,
+            notes,
+            updated_at: _,
+            field_times: times,
+        } = self;
+        [
+            (ItemField::Title(title), times.title),
+            (ItemField::Completed(completed), times.completed),
+            (ItemField::Notes(notes), times.notes),
+            (ItemField::Position(position), times.position),
+        ]
+    }
+
     /// Take each field of `other` that was written strictly later than ours; ties keep ours.
     pub fn merge_newer_fields(&mut self, other: Item) {
-        if other.field_times.title > self.field_times.title {
-            self.title = other.title;
-            self.field_times.title = other.field_times.title;
+        for (field, at) in other.into_fields() {
+            self.set(field, at);
         }
-        if other.field_times.completed > self.field_times.completed {
-            self.completed = other.completed;
-            self.field_times.completed = other.field_times.completed;
+    }
+}
+
+/// A new value for one independently resolved field of an [`Item`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub enum ItemField {
+    Title(String),
+    Completed(bool),
+    Position(String),
+    Notes(String),
+}
+
+impl ItemField {
+    pub fn validate(&self) -> Result<(), String> {
+        match self {
+            ItemField::Title(title) => validate_text("item title", title),
+            ItemField::Completed(_) => Ok(()),
+            ItemField::Position(position) => validate_position("item position", position),
+            ItemField::Notes(notes) => validate_notes(notes),
         }
-        if other.field_times.notes > self.field_times.notes {
-            self.notes = other.notes;
-            self.field_times.notes = other.field_times.notes;
-        }
-        if other.field_times.position > self.field_times.position {
-            self.position = other.position;
-            self.field_times.position = other.field_times.position;
-        }
-        self.updated_at = self.field_times.latest();
     }
 }
 
@@ -186,6 +235,23 @@ impl List {
             updated_at: now,
             position: position.into(),
             is_default,
+        }
+    }
+}
+
+/// A new value for one field of a [`List`], which resolves as a whole: setting one field also beats
+/// older writes to the others.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub enum ListField {
+    Name(String),
+    Position(String),
+}
+
+impl ListField {
+    pub fn validate(&self) -> Result<(), String> {
+        match self {
+            ListField::Name(name) => validate_text("list name", name),
+            ListField::Position(position) => validate_position("list position", position),
         }
     }
 }
@@ -219,14 +285,9 @@ pub fn next_updated_at(seen: i64) -> i64 {
 pub enum Mutation {
     // List mutations
     ListAdd(List),
-    ListUpdateName {
+    ListSet {
         id: Uuid,
-        name: String,
-        updated_at: i64,
-    },
-    ListUpdatePosition {
-        id: Uuid,
-        position: String,
+        field: ListField,
         updated_at: i64,
     },
     ListDelete(Uuid),
@@ -235,28 +296,10 @@ pub enum Mutation {
     // and gate auth without a database lookup, and so the audit log row always
     // has a non-NULL list_id even after the row is deleted.
     ItemAdd(Item),
-    ItemUpdateTitle {
+    ItemSet {
         id: Uuid,
         list_id: Uuid,
-        title: String,
-        updated_at: i64,
-    },
-    ItemSetComplete {
-        id: Uuid,
-        list_id: Uuid,
-        completed: bool,
-        updated_at: i64,
-    },
-    ItemUpdatePosition {
-        id: Uuid,
-        list_id: Uuid,
-        position: String,
-        updated_at: i64,
-    },
-    ItemUpdateNotes {
-        id: Uuid,
-        list_id: Uuid,
-        notes: String,
+        field: ItemField,
         updated_at: i64,
     },
     ItemDelete {
@@ -275,21 +318,13 @@ impl Mutation {
                 lists.push(list.clone());
                 lists.sort_by(|a, b| a.position.cmp(&b.position));
             }
-            Mutation::ListUpdateName { id, name, updated_at } => {
+            Mutation::ListSet { id, field, updated_at } => {
                 if let Some(list) = lists.iter_mut().find(|l| l.id == *id && l.updated_at < *updated_at) {
-                    list.name = name.clone();
+                    match field.clone() {
+                        ListField::Name(name) => list.name = name,
+                        ListField::Position(position) => list.position = position,
+                    }
                     list.updated_at = *updated_at;
-                }
-            }
-            Mutation::ListUpdatePosition {
-                id,
-                position,
-                updated_at,
-            } => {
-                if let Some(list) = lists.iter_mut().find(|l| l.id == *id && l.updated_at < *updated_at) {
-                    list.position = position.clone();
-                    list.updated_at = *updated_at;
-                    // Re-sort by position
                     lists.sort_by(|a, b| a.position.cmp(&b.position));
                 }
             }
@@ -310,66 +345,15 @@ impl Mutation {
                 items.push(item.clone());
                 items.sort_by(|a, b| a.position.cmp(&b.position));
             }
-            Mutation::ItemUpdateTitle {
+            Mutation::ItemSet {
                 id,
                 list_id,
-                title,
+                field,
                 updated_at,
             } => {
-                if let Some(item) = items
-                    .iter_mut()
-                    .find(|i| i.id == *id && i.list_id == *list_id && i.field_times.title < *updated_at)
-                {
-                    item.title = title.clone();
-                    item.field_times.title = *updated_at;
-                    item.updated_at = item.field_times.latest();
-                }
-            }
-            Mutation::ItemSetComplete {
-                id,
-                list_id,
-                completed,
-                updated_at,
-            } => {
-                if let Some(item) = items
-                    .iter_mut()
-                    .find(|i| i.id == *id && i.list_id == *list_id && i.field_times.completed < *updated_at)
-                {
-                    item.completed = *completed;
-                    item.field_times.completed = *updated_at;
-                    item.updated_at = item.field_times.latest();
-                }
-            }
-            Mutation::ItemUpdatePosition {
-                id,
-                list_id,
-                position,
-                updated_at,
-            } => {
-                if let Some(item) = items
-                    .iter_mut()
-                    .find(|i| i.id == *id && i.list_id == *list_id && i.field_times.position < *updated_at)
-                {
-                    item.position = position.clone();
-                    item.field_times.position = *updated_at;
-                    item.updated_at = item.field_times.latest();
-                    // Re-sort by position
+                if let Some(item) = items.iter_mut().find(|i| i.id == *id && i.list_id == *list_id) {
+                    item.set(field.clone(), *updated_at);
                     items.sort_by(|a, b| a.position.cmp(&b.position));
-                }
-            }
-            Mutation::ItemUpdateNotes {
-                id,
-                list_id,
-                notes,
-                updated_at,
-            } => {
-                if let Some(item) = items
-                    .iter_mut()
-                    .find(|i| i.id == *id && i.list_id == *list_id && i.field_times.notes < *updated_at)
-                {
-                    item.notes = notes.clone();
-                    item.field_times.notes = *updated_at;
-                    item.updated_at = item.field_times.latest();
                 }
             }
             Mutation::ItemDelete { id, list_id } => {
@@ -383,14 +367,10 @@ impl Mutation {
     pub fn target_id(&self) -> Uuid {
         match self {
             Mutation::ListAdd(list) => list.id,
-            Mutation::ListUpdateName { id, .. } => *id,
-            Mutation::ListUpdatePosition { id, .. } => *id,
+            Mutation::ListSet { id, .. } => *id,
             Mutation::ListDelete(id) => *id,
             Mutation::ItemAdd(item) => item.id,
-            Mutation::ItemUpdateTitle { id, .. } => *id,
-            Mutation::ItemSetComplete { id, .. } => *id,
-            Mutation::ItemUpdatePosition { id, .. } => *id,
-            Mutation::ItemUpdateNotes { id, .. } => *id,
+            Mutation::ItemSet { id, .. } => *id,
             Mutation::ItemDelete { id, .. } => *id,
         }
     }
@@ -400,104 +380,58 @@ impl Mutation {
     pub fn list_id(&self) -> Uuid {
         match self {
             Mutation::ListAdd(list) => list.id,
-            Mutation::ListUpdateName { id, .. } => *id,
-            Mutation::ListUpdatePosition { id, .. } => *id,
+            Mutation::ListSet { id, .. } => *id,
             Mutation::ListDelete(id) => *id,
             Mutation::ItemAdd(item) => item.list_id,
-            Mutation::ItemUpdateTitle { list_id, .. } => *list_id,
-            Mutation::ItemSetComplete { list_id, .. } => *list_id,
-            Mutation::ItemUpdatePosition { list_id, .. } => *list_id,
-            Mutation::ItemUpdateNotes { list_id, .. } => *list_id,
+            Mutation::ItemSet { list_id, .. } => *list_id,
             Mutation::ItemDelete { list_id, .. } => *list_id,
         }
     }
 
-    /// Get the mutation type as a string for logging
+    /// Names the operation and the field it sets; two fields must not share a name, or
+    /// [`Self::equals_for_dedup`] would drop one of them.
     pub fn mutation_type(&self) -> &'static str {
         match self {
             Mutation::ListAdd(_) => "ListAdd",
-            Mutation::ListUpdateName { .. } => "ListUpdateName",
-            Mutation::ListUpdatePosition { .. } => "ListUpdatePosition",
+            Mutation::ListSet { field, .. } => match field {
+                ListField::Name(_) => "ListSetName",
+                ListField::Position(_) => "ListSetPosition",
+            },
             Mutation::ListDelete(_) => "ListDelete",
             Mutation::ItemAdd(_) => "ItemAdd",
-            Mutation::ItemUpdateTitle { .. } => "ItemUpdateTitle",
-            Mutation::ItemSetComplete { .. } => "ItemSetComplete",
-            Mutation::ItemUpdatePosition { .. } => "ItemUpdatePosition",
-            Mutation::ItemUpdateNotes { .. } => "ItemUpdateNotes",
+            Mutation::ItemSet { field, .. } => match field {
+                ItemField::Title(_) => "ItemSetTitle",
+                ItemField::Completed(_) => "ItemSetCompleted",
+                ItemField::Position(_) => "ItemSetPosition",
+                ItemField::Notes(_) => "ItemSetNotes",
+            },
             Mutation::ItemDelete { .. } => "ItemDelete",
         }
     }
 
-    /// Sort mutations by dependency to ensure correct application order.
-    /// This prevents foreign key errors when syncing list+item operations together.
-    ///
-    /// Order:
-    /// 1. List additions (must come first - creates the list)
-    /// 2. List updates (after list exists)
-    /// 3. Item additions (after list exists)
-    /// 4. Item updates (after items exist)
-    /// 5. Deletions (last - cleanup operations)
+    /// Puts what a mutation needs before it, and keeps the order of mutations of the same kind: a list's
+    /// older update loses if a newer one is applied first.
     pub fn sort_by_dependency(mutations: &mut [Mutation]) {
         mutations.sort_by_key(|m| match m {
-            // Priority 0: List additions (must come first - creates the list)
-            Mutation::ListAdd(_) => (0, 0),
-
-            // Priority 1: List updates (after list exists)
-            Mutation::ListUpdateName { .. } => (1, 0),
-            Mutation::ListUpdatePosition { .. } => (1, 1),
-
-            // Priority 2: Item additions (after list exists)
-            Mutation::ItemAdd(_) => (2, 0),
-
-            // Priority 3: Item updates (after items exist)
-            Mutation::ItemUpdateTitle { .. } => (3, 0),
-            Mutation::ItemSetComplete { .. } => (3, 1),
-            Mutation::ItemUpdatePosition { .. } => (3, 2),
-            Mutation::ItemUpdateNotes { .. } => (3, 3),
-
-            // Priority 4: Deletions (last - cleanup operations)
-            Mutation::ItemDelete { .. } => (4, 0),
-            Mutation::ListDelete(_) => (4, 1), // List deletes last (CASCADE will handle items)
+            Mutation::ListAdd(_) => 0,
+            Mutation::ListSet { .. } => 1,
+            Mutation::ItemAdd(_) => 2,
+            Mutation::ItemSet { .. } => 3,
+            Mutation::ItemDelete { .. } => 4,
+            Mutation::ListDelete(_) => 5,
         });
     }
 
-    /// Compare two mutations for equality based on target ID.
-    /// Used for deduplication - two mutations targeting the same entity
-    /// are considered equal regardless of their payload values.
-    ///
-    /// Example: Two `ItemUpdateTitle` mutations for the same item ID
-    /// are equal even if they have different title values (last write wins).
+    /// Whether both do the same thing to the same target, whatever values they carry: two titles
+    /// for one item do, a title and its notes do not.
     pub fn equals_for_dedup(&self, other: &Mutation) -> bool {
-        use Mutation::*;
-        match (self, other) {
-            // List mutations
-            (ListAdd(list_a), ListAdd(list_b)) => list_a.id == list_b.id,
-            (ListUpdateName { id: id_a, .. }, ListUpdateName { id: id_b, .. }) => id_a == id_b,
-            (ListUpdatePosition { id: id_a, .. }, ListUpdatePosition { id: id_b, .. }) => id_a == id_b,
-            (ListDelete(id_a), ListDelete(id_b)) => id_a == id_b,
-
-            // Item mutations
-            (ItemAdd(item_a), ItemAdd(item_b)) => item_a.id == item_b.id,
-            (ItemUpdateTitle { id: id_a, .. }, ItemUpdateTitle { id: id_b, .. }) => id_a == id_b,
-            (ItemSetComplete { id: id_a, .. }, ItemSetComplete { id: id_b, .. }) => id_a == id_b,
-            (ItemUpdatePosition { id: id_a, .. }, ItemUpdatePosition { id: id_b, .. }) => id_a == id_b,
-            (ItemUpdateNotes { id: id_a, .. }, ItemUpdateNotes { id: id_b, .. }) => id_a == id_b,
-            (ItemDelete { id: id_a, .. }, ItemDelete { id: id_b, .. }) => id_a == id_b,
-
-            // Different types are not equal
-            _ => false,
-        }
+        self.target_id() == other.target_id() && self.mutation_type() == other.mutation_type()
     }
 
     /// The timestamp an update carries for conflict resolution; `None` for adds and deletes.
     pub fn updated_at(&self) -> Option<i64> {
         match self {
-            Mutation::ListUpdateName { updated_at, .. }
-            | Mutation::ListUpdatePosition { updated_at, .. }
-            | Mutation::ItemUpdateTitle { updated_at, .. }
-            | Mutation::ItemSetComplete { updated_at, .. }
-            | Mutation::ItemUpdatePosition { updated_at, .. }
-            | Mutation::ItemUpdateNotes { updated_at, .. } => Some(*updated_at),
+            Mutation::ListSet { updated_at, .. } | Mutation::ItemSet { updated_at, .. } => Some(*updated_at),
             Mutation::ListAdd(_) | Mutation::ListDelete(_) | Mutation::ItemAdd(_) | Mutation::ItemDelete { .. } => None,
         }
     }
@@ -648,7 +582,7 @@ pub enum WsMessage {
 
 /// The wire-protocol version this build speaks. Bump it on any change to the sync or
 /// WebSocket message shapes; clients that see a newer server version reload themselves.
-pub const PROTOCOL_VERSION: u32 = 2;
+pub const PROTOCOL_VERSION: u32 = 3;
 
 /// How a client at `client` relates to a server at `server`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -789,18 +723,10 @@ impl Mutation {
                 validate_text("list name", &list.name)?;
                 validate_position("list position", &list.position)
             }
-            Mutation::ListUpdateName { name, .. } => validate_text("list name", name),
-            Mutation::ListUpdatePosition { position, .. } => validate_position("list position", position),
+            Mutation::ListSet { field, .. } => field.validate(),
             Mutation::ListDelete(_) => Ok(()),
-            Mutation::ItemAdd(item) => {
-                validate_text("item title", &item.title)?;
-                validate_notes(&item.notes)?;
-                validate_position("item position", &item.position)
-            }
-            Mutation::ItemUpdateTitle { title, .. } => validate_text("item title", title),
-            Mutation::ItemSetComplete { .. } => Ok(()),
-            Mutation::ItemUpdatePosition { position, .. } => validate_position("item position", position),
-            Mutation::ItemUpdateNotes { notes, .. } => validate_notes(notes),
+            Mutation::ItemAdd(item) => item.clone().into_fields().iter().try_for_each(|(f, _)| f.validate()),
+            Mutation::ItemSet { field, .. } => field.validate(),
             Mutation::ItemDelete { .. } => Ok(()),
         }
     }
@@ -834,19 +760,19 @@ mod tests {
                 updated_at: 100,
                 field_times: FieldTimes::all(100),
             }),
-            Mutation::ItemSetComplete {
+            Mutation::ItemSet {
                 id: item1_id,
                 list_id,
-                completed: true,
+                field: ItemField::Completed(true),
                 updated_at: 100,
             },
             // List deletion (should be last)
             Mutation::ListDelete(list_id),
             // Item updates (should be middle)
-            Mutation::ItemUpdateTitle {
+            Mutation::ItemSet {
                 id: item2_id,
                 list_id,
-                title: "Updated".to_string(),
+                field: ItemField::Title("Updated".to_string()),
                 updated_at: 100,
             },
             // List creation (should be first!)
@@ -870,14 +796,14 @@ mod tests {
                 field_times: FieldTimes::all(100),
             }),
             // List updates (should be after list add, before items)
-            Mutation::ListUpdateName {
+            Mutation::ListSet {
                 id: list_id,
-                name: "Updated List".to_string(),
+                field: ListField::Name("Updated List".to_string()),
                 updated_at: 100,
             },
-            Mutation::ListUpdatePosition {
+            Mutation::ListSet {
                 id: list_id,
-                position: key(5.0),
+                field: ListField::Position(key(5.0)),
                 updated_at: 100,
             },
             // Item deletion (should be before list deletion)
@@ -890,19 +816,9 @@ mod tests {
         // Verify correct order
         let types: Vec<_> = mutations.iter().map(|m| m.mutation_type()).collect();
 
-        // Expected order:
-        // 1. ListAdd (priority 0)
-        // 2. ListUpdateName (priority 1.0)
-        // 3. ListUpdatePosition (priority 1.1)
-        // 4. ItemAdd x2 (priority 2)
-        // 5. ItemUpdateTitle (priority 3.0)
-        // 6. ItemSetComplete (priority 3.1)
-        // 7. ItemDelete (priority 4.0)
-        // 8. ListDelete (priority 4.1)
-
         assert_eq!(types[0], "ListAdd", "ListAdd should be first");
-        assert_eq!(types[1], "ListUpdateName", "ListUpdateName should be second");
-        assert_eq!(types[2], "ListUpdatePosition", "ListUpdatePosition should be third");
+        assert_eq!(types[1], "ListSetName", "list updates should follow list adds");
+        assert_eq!(types[2], "ListSetPosition", "updates should keep their order");
 
         // ItemAdd mutations (order among same priority is preserved)
         assert!(
@@ -910,8 +826,8 @@ mod tests {
             "ItemAdd mutations should come after list operations"
         );
 
-        assert_eq!(types[5], "ItemUpdateTitle", "ItemUpdateTitle should come after ItemAdd");
-        assert_eq!(types[6], "ItemSetComplete", "ItemSetComplete should come after updates");
+        assert_eq!(types[5], "ItemSetCompleted", "item updates should follow item adds");
+        assert_eq!(types[6], "ItemSetTitle", "updates should keep their order");
         assert_eq!(types[7], "ItemDelete", "ItemDelete should come before ListDelete");
         assert_eq!(types[8], "ListDelete", "ListDelete should be last");
     }
@@ -1112,23 +1028,23 @@ mod tests {
         let item_id = Uuid::now_v7();
         let list_id = Uuid::now_v7();
 
-        let mutation1 = Mutation::ItemUpdateTitle {
+        let mutation1 = Mutation::ItemSet {
             id: item_id,
             list_id,
-            title: "Title 1".to_string(),
+            field: ItemField::Title("Title 1".to_string()),
             updated_at: 100,
         };
 
-        let mutation2 = Mutation::ItemUpdateTitle {
+        let mutation2 = Mutation::ItemSet {
             id: item_id,
             list_id,
-            title: "Title 2".to_string(), // Different title, but same target ID
+            field: ItemField::Title("Title 2".to_string()),
             updated_at: 200,
         };
 
         assert!(
             mutation1.equals_for_dedup(&mutation2),
-            "Two UpdateTitle mutations for same item should be equal (dedup logic)"
+            "Two title changes of the same item should be equal (dedup logic)"
         );
     }
 
@@ -1137,17 +1053,17 @@ mod tests {
         let item_id = Uuid::now_v7();
         let list_id = Uuid::now_v7();
 
-        let mutation1 = Mutation::ItemUpdateTitle {
+        let mutation1 = Mutation::ItemSet {
             id: item_id,
             list_id,
-            title: "Title".to_string(),
+            field: ItemField::Title("Title".to_string()),
             updated_at: 100,
         };
 
-        let mutation2 = Mutation::ItemSetComplete {
+        let mutation2 = Mutation::ItemSet {
             id: item_id,
             list_id,
-            completed: true,
+            field: ItemField::Completed(true),
             updated_at: 100,
         };
 
@@ -1161,21 +1077,21 @@ mod tests {
     fn test_mutations_equal_list_mutations() {
         let list_id = Uuid::now_v7();
 
-        let mutation1 = Mutation::ListUpdateName {
+        let mutation1 = Mutation::ListSet {
             id: list_id,
-            name: "Name 1".to_string(),
+            field: ListField::Name("Name 1".to_string()),
             updated_at: 100,
         };
 
-        let mutation2 = Mutation::ListUpdateName {
+        let mutation2 = Mutation::ListSet {
             id: list_id,
-            name: "Name 2".to_string(),
+            field: ListField::Name("Name 2".to_string()),
             updated_at: 200,
         };
 
         assert!(
             mutation1.equals_for_dedup(&mutation2),
-            "ListUpdateName mutations for same list should be equal"
+            "ListSet mutations of the name for same list should be equal"
         );
     }
 
@@ -1221,10 +1137,10 @@ mod tests {
             field_times: FieldTimes::all(1_000),
         }];
 
-        Mutation::ItemUpdateTitle {
+        Mutation::ItemSet {
             id: item_id,
             list_id,
-            title: "New".to_string(),
+            field: ItemField::Title("New".to_string()),
             updated_at: mutation_ts,
         }
         .apply_to_items(&mut items);
@@ -1252,10 +1168,10 @@ mod tests {
             field_times: FieldTimes::all(1_000),
         }];
 
-        Mutation::ItemSetComplete {
+        Mutation::ItemSet {
             id: item_id,
             list_id,
-            completed: true,
+            field: ItemField::Completed(true),
             updated_at: mutation_ts,
         }
         .apply_to_items(&mut items);
@@ -1283,10 +1199,10 @@ mod tests {
             field_times: FieldTimes::all(1_000),
         }];
 
-        Mutation::ItemUpdatePosition {
+        Mutation::ItemSet {
             id: item_id,
             list_id,
-            position: key(5.0),
+            field: ItemField::Position(key(5.0)),
             updated_at: mutation_ts,
         }
         .apply_to_items(&mut items);
@@ -1311,9 +1227,9 @@ mod tests {
             is_default: false,
         }];
 
-        Mutation::ListUpdateName {
+        Mutation::ListSet {
             id: list_id,
-            name: "New Name".to_string(),
+            field: ListField::Name("New Name".to_string()),
             updated_at: mutation_ts,
         }
         .apply_to_lists(&mut lists);
@@ -1338,9 +1254,9 @@ mod tests {
             is_default: false,
         }];
 
-        Mutation::ListUpdatePosition {
+        Mutation::ListSet {
             id: list_id,
-            position: key(99.0),
+            field: ListField::Position(key(99.0)),
             updated_at: mutation_ts,
         }
         .apply_to_lists(&mut lists);
@@ -1852,37 +1768,37 @@ mod tests {
     // ── Per-field last-write-wins ─────────────────────────────────────────────
 
     fn title_update(item: &Item, title: &str, updated_at: i64) -> Mutation {
-        Mutation::ItemUpdateTitle {
+        Mutation::ItemSet {
             id: item.id,
             list_id: item.list_id,
-            title: title.to_string(),
+            field: ItemField::Title(title.to_string()),
             updated_at,
         }
     }
 
     fn notes_update(item: &Item, notes: &str, updated_at: i64) -> Mutation {
-        Mutation::ItemUpdateNotes {
+        Mutation::ItemSet {
             id: item.id,
             list_id: item.list_id,
-            notes: notes.to_string(),
+            field: ItemField::Notes(notes.to_string()),
             updated_at,
         }
     }
 
     fn completion(item: &Item, completed: bool, updated_at: i64) -> Mutation {
-        Mutation::ItemSetComplete {
+        Mutation::ItemSet {
             id: item.id,
             list_id: item.list_id,
-            completed,
+            field: ItemField::Completed(completed),
             updated_at,
         }
     }
 
     fn move_to(item: &Item, position: String, updated_at: i64) -> Mutation {
-        Mutation::ItemUpdatePosition {
+        Mutation::ItemSet {
             id: item.id,
             list_id: item.list_id,
-            position,
+            field: ItemField::Position(position),
             updated_at,
         }
     }
@@ -1926,15 +1842,15 @@ mod tests {
         let list = make_merge_list(Uuid::now_v7(), "Groceries", 100, 1.0);
         for at in [99, 100] {
             let mut lists = vec![list.clone()];
-            Mutation::ListUpdateName {
+            Mutation::ListSet {
                 id: list.id,
-                name: "x".into(),
+                field: ListField::Name("x".into()),
                 updated_at: at,
             }
             .apply_to_lists(&mut lists);
-            Mutation::ListUpdatePosition {
+            Mutation::ListSet {
                 id: list.id,
-                position: key(3.0),
+                field: ListField::Position(key(3.0)),
                 updated_at: at,
             }
             .apply_to_lists(&mut lists);
@@ -2156,19 +2072,19 @@ mod tests {
         assert!(Mutation::ItemAdd(bad_pos).validate().is_err());
 
         assert!(
-            Mutation::ItemUpdatePosition {
+            Mutation::ItemSet {
                 id: ok_item.id,
                 list_id,
-                position: "a00".to_string(),
+                field: ItemField::Position("a00".to_string()),
                 updated_at: 2,
             }
             .validate()
             .is_err()
         );
         assert!(
-            Mutation::ListUpdateName {
+            Mutation::ListSet {
                 id: list_id,
-                name: "a\u{0007}".to_string(),
+                field: ListField::Name("a\u{0007}".to_string()),
                 updated_at: 2,
             }
             .validate()

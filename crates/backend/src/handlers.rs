@@ -12,7 +12,8 @@ use futures::{
     stream::{SplitSink, SplitStream, StreamExt},
 };
 use shared::{
-    CreateListRequest, Mutation, PROTOCOL_VERSION, ProtocolCheck, SyncRequest, SyncResponse, WsMessage, check_protocol,
+    CreateListRequest, ItemField, Mutation, PROTOCOL_VERSION, ProtocolCheck, SyncRequest, SyncResponse, WsMessage,
+    check_protocol,
 };
 use std::{collections::HashMap, sync::Arc};
 use tracing::{debug, error, info, warn};
@@ -210,16 +211,19 @@ pub async fn update_item(
     Json(req): Json<UpdateItemRequest>,
 ) -> Result<Json<DbItem>, ApiError> {
     require_write(&token).map_err(ApiError::from)?;
-    if let Some(title) = &req.title {
-        shared::validate_text("item title", title).map_err(ApiError::BadRequest)?;
-    }
-    if let Some(position) = &req.position {
-        shared::validate_position("item position", position).map_err(ApiError::BadRequest)?;
-    }
-
-    if let Some(notes) = &req.notes {
-        shared::validate_notes(notes).map_err(ApiError::BadRequest)?;
-    }
+    let requested: Vec<ItemField> = [
+        req.title.map(ItemField::Title),
+        req.completed.map(ItemField::Completed),
+        req.position.map(ItemField::Position),
+        req.notes.map(ItemField::Notes),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    requested
+        .iter()
+        .try_for_each(ItemField::validate)
+        .map_err(ApiError::BadRequest)?;
 
     let item = state.db.get_item(id).await?.ok_or(ApiError::NotFound)?;
 
@@ -231,52 +235,19 @@ pub async fn update_item(
 
     let list_id = item.list_id;
     let updated_at = shared::next_updated_at(item.updated_at);
-    let mut mutations = Vec::new();
-
-    if let Some(title) = req.title {
-        mutations.push(Mutation::ItemUpdateTitle {
-            id,
-            list_id,
-            title,
-            updated_at,
-        });
-    }
-
-    if let Some(completed) = req.completed
-        && item.completed != completed
-    {
-        mutations.push(Mutation::ItemSetComplete {
-            id,
-            list_id,
-            completed,
-            updated_at,
-        });
-    }
-
-    if let Some(position) = req.position
-        && item.position != position
-    {
-        mutations.push(Mutation::ItemUpdatePosition {
-            id,
-            list_id,
-            position,
-            updated_at,
-        });
-    }
-
-    if let Some(notes) = req.notes
-        && item.notes != notes
-    {
-        mutations.push(Mutation::ItemUpdateNotes {
-            id,
-            list_id,
-            notes,
-            updated_at,
-        });
-    }
+    let current = item.to_item().into_fields();
+    let changed = requested
+        .into_iter()
+        .filter(|field| !current.iter().any(|(value, _)| value == field));
 
     let now = chrono::Utc::now().timestamp_millis();
-    for (idx, mutation) in mutations.into_iter().enumerate() {
+    for (idx, field) in changed.enumerate() {
+        let mutation = Mutation::ItemSet {
+            id,
+            list_id,
+            field,
+            updated_at,
+        };
         if let Some(seq) = state.db.apply_mutation(&mutation, now, "api", idx as i64).await? {
             state.broadcast_to_list(list_id, seq, "api", mutation);
         }
@@ -402,8 +373,20 @@ pub async fn sync_mutations(
         let since = req.since.unwrap_or(0);
         let rows = state.db.mutations_after_any_list(since).await?;
         let cursor = rows.last().map(|(_, id)| *id).unwrap_or(since);
+        let mut mutations: Vec<Mutation> = Vec::new();
+        let mut log: Vec<Mutation> = rows.into_iter().map(|(m, _)| m).collect();
+        if req.since.is_none() {
+            // The log alone cannot rebuild a list, because old rows are dropped from it.
+            let lists = state.db.get_all_lists().await?;
+            let items = state.db.get_all_items().await?;
+            mutations.extend(lists.iter().map(|l| Mutation::ListAdd(l.to_list())));
+            mutations.extend(items.iter().map(|i| Mutation::ItemAdd(i.to_item())));
+            log.retain(|m| matches!(m, Mutation::ListDelete(_) | Mutation::ItemDelete { .. }));
+        }
+        mutations.extend(log);
+        mutations.extend(already_deleted);
         return Ok(Json(SyncResponse {
-            mutations: rows.into_iter().map(|(m, _)| m).chain(already_deleted).collect(),
+            mutations,
             cursor,
             snapshot: None,
             reset: false,

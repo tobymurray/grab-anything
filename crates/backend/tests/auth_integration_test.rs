@@ -457,22 +457,22 @@ async fn test_sync_rejects_changes_to_an_item_in_another_list() {
 
     let id = item.id;
     let attempts = [
-        shared::Mutation::ItemUpdateTitle {
+        shared::Mutation::ItemSet {
             id,
             list_id: own,
-            title: "changed".into(),
+            field: shared::ItemField::Title("changed".into()),
             updated_at: 2,
         },
-        shared::Mutation::ItemSetComplete {
+        shared::Mutation::ItemSet {
             id,
             list_id: own,
-            completed: true,
+            field: shared::ItemField::Completed(true),
             updated_at: 2,
         },
-        shared::Mutation::ItemUpdatePosition {
+        shared::Mutation::ItemSet {
             id,
             list_id: own,
-            position: "a1".into(),
+            field: shared::ItemField::Position("a1".into()),
             updated_at: 2,
         },
         shared::Mutation::ItemDelete { id, list_id: own },
@@ -542,9 +542,9 @@ async fn an_id_shared_by_a_list_and_an_item_gives_no_hold_over_either() {
 
     let named_after_their_list = shared::Mutation::ItemAdd(item(theirs, mine));
     assert_eq!(sync(&my_token, vec![named_after_their_list]).await, StatusCode::OK);
-    let rename = shared::Mutation::ListUpdateName {
+    let rename = shared::Mutation::ListSet {
         id: theirs,
-        name: "Renamed".into(),
+        field: shared::ListField::Name("Renamed".into()),
         updated_at: i64::MAX / 2,
     };
     assert_eq!(sync(&their_token, vec![rename]).await, StatusCode::OK);
