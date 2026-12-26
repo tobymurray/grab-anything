@@ -123,8 +123,8 @@ impl Server {
         }
     }
 
-    /// Apply a change that came over a WebSocket. The caller announces it, since the handler does
-    /// that in a second step.
+    /// Apply a change that came over a WebSocket; announcing it is a step of its own, as in the
+    /// handler.
     pub async fn apply(&mut self, mutation: &Mutation, tokens: &[String]) -> Option<i64> {
         let mut allowed = false;
         for token in tokens {

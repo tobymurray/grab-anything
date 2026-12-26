@@ -106,7 +106,7 @@ pub enum Wait {
     Load,
     /// A write to storage happens.
     Disk,
-    /// The five-second timer fires.
+    /// The timer for periodic rounds fires.
     Timer,
     Connect,
     /// The server gets the connection's tokens, or its next change, or announces one.

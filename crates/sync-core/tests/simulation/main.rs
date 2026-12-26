@@ -1,7 +1,6 @@
 //! Devices with one or two tabs each, driven at random against the real backend.
 //!
-//! `SYNC_SIM_CASES` sets the number of cases and `SYNC_SIM_SEED` the seed; the same seed always
-//! gives the same cases. A failure prints the shortest steps that still fail and what they did.
+//! `SYNC_SIM_CASES` sets the number of cases and `SYNC_SIM_SEED` the seed, which fixes the cases.
 
 mod device;
 mod found;

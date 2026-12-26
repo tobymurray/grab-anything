@@ -14,8 +14,8 @@ use sync_core::{Access, CursorChange, Cursors, Effects, QueueChange, Refusal, Sc
 use uuid::Uuid;
 use wasm_bindgen::JsCast;
 
-/// What the UI reads and calls. [`SyncCore`] holds the state and decides; this feeds it events,
-/// mirrors its state into signals and carries out the [`Effects`].
+/// What the UI reads and calls: feeds events to [`SyncCore`], mirrors its state into signals and
+/// carries out the [`Effects`].
 #[derive(Clone, Copy)]
 pub struct ItemStore {
     core: StoredValue<SyncCore>,
@@ -174,7 +174,6 @@ impl ItemStore {
                 db.save(effects.save);
             }
             if !effects.queue.is_empty() {
-                // What is removed stays in the journal too until then.
                 journal_write(&effects.queue.add_to(journal_read()));
                 db.change_queue(effects.queue);
             }
@@ -190,8 +189,6 @@ impl ItemStore {
         }
     }
 
-    /// Make a change on this device: it shows at once, is stored, and reaches the server now
-    /// or whenever there is a connection.
     pub fn apply_unified_mutation(&self, mutation: Mutation) {
         if self.holds_read_only(mutation.list_id()) {
             log_debug!("⛔ Rejected {} on a read-only list", mutation.mutation_type());

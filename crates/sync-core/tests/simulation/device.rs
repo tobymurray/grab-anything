@@ -34,8 +34,8 @@ pub struct Disk {
     pub cursors: Cursors,
 }
 
-/// A write to IndexedDB that has not happened yet. A tab's writes happen in order, and are lost
-/// with the tab.
+/// A write to IndexedDB that has not happened yet; a tab's writes happen in order, and are lost
+/// with it.
 #[derive(Debug, Clone)]
 pub enum Write {
     Save(Save),
@@ -52,8 +52,8 @@ pub struct Tab {
     /// Outlives a connection.
     pub outbox: VecDeque<Mutation>,
     pub round: Option<Round>,
-    /// Lists this tab dropped. In the app each tab also holds its own copy of the tokens, so another
-    /// tab dropping a list does not stop this one from hearing that it is gone.
+    /// Lists this tab dropped: in the app each tab has its own copy of the tokens, so one that did not
+    /// drop the list still hears that it is gone.
     pub forgotten: BTreeSet<Uuid>,
     /// Items the server has told it are deleted, with their lists.
     pub told_deleted: BTreeSet<(Uuid, Uuid)>,
@@ -163,7 +163,7 @@ impl Device {
         }
     }
 
-    /// Same as `ItemStore::perform`.
+    /// Stands in for `ItemStore::perform`.
     pub fn perform(&mut self, tab: usize, effects: Effects) {
         let t = &mut self.tabs[tab];
         if !effects.save.is_empty() {
@@ -198,7 +198,7 @@ impl Device {
         self.tokens.get(&list_id)?.last().cloned()
     }
 
-    /// Like `ItemStore`, start over when the set of tokens changes.
+    /// Only the handshake presents the tokens.
     pub fn reconnect_all(&mut self) {
         for t in 0..self.tabs.len() {
             self.close_socket(t);
@@ -212,7 +212,7 @@ impl Device {
         self.unannounced.extend(socket.and_then(|s| s.unannounced));
     }
 
-    /// Same as `ItemStore::run_sync` and `sync_round`, one request at a time.
+    /// Stands in for `ItemStore::run_sync` and `sync_round`, one request at a time.
     pub fn start_round(&mut self, tab: usize, scope: Scope) {
         let access = Access {
             usable: self.tokens.keys().copied().collect(),
@@ -313,7 +313,7 @@ impl Device {
     }
 }
 
-/// The first token of a list made here. The real one is random, and stored before it is used.
+/// The first token of a list made here; the real one is random.
 pub fn claim(list_id: Uuid) -> String {
     format!("claim-{}", list_id.simple())
 }

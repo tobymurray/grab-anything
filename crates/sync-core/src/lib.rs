@@ -1,5 +1,5 @@
 //! The client's sync state and rules, without the browser: events go in, and the [`Effects`]
-//! to carry out come back. Times and ids are passed in, and nothing here waits or draws.
+//! to carry out come back.
 
 mod effects;
 
@@ -9,8 +9,8 @@ use shared::{Item, List, Mutation, Snapshot, SyncResponse};
 use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
-/// Per-list position in the server's numbering of changes (`list_seq`). A list without one
-/// needs a snapshot.
+/// Per-list position in the server's numbering of changes (`list_seq`); a list without one needs a
+/// snapshot.
 pub type Cursors = BTreeMap<Uuid, i64>;
 
 /// What this device's storage held when the tab started.
@@ -85,8 +85,8 @@ pub struct SyncCore {
     stored_queue: Vec<Mutation>,
     cursors: Cursors,
     /// Items the server has said are deleted, each with its list, since a message it sent before a
-    /// deletion can arrive after it and still carry the item. Our own unsent deletions are not
-    /// included: the server may refuse them.
+    /// deletion can arrive after it and still carry the item; not our own unsent deletions, which the
+    /// server may refuse.
     deleted: BTreeSet<(Uuid, Uuid)>,
     /// The highest number announced for each list, which can be past its cursor.
     announced: Cursors,
@@ -122,7 +122,7 @@ impl SyncCore {
         self.restored
     }
 
-    /// Take in what storage held. Changes made before it was read are kept.
+    /// Take in what storage held, keeping changes made before it was read.
     pub fn restore(&mut self, stored: Stored) -> Effects {
         self.stored_cursors = stored.cursors.clone();
         self.cursors = stored.cursors;
@@ -146,8 +146,8 @@ impl SyncCore {
         }
     }
 
-    /// Drop what a closed tab left behind of a list this device has lost since. A list it can still
-    /// reach may only be missing because saving it was interrupted.
+    /// Drop what a closed tab left behind of a list this device has lost since, but not of one it can
+    /// still reach, which may only be missing because saving it was interrupted.
     fn drop_leftovers(&mut self, with_access: &BTreeSet<Uuid>, touched: &mut Touched) {
         let deletions = self.queue.iter().filter(|m| matches!(m, Mutation::ListDelete(_)));
         let mut known = with_access.clone();
@@ -168,7 +168,7 @@ impl SyncCore {
         self.last_stamp
     }
 
-    /// A change made on this device. An invalid one has no effects.
+    /// A change made on this device; an invalid one has no effects.
     pub fn edit(&mut self, mutation: Mutation) -> Effects {
         if mutation.validate().is_err() {
             return Effects::default();
@@ -183,7 +183,7 @@ impl SyncCore {
         }
     }
 
-    /// Delete a list for everyone. Its unsent changes are dropped: the server would refuse them.
+    /// Delete a list for everyone, and drop its unsent changes, which the server would refuse.
     pub fn delete_list(&mut self, list_id: Uuid) -> Effects {
         self.queue.retain(|m| m.list_id() != list_id);
         self.edit(Mutation::ListDelete(list_id))
@@ -220,8 +220,8 @@ impl SyncCore {
             return self.forget_list(list_id);
         }
         let cursor = self.cursors.get(&list_id).copied();
-        // It may since have been undone: a deleted item would come back, and an add of one that is
-        // still queued here has to stay queued to be answered with the deletion. Only deletions last.
+        // Only a deletion cannot have been undone since: an add could bring back a deleted item, or leave
+        // the queue before the server answers it with the deletion.
         if cursor.is_some_and(|c| seq <= c) && !matches!(mutation, Mutation::ItemDelete { .. }) {
             return Effects::default();
         }
@@ -244,8 +244,8 @@ impl SyncCore {
         }
     }
 
-    /// The lists to sync now, or `None` if no round can or need run. A round that starts must end
-    /// with [`Self::end_round`].
+    /// The lists to sync now, in a round that must end with [`Self::end_round`], or `None` if no round
+    /// can or need run.
     pub fn begin_round(&mut self, scope: Scope, access: &Access) -> Option<Vec<Uuid>> {
         if !self.restored {
             return None;
@@ -267,8 +267,8 @@ impl SyncCore {
         self.round_running.then_some(targets)
     }
 
-    /// What to register with the server for a list this device has no token for. A deleted list
-    /// has to be there to be deleted: an earlier registration may have got through unanswered.
+    /// What to register with the server for a list this device has no token for, even a deleted one:
+    /// an earlier registration may have got through unanswered.
     pub fn list_to_register(&self, list_id: Uuid) -> Option<List> {
         let queued = self.queue.iter().find_map(|m| match m {
             Mutation::ListAdd(l) if l.id == list_id => Some(l.clone()),
@@ -294,8 +294,8 @@ impl SyncCore {
         self.full_round_owed = true;
     }
 
-    /// The next request for a list. Changes queued before the list became read-only fail here;
-    /// the snapshot asked for then undoes them locally.
+    /// The next request for a list; changes queued before it became read-only fail here, and the
+    /// snapshot asked for then undoes them locally.
     pub fn request(&mut self, list_id: Uuid, read_only: bool) -> (Request, Effects) {
         let mut mutations: Vec<Mutation> = self.queue.iter().filter(|m| m.list_id() == list_id).cloned().collect();
         Mutation::sort_by_dependency(&mut mutations);
@@ -313,8 +313,8 @@ impl SyncCore {
         (request, effects)
     }
 
-    /// The server's answer to `request`. A read-only list has no local changes worth keeping, so
-    /// a snapshot replaces it.
+    /// The server's answer to `request`; a snapshot replaces a read-only list, which has no local
+    /// changes worth keeping.
     pub fn answered(&mut self, request: Request, answer: Result<SyncResponse, Refusal>, read_only: bool) -> Effects {
         let Request { list_id, mutations, .. } = request;
         match answer {
@@ -378,8 +378,7 @@ impl SyncCore {
         self.apply(mutation, touched);
     }
 
-    /// The one way a change reaches the lists and items, wherever it came from. A deleted list
-    /// takes its items along.
+    /// The one way a change reaches the lists and items; a deleted list takes its items along.
     fn apply(&mut self, mutation: &Mutation, touched: &mut Touched) {
         mutation.apply_to_lists(&mut self.lists);
         mutation.apply_to_items(&mut self.items);

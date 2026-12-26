@@ -30,7 +30,7 @@ pub struct Save {
     /// `items` holds every item of this list: delete the others, which another tab may have saved
     /// without this one knowing.
     pub whole_list: Option<Uuid>,
-    /// One for each list with rows here. Store these only once the rows are safe.
+    /// One for each list with rows here, to store only once the rows are safe.
     pub cursors: Vec<CursorChange>,
 }
 
@@ -40,8 +40,8 @@ impl Save {
     }
 }
 
-/// A change to the stored queue. Every open tab shares that queue, so a tab may only take out
-/// what it put in or loaded.
+/// A change to the stored queue, which every open tab shares: a tab may only take out what it put
+/// in or loaded.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct QueueChange {
     pub removed: Vec<Mutation>,
@@ -76,10 +76,6 @@ impl QueueChange {
 }
 
 /// What a tab knew of a list before and after the rows it saves; `None` calls for a snapshot.
-///
-/// Tabs share the stored rows, and one that is behind can put back an older row. So a stored
-/// cursor only goes up if no other tab moved it, and otherwise ends at the lower of the two: one
-/// that is too low costs a replay on the next start, one that is too high hides changes for good.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CursorChange {
     pub list_id: Uuid,
@@ -88,6 +84,8 @@ pub struct CursorChange {
 }
 
 impl CursorChange {
+    /// Once another tab has moved the cursor either may have put back older rows, and a cursor that is
+    /// too low only costs a replay, while one that is too high hides changes for good.
     pub fn apply_to(&self, stored: &mut Cursors) {
         let current = stored.get(&self.list_id).copied();
         let cursor = if current == self.before {
