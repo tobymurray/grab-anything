@@ -883,6 +883,10 @@ impl ItemStore {
     /// Stop using a token the server refused; the list's next best one takes over.
     async fn reject_token(&self, list_id: Uuid, token: String, permanent: bool) {
         let stored = self.stored_tokens(list_id).await;
+        if !self.tokens.with_untracked(|t| t.contains_key(&list_id)) {
+            // Forgotten in the meantime; what was read from storage must not bring it back.
+            return;
+        }
         let change = TokenChange::Reject(token);
         self.update_tokens(list_id, |held| {
             held.merge(stored);

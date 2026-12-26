@@ -1,5 +1,5 @@
 use crate::{
-    list_tokens::{HeldToken, ListTokens, TokenChange},
+    list_tokens::{ListTokens, TokenChange},
     log_debug,
 };
 use futures::{
@@ -9,51 +9,20 @@ use futures::{
 use indexed_db::{Database, Error as DbError, Factory};
 use leptos::task::spawn_local;
 use serde_wasm_bindgen;
-use shared::{Item, List, Mutation, Permission};
+use shared::{Item, List, Mutation};
 use std::collections::HashMap;
 use uuid::Uuid;
 use web_sys::wasm_bindgen::JsValue;
 
-/// Schema version; bumping it discards items, lists and the pending queue (positions became order keys at 6).
-pub const DB_VERSION: u32 = 6;
+/// Schema version; bumping it discards everything this browser stored, tokens included (a list got
+/// several tokens at 7).
+pub const DB_VERSION: u32 = 7;
 
 /// The record of a list's tokens in the `tokens` store.
 #[derive(serde::Serialize, serde::Deserialize)]
-#[serde(from = "TokenRecord")]
 struct StoredTokens {
     list_id: Uuid,
     tokens: ListTokens,
-}
-
-/// A record as it may be stored: before a list could have several tokens it held only one.
-#[derive(serde::Deserialize)]
-struct TokenRecord {
-    list_id: Uuid,
-    #[serde(default)]
-    tokens: ListTokens,
-    token: Option<String>,
-    permission: Option<String>,
-}
-
-impl From<TokenRecord> for StoredTokens {
-    fn from(record: TokenRecord) -> Self {
-        let mut tokens = record.tokens;
-        if let Some(token) = record.token {
-            tokens.apply(TokenChange::Add(HeldToken {
-                token,
-                permission: record
-                    .permission
-                    .and_then(|p| p.parse().ok())
-                    .unwrap_or(Permission::Read),
-                expires_at: None,
-                rejected: false,
-            }));
-        }
-        Self {
-            list_id: record.list_id,
-            tokens,
-        }
-    }
 }
 
 fn read_tokens(record: JsValue) -> Option<StoredTokens> {
@@ -119,10 +88,12 @@ impl DbService {
                     let db = evt.database();
 
                     if evt.old_version() > 0 && evt.old_version() < DB_VERSION {
-                        for name in ["store", "lists", "pending_mutations"] {
-                            if db.object_store_names().iter().any(|n| n == name) {
-                                let _ = db.delete_object_store(name);
-                            }
+                        for name in db.object_store_names() {
+                            let _ = db.delete_object_store(&name);
+                        }
+                        // Its journal of pending changes would bring back lists that have no token now.
+                        if let Some(storage) = web_sys::window().and_then(|w| w.local_storage().ok().flatten()) {
+                            let _ = storage.clear();
                         }
                     }
 
@@ -552,6 +523,8 @@ impl DbService {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::list_tokens::HeldToken;
+    use shared::Permission;
 
     fn parse(json: serde_json::Value) -> StoredTokens {
         serde_json::from_value(json).expect("deserialize StoredTokens")
@@ -579,16 +552,5 @@ mod tests {
         };
         let back = parse(serde_json::to_value(&record).unwrap());
         assert_eq!((back.list_id, back.tokens), (list_id, tokens));
-    }
-
-    #[test]
-    fn a_record_of_a_single_token_is_still_read() {
-        for (permission, writable) in [("write", true), ("Write", true), ("read", false)] {
-            let record = parse(serde_json::json!({
-                "list_id": Uuid::now_v7(), "token": "t", "permission": permission, "created_at": 0
-            }));
-            assert_eq!(record.tokens.best().map(|t| t.token.as_str()), Some("t"));
-            assert_eq!(record.tokens.can_write(), writable);
-        }
     }
 }

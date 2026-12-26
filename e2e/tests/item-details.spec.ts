@@ -199,7 +199,7 @@ test("items and unsynced changes stored before notes existed are kept", async ({
   await page.evaluate(async (milk) => {
     localStorage.setItem("pending_mutations_journal:v1", JSON.stringify([{ ItemAdd: milk }]));
     await new Promise<void>((resolve, reject) => {
-      const open = indexedDB.open("database", 6);
+      const open = indexedDB.open("database");
       open.onerror = () => reject(open.error);
       open.onsuccess = () => {
         const tx = open.result.transaction("store", "readwrite");

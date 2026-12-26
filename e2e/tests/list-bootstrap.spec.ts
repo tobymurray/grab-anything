@@ -57,7 +57,7 @@ test.describe("List bootstrap under enforced auth", () => {
     await page.evaluate(
       (id) =>
         new Promise<void>((resolve, reject) => {
-          const open = indexedDB.open("database", 6);
+          const open = indexedDB.open("database");
           open.onerror = () => reject(open.error);
           open.onsuccess = () => {
             const tx = open.result.transaction("tokens", "readwrite");

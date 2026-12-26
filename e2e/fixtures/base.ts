@@ -177,7 +177,7 @@ export async function seedListWithToken(
   await page.evaluate(
     ({ listId, listName, token }) => {
       return new Promise<void>((resolve, reject) => {
-        const req = indexedDB.open("database", 6);
+        const req = indexedDB.open("database");
         req.onerror = () => reject(req.error);
         req.onsuccess = () => {
           const db = req.result;
@@ -213,7 +213,7 @@ export async function seedListWithToken(
 export async function getTokenForList(page: Page, listId: string): Promise<string | null> {
   return page.evaluate(async (id) => {
     return new Promise<string | null>((resolve) => {
-      const req = indexedDB.open("database", 6);
+      const req = indexedDB.open("database");
       req.onsuccess = () => {
         const db = req.result;
         if (!db.objectStoreNames.contains("tokens")) { resolve(null); return; }
