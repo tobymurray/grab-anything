@@ -19,6 +19,13 @@ pub struct StoredToken {
     pub created_at: i64,
 }
 
+/// The stored queue is shared by every open tab, so one tab may only take out what it put in or loaded.
+pub fn change_pending(mut stored: Vec<Mutation>, removed: &[Mutation], added: &[Mutation]) -> Vec<Mutation> {
+    stored.retain(|m| !removed.contains(m) && !added.contains(m));
+    stored.extend_from_slice(added);
+    stored
+}
+
 /// Requests for the DB task
 #[derive(Clone)]
 pub enum DbRequest {
@@ -26,20 +33,19 @@ pub enum DbRequest {
     Update(Item),
     Delete(Uuid),
     LoadAll(mpsc::UnboundedSender<Vec<Item>>),
-    /// Save pending mutations to survive browser reload
-    SavePendingMutations(Vec<Mutation>),
+    /// Change the stored queue of pending mutations, keeping what other tabs put there
+    ChangePendingMutations {
+        removed: Vec<Mutation>,
+        added: Vec<Mutation>,
+    },
     /// Load pending mutations on startup
     LoadPendingMutations(mpsc::UnboundedSender<Vec<Mutation>>),
-    /// Clear pending mutations after successful sync
-    ClearPendingMutations,
     /// Add a single list to IndexedDB
     AddList(List),
     /// Update a single list in IndexedDB
     UpdateList(List),
     /// Delete a single list from IndexedDB
     DeleteList(Uuid),
-    /// Save lists to IndexedDB
-    SaveLists(Vec<List>),
     /// Load lists from IndexedDB
     LoadLists(mpsc::UnboundedSender<Vec<List>>),
     /// Save capability token for a list
@@ -191,17 +197,23 @@ impl DbService {
                             })
                             .await;
                     }
-                    DbRequest::SavePendingMutations(mutations) => {
-                        log_debug!("💾 Saving {} pending mutations to IndexedDB", mutations.len());
+                    DbRequest::ChangePendingMutations { removed, added } => {
+                        log_debug!("💾 Pending mutations: -{} +{}", removed.len(), added.len());
                         let _ = db
                             .transaction(&["pending_mutations"])
                             .rw()
                             .run(|tx| async move {
+                                let store = tx.object_store("pending_mutations")?;
+                                let key = JsValue::from_str("pending");
+                                let stored = store
+                                    .get(&key)
+                                    .await?
+                                    .and_then(|v| serde_wasm_bindgen::from_value(v).ok())
+                                    .unwrap_or_default();
+                                let mutations = change_pending(stored, &removed, &added);
                                 let js_val =
                                     serde_wasm_bindgen::to_value(&mutations).expect("Mutation serialization failed");
-                                tx.object_store("pending_mutations")?
-                                    .put_kv(&JsValue::from_str("pending"), &js_val)
-                                    .await?;
+                                store.put_kv(&key, &js_val).await?;
                                 log_debug!("✅ Pending mutations saved");
                                 Ok::<(), DbError<()>>(())
                             })
@@ -247,20 +259,6 @@ impl DbService {
                             })
                             .await;
                     }
-                    DbRequest::ClearPendingMutations => {
-                        log_debug!("🗑️  Clearing pending mutations from IndexedDB");
-                        let _ = db
-                            .transaction(&["pending_mutations"])
-                            .rw()
-                            .run(|tx| async move {
-                                tx.object_store("pending_mutations")?
-                                    .delete(&JsValue::from_str("pending"))
-                                    .await?;
-                                log_debug!("✅ Pending mutations cleared");
-                                Ok::<(), DbError<()>>(())
-                            })
-                            .await;
-                    }
                     DbRequest::AddList(list) => {
                         log_debug!("💾 Adding list: {:?} ({})", list.id, list.name);
                         let _ = db
@@ -297,26 +295,6 @@ impl DbService {
                                     .delete(&JsValue::from_str(&id.to_string()))
                                     .await?;
                                 log_debug!("✅ List deleted from IndexedDB");
-                                Ok::<(), DbError<()>>(())
-                            })
-                            .await;
-                    }
-                    DbRequest::SaveLists(lists) => {
-                        log_debug!("💾 Saving {} lists to IndexedDB", lists.len());
-                        let _ = db
-                            .transaction(&["lists"])
-                            .rw()
-                            .run(|tx| async move {
-                                // Clear existing lists
-                                tx.object_store("lists")?.clear().await?;
-
-                                // Add all lists
-                                for list in lists {
-                                    let js_val =
-                                        serde_wasm_bindgen::to_value(&list).expect("List serialization failed");
-                                    tx.object_store("lists")?.add(&js_val).await?;
-                                }
-                                log_debug!("✅ Lists saved to IndexedDB");
                                 Ok::<(), DbError<()>>(())
                             })
                             .await;
@@ -505,11 +483,10 @@ impl DbService {
         });
     }
 
-    /// Save pending mutations to IndexedDB (for offline persistence)
-    pub fn save_pending_mutations(&self, mutations: Vec<Mutation>) {
+    pub fn change_pending_mutations(&self, removed: Vec<Mutation>, added: Vec<Mutation>) {
         let tx = self.sender.clone();
         spawn_local(async move {
-            let _ = tx.unbounded_send(DbRequest::SavePendingMutations(mutations));
+            let _ = tx.unbounded_send(DbRequest::ChangePendingMutations { removed, added });
         });
     }
 
@@ -522,14 +499,6 @@ impl DbService {
             if let Some(mutations) = resp_rx.next().await {
                 callback(mutations);
             }
-        });
-    }
-
-    /// Clear pending mutations from IndexedDB after successful sync
-    pub fn clear_pending_mutations(&self) {
-        let tx = self.sender.clone();
-        spawn_local(async move {
-            let _ = tx.unbounded_send(DbRequest::ClearPendingMutations);
         });
     }
 
@@ -554,14 +523,6 @@ impl DbService {
         let tx = self.sender.clone();
         spawn_local(async move {
             let _ = tx.unbounded_send(DbRequest::DeleteList(id));
-        });
-    }
-
-    /// Save lists to IndexedDB
-    pub fn save_lists(&self, lists: Vec<List>) {
-        let tx = self.sender.clone();
-        spawn_local(async move {
-            let _ = tx.unbounded_send(DbRequest::SaveLists(lists));
         });
     }
 

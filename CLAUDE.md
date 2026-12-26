@@ -230,6 +230,8 @@ queued, mirroring the server's rules.
 - Sync cursors live in `localStorage` (`sync_cursors:v2`), as does a synchronous journal of
   the pending queue (`pending_mutations_journal:v1`) that survives a reload racing an
   IndexedDB write
+- Every open tab shares this storage and only knows its own lists and edits, so write single
+  records or changes (`change_pending`), never a whole collection from memory
 
 **Backend: SQLite** (`backend/src/db.rs`)
 - Five tables:
