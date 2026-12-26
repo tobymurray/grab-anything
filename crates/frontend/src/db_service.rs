@@ -11,6 +11,7 @@ use leptos::task::spawn_local;
 use serde_wasm_bindgen;
 use shared::{Item, List, Mutation};
 use std::collections::HashMap;
+use sync_core::{QueueChange, Save};
 use uuid::Uuid;
 use web_sys::wasm_bindgen::JsValue;
 
@@ -31,32 +32,14 @@ fn read_tokens(record: JsValue) -> Option<StoredTokens> {
         .ok()
 }
 
-/// The stored queue is shared by every open tab, so one tab may only take out what it put in or loaded.
-pub fn change_pending(mut stored: Vec<Mutation>, removed: &[Mutation], added: &[Mutation]) -> Vec<Mutation> {
-    stored.retain(|m| !removed.contains(m) && !added.contains(m));
-    stored.extend_from_slice(added);
-    stored
-}
-
 /// Requests for the DB task
 pub enum DbRequest {
-    Add(Item),
-    Update(Item),
-    Delete(Uuid),
+    Save(Save),
     LoadAll(mpsc::UnboundedSender<Vec<Item>>),
     /// Change the stored queue of pending mutations, keeping what other tabs put there
-    ChangePendingMutations {
-        removed: Vec<Mutation>,
-        added: Vec<Mutation>,
-    },
+    ChangeQueue(QueueChange),
     /// Load pending mutations on startup
     LoadPendingMutations(mpsc::UnboundedSender<Vec<Mutation>>),
-    /// Add a single list to IndexedDB
-    AddList(List),
-    /// Update a single list in IndexedDB
-    UpdateList(List),
-    /// Delete a single list from IndexedDB
-    DeleteList(Uuid),
     /// Load lists from IndexedDB
     LoadLists(mpsc::UnboundedSender<Vec<List>>),
     ChangeTokens(Uuid, TokenChange),
@@ -132,43 +115,31 @@ impl DbService {
 
             while let Some(req) = rx.next().await {
                 match req {
-                    DbRequest::Add(item) => {
-                        log_debug!("💾 Adding item: {:?} ({})", item.id, item.title);
+                    DbRequest::Save(save) => {
+                        log_debug!(
+                            "💾 Saving {} lists, {} items; deleting {}",
+                            save.lists.len(),
+                            save.items.len(),
+                            save.gone.len()
+                        );
                         let _ = db
-                            .transaction(&["store"])
+                            .transaction(&["lists", "store"])
                             .rw()
                             .run(|tx| async move {
-                                let js_val = serde_wasm_bindgen::to_value(&item).expect("Item serialization failed");
-                                log_debug!("📝 Serialized item for storage");
-                                tx.object_store("store")?.add(&js_val).await?;
-                                log_debug!("✅ Item added to IndexedDB");
-                                Ok::<(), DbError<()>>(())
-                            })
-                            .await;
-                    }
-                    DbRequest::Update(item) => {
-                        log_debug!("📝 Updating item: {:?} ({})", item.id, item.title);
-                        let _ = db
-                            .transaction(&["store"])
-                            .rw()
-                            .run(|tx| async move {
-                                let js_val = serde_wasm_bindgen::to_value(&item).expect("Item serialization failed");
-                                tx.object_store("store")?.put(&js_val).await?;
-                                log_debug!("✅ Item updated in IndexedDB");
-                                Ok::<(), DbError<()>>(())
-                            })
-                            .await;
-                    }
-                    DbRequest::Delete(id) => {
-                        log_debug!("🗑️  Deleting item: {:?}", id);
-                        let _ = db
-                            .transaction(&["store"])
-                            .rw()
-                            .run(move |tx| async move {
-                                tx.object_store("store")?
-                                    .delete(&JsValue::from_str(&id.to_string()))
-                                    .await?;
-                                log_debug!("✅ Item deleted from IndexedDB");
+                                let (lists, items) = (tx.object_store("lists")?, tx.object_store("store")?);
+                                for list in &save.lists {
+                                    let row = serde_wasm_bindgen::to_value(list).expect("List serialization failed");
+                                    lists.put(&row).await?;
+                                }
+                                for item in &save.items {
+                                    let row = serde_wasm_bindgen::to_value(item).expect("Item serialization failed");
+                                    items.put(&row).await?;
+                                }
+                                for id in &save.gone {
+                                    let key = JsValue::from_str(&id.to_string());
+                                    lists.delete(&key).await?;
+                                    items.delete(&key).await?;
+                                }
                                 Ok::<(), DbError<()>>(())
                             })
                             .await;
@@ -206,8 +177,12 @@ impl DbService {
                             })
                             .await;
                     }
-                    DbRequest::ChangePendingMutations { removed, added } => {
-                        log_debug!("💾 Pending mutations: -{} +{}", removed.len(), added.len());
+                    DbRequest::ChangeQueue(change) => {
+                        log_debug!(
+                            "💾 Pending mutations: -{} +{}",
+                            change.removed.len(),
+                            change.added.len()
+                        );
                         let _ = db
                             .transaction(&["pending_mutations"])
                             .rw()
@@ -219,7 +194,7 @@ impl DbService {
                                     .await?
                                     .and_then(|v| serde_wasm_bindgen::from_value(v).ok())
                                     .unwrap_or_default();
-                                let mutations = change_pending(stored, &removed, &added);
+                                let mutations = change.apply_to(stored);
                                 let js_val =
                                     serde_wasm_bindgen::to_value(&mutations).expect("Mutation serialization failed");
                                 store.put_kv(&key, &js_val).await?;
@@ -264,46 +239,6 @@ impl DbService {
                                 };
 
                                 let _ = resp_tx.unbounded_send(mutations);
-                                Ok::<(), DbError<()>>(())
-                            })
-                            .await;
-                    }
-                    DbRequest::AddList(list) => {
-                        log_debug!("💾 Adding list: {:?} ({})", list.id, list.name);
-                        let _ = db
-                            .transaction(&["lists"])
-                            .rw()
-                            .run(|tx| async move {
-                                let js_val = serde_wasm_bindgen::to_value(&list).expect("List serialization failed");
-                                tx.object_store("lists")?.put(&js_val).await?;
-                                log_debug!("✅ List added to IndexedDB");
-                                Ok::<(), DbError<()>>(())
-                            })
-                            .await;
-                    }
-                    DbRequest::UpdateList(list) => {
-                        log_debug!("📝 Updating list: {:?} ({})", list.id, list.name);
-                        let _ = db
-                            .transaction(&["lists"])
-                            .rw()
-                            .run(|tx| async move {
-                                let js_val = serde_wasm_bindgen::to_value(&list).expect("List serialization failed");
-                                tx.object_store("lists")?.put(&js_val).await?;
-                                log_debug!("✅ List updated in IndexedDB");
-                                Ok::<(), DbError<()>>(())
-                            })
-                            .await;
-                    }
-                    DbRequest::DeleteList(id) => {
-                        log_debug!("🗑️  Deleting list: {:?}", id);
-                        let _ = db
-                            .transaction(&["lists"])
-                            .rw()
-                            .run(move |tx| async move {
-                                tx.object_store("lists")?
-                                    .delete(&JsValue::from_str(&id.to_string()))
-                                    .await?;
-                                log_debug!("✅ List deleted from IndexedDB");
                                 Ok::<(), DbError<()>>(())
                             })
                             .await;
@@ -408,24 +343,10 @@ impl DbService {
         Self { sender: tx }
     }
 
-    pub fn add(&self, item: Item) {
+    pub fn save(&self, save: Save) {
         let tx = self.sender.clone();
         spawn_local(async move {
-            let _ = tx.unbounded_send(DbRequest::Add(item));
-        });
-    }
-
-    pub fn update(&self, item: Item) {
-        let tx = self.sender.clone();
-        spawn_local(async move {
-            let _ = tx.unbounded_send(DbRequest::Update(item));
-        });
-    }
-
-    pub fn delete(&self, id: Uuid) {
-        let tx = self.sender.clone();
-        spawn_local(async move {
-            let _ = tx.unbounded_send(DbRequest::Delete(id));
+            let _ = tx.unbounded_send(DbRequest::Save(save));
         });
     }
 
@@ -440,10 +361,10 @@ impl DbService {
         });
     }
 
-    pub fn change_pending_mutations(&self, removed: Vec<Mutation>, added: Vec<Mutation>) {
+    pub fn change_queue(&self, change: QueueChange) {
         let tx = self.sender.clone();
         spawn_local(async move {
-            let _ = tx.unbounded_send(DbRequest::ChangePendingMutations { removed, added });
+            let _ = tx.unbounded_send(DbRequest::ChangeQueue(change));
         });
     }
 
@@ -456,30 +377,6 @@ impl DbService {
             if let Some(mutations) = resp_rx.next().await {
                 callback(mutations);
             }
-        });
-    }
-
-    /// Add a single list to IndexedDB
-    pub fn add_list(&self, list: List) {
-        let tx = self.sender.clone();
-        spawn_local(async move {
-            let _ = tx.unbounded_send(DbRequest::AddList(list));
-        });
-    }
-
-    /// Update a single list in IndexedDB
-    pub fn update_list(&self, list: List) {
-        let tx = self.sender.clone();
-        spawn_local(async move {
-            let _ = tx.unbounded_send(DbRequest::UpdateList(list));
-        });
-    }
-
-    /// Delete a single list from IndexedDB
-    pub fn delete_list(&self, id: Uuid) {
-        let tx = self.sender.clone();
-        spawn_local(async move {
-            let _ = tx.unbounded_send(DbRequest::DeleteList(id));
         });
     }
 
