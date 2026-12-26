@@ -86,6 +86,25 @@ async function pendingCount(page: Page): Promise<number> {
   return page.evaluate(() => JSON.parse(localStorage.getItem("pending_mutations_journal:v1") ?? "[]").length);
 }
 
+async function isStored(page: Page, listId: string): Promise<boolean> {
+  return page.evaluate(
+    (id) =>
+      new Promise<boolean>((resolve, reject) => {
+        const open = indexedDB.open("database");
+        open.onerror = () => reject(open.error);
+        open.onsuccess = () => {
+          const get = open.result.transaction("lists").objectStore("lists").get(id);
+          get.onsuccess = () => {
+            open.result.close();
+            resolve(get.result !== undefined);
+          };
+          get.onerror = () => reject(get.error);
+        };
+      }),
+    listId
+  );
+}
+
 const readOnlyBadge = ".header .read-only-badge";
 const addInput = 'input[aria-label="New item"]';
 
@@ -186,7 +205,8 @@ test.describe("Read-only share links", () => {
     await expect(card.locator(".confirm-delete")).toContainText("from this device");
     await card.locator("button.confirm-yes").click();
     await expect(card).toHaveCount(0);
-    expect(await getTokenForList(page, listId)).toBeNull();
+    // The removal reaches storage after the card is gone.
+    await expect.poll(() => getTokenForList(page, listId)).toBeNull();
 
     await page.reload();
     await waitForApp(page);
@@ -266,5 +286,49 @@ test.describe("Read-only share links", () => {
     await expect(item(page, "Milk")).toBeVisible();
     await expect(item(page, "Unsaved")).toHaveCount(0, { timeout: 15_000 });
     expect(await serverTitles(owner)).toEqual(["Milk"]);
+  });
+
+  test("a read link accepted in one tab keeps the write access another tab just got", async ({ context }) => {
+    const { listId, owner } = await serverList();
+    const [first, second] = [await context.newPage(), await context.newPage()];
+    // Both tabs load before either has a token.
+    for (const [tab, permission] of [[first, "write"], [second, "read"]] as const) {
+      await tab.goto(`/join#${await mint(listId, owner, permission)}`);
+      await tab.locator("button.join-accept").waitFor({ timeout: 15_000 });
+    }
+    for (const tab of [first, second]) {
+      await tab.locator("button.join-accept").click();
+      await expect(item(tab, "Milk")).toBeVisible({ timeout: 15_000 });
+    }
+    for (const tab of [first, second]) {
+      await tab.reload();
+      await expect(item(tab, "Milk")).toBeVisible({ timeout: 15_000 });
+      await expectWritable(tab);
+    }
+  });
+
+  test("a list removed in one tab never comes back editable", async ({ context }) => {
+    const { listId, name, owner } = await serverList();
+    const open = await context.newPage();
+    await acceptLink(open, `/join#${await mint(listId, owner, "read")}`);
+    await expect(open.locator('[data-ws-state="authenticated"]')).toBeVisible({ timeout: 15_000 });
+
+    const other = await context.newPage();
+    await other.goto("/");
+    const card = other.locator(".list-card", { hasText: name });
+    await card.locator("button.delete-button").click();
+    await card.locator("button.confirm-yes").click();
+    await expect(card).toHaveCount(0);
+
+    // The tab that still shows the list saves it again.
+    const rename = { ListUpdateName: { id: listId, name: "Renamed", updated_at: Date.now() + 1000 } };
+    expect((await post("sync", owner, { mutations: [rename], since: 0 })).status).toBe(200);
+    await expect(open.locator(".header h1")).toHaveText("Renamed", { timeout: 10_000 });
+    await expect.poll(() => isStored(open, listId)).toBe(true);
+    await open.close();
+
+    await other.goto(`/list/${listId}`);
+    await expect(other.locator(readOnlyBadge)).toBeVisible({ timeout: 15_000 });
+    await expect(other.locator(addInput)).toBeHidden();
   });
 });

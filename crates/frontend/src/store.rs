@@ -841,6 +841,10 @@ impl ItemStore {
                     self.unclaimable_lists.update_value(|u| {
                         u.insert(list_id);
                     });
+                    // Edits could never sync, so do not offer any.
+                    self.read_only_lists.update(|r| {
+                        r.insert(list_id);
+                    });
                 } else {
                     log_debug!("⚠️  Could not mint bootstrap token for {}: {}", list_id, e);
                 }
@@ -1307,6 +1311,16 @@ impl ItemStore {
         leptos::task::spawn_local(async move {
             while !store.storage_ready.get_value() {
                 gloo_timers::future::TimeoutFuture::new(50).await;
+            }
+            // Another tab may have stored a better token since this one loaded.
+            let (tx, rx) = futures::channel::oneshot::channel();
+            store.db.with_value(|db| {
+                db.load_token(list_id, move |stored| {
+                    let _ = tx.send(stored);
+                });
+            });
+            if let Ok(Some(stored)) = rx.await {
+                store.remember_token(list_id, stored.token, stored.permission);
             }
             let held = match store.tokens_by_list.with_untracked(|t| t.get(&list_id).cloned()) {
                 Some(held) => match store.sync.token_info(&held).await {
