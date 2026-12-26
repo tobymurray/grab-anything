@@ -37,9 +37,9 @@ pub struct Disk {
 /// A write to IndexedDB that has not happened yet; a tab's writes happen in order, and are lost
 /// with it.
 #[derive(Debug, Clone)]
-pub enum Write {
-    Save(Save),
-    Queue(QueueChange),
+pub struct Write {
+    pub save: Save,
+    pub queue: QueueChange,
 }
 
 #[derive(Default)]
@@ -97,29 +97,24 @@ pub enum Flight {
 
 impl Disk {
     pub fn write(&mut self, write: Write) {
-        match write {
-            Write::Save(save) => {
-                if let Some(list_id) = save.whole_list {
-                    self.items.retain(|_, i| i.list_id != list_id);
-                }
-                self.lists.extend(save.lists.into_iter().map(|l| (l.id, l)));
-                self.items.extend(save.items.into_iter().map(|i| (i.id, i)));
-                for id in save.gone {
-                    self.lists.remove(&id);
-                    self.items.remove(&id);
-                }
-                // EXCLUDED: the rows are one IndexedDB transaction, but the cursors are in
-                // localStorage. A tab that is behind another and closes between the two leaves the
-                // cursor too high.
-                for change in save.cursors {
-                    change.apply_to(&mut self.cursors);
-                }
-            }
-            Write::Queue(change) => {
-                self.queue = change.apply_to(std::mem::take(&mut self.queue));
-                self.journal = change.apply_to(std::mem::take(&mut self.journal));
-            }
+        let Write { save, queue } = write;
+        if let Some(list_id) = save.whole_list {
+            self.items.retain(|_, i| i.list_id != list_id);
         }
+        self.lists.extend(save.lists.into_iter().map(|l| (l.id, l)));
+        self.items.extend(save.items.into_iter().map(|i| (i.id, i)));
+        for id in save.gone {
+            self.lists.remove(&id);
+            self.items.remove(&id);
+        }
+        // EXCLUDED: the rows are one IndexedDB transaction, but the cursors are in
+        // localStorage. A tab that is behind another and closes between the two leaves the
+        // cursor too high.
+        for change in save.cursors {
+            change.apply_to(&mut self.cursors);
+        }
+        self.queue = queue.apply_to(std::mem::take(&mut self.queue));
+        self.journal = queue.apply_to(std::mem::take(&mut self.journal));
     }
 }
 
@@ -166,12 +161,12 @@ impl Device {
     /// Stands in for `ItemStore::perform`.
     pub fn perform(&mut self, tab: usize, effects: Effects) {
         let t = &mut self.tabs[tab];
-        if !effects.save.is_empty() {
-            t.writes.push_back(Write::Save(effects.save));
-        }
-        if !effects.queue.is_empty() {
+        if !effects.save.is_empty() || !effects.queue.is_empty() {
             self.disk.journal = effects.queue.add_to(std::mem::take(&mut self.disk.journal));
-            t.writes.push_back(Write::Queue(effects.queue));
+            t.writes.push_back(Write {
+                save: effects.save,
+                queue: effects.queue,
+            });
         }
         if let Some(mutation) = effects.send
             && t.is_subscribed(mutation.list_id())

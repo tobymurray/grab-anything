@@ -6,7 +6,7 @@ use futures::{
     StreamExt,
     channel::{mpsc, oneshot},
 };
-use indexed_db::{Database, Error as DbError, Factory};
+use indexed_db::{Database, Error as DbError, Factory, ObjectStore};
 use leptos::task::spawn_local;
 use serde_wasm_bindgen;
 use shared::{Item, List, Mutation};
@@ -32,12 +32,22 @@ fn read_tokens(record: JsValue) -> Option<StoredTokens> {
         .ok()
 }
 
+/// In `pending_mutations`: the ids of the latest saves of all tabs, to tell which were committed.
+const RECENT_SAVES_KEY: &str = "recent_saves";
+const RECENT_SAVES: usize = 20;
+
+async fn recent_saves(pending: &ObjectStore<()>) -> Result<Vec<Uuid>, DbError<()>> {
+    let stored = pending.get(&JsValue::from_str(RECENT_SAVES_KEY)).await?;
+    Ok(stored
+        .and_then(|v| serde_wasm_bindgen::from_value(v).ok())
+        .unwrap_or_default())
+}
+
 /// Requests for the DB task
 pub enum DbRequest {
-    Save(Save),
+    /// Save rows, and change the stored queue of pending mutations, keeping what other tabs put there
+    Save(Save, QueueChange),
     LoadAll(mpsc::UnboundedSender<Vec<Item>>),
-    /// Change the stored queue of pending mutations, keeping what other tabs put there
-    ChangeQueue(QueueChange),
     /// Load pending mutations on startup
     LoadPendingMutations(mpsc::UnboundedSender<Vec<Mutation>>),
     /// Load lists from IndexedDB
@@ -115,16 +125,19 @@ impl DbService {
 
             while let Some(req) = rx.next().await {
                 match req {
-                    DbRequest::Save(save) => {
+                    DbRequest::Save(save, queue) => {
                         log_debug!(
-                            "💾 Saving {} lists, {} items; deleting {}",
+                            "💾 Saving {} lists, {} items; deleting {}; pending mutations: -{} +{}",
                             save.lists.len(),
                             save.items.len(),
-                            save.gone.len()
+                            save.gone.len(),
+                            queue.removed.len(),
+                            queue.added.len()
                         );
-                        let cursors = save.cursors.clone();
+                        let (cursors, queue_change) = (save.cursors.clone(), queue.clone());
+                        let save_id = Uuid::new_v4();
                         let saved = db
-                            .transaction(&["lists", "store"])
+                            .transaction(&["lists", "store", "pending_mutations"])
                             .rw()
                             .run(move |tx| async move {
                                 let (lists, items) = (tx.object_store("lists")?, tx.object_store("store")?);
@@ -151,11 +164,34 @@ impl DbService {
                                     lists.delete(&key).await?;
                                     items.delete(&key).await?;
                                 }
+                                let pending = tx.object_store("pending_mutations")?;
+                                if !queue.is_empty() {
+                                    let key = JsValue::from_str("pending");
+                                    let stored = pending
+                                        .get(&key)
+                                        .await?
+                                        .and_then(|v| serde_wasm_bindgen::from_value(v).ok())
+                                        .unwrap_or_default();
+                                    let mutations = serde_wasm_bindgen::to_value(&queue.apply_to(stored))
+                                        .expect("Mutation serialization failed");
+                                    pending.put_kv(&key, &mutations).await?;
+                                }
+                                let mut recent = recent_saves(&pending).await?;
+                                recent.push(save_id);
+                                recent.drain(..recent.len().saturating_sub(RECENT_SAVES));
+                                let recent = serde_wasm_bindgen::to_value(&recent).expect("Id serialization failed");
+                                pending.put_kv(&JsValue::from_str(RECENT_SAVES_KEY), &recent).await?;
                                 Ok::<(), DbError<()>>(())
                             })
                             .await;
-                        if saved.is_ok() {
+                        // `run` returns before the commit, which can still fail; the next transaction waits for it.
+                        let recent = db
+                            .transaction(&["pending_mutations"])
+                            .run(|tx| async move { recent_saves(&tx.object_store("pending_mutations")?).await })
+                            .await;
+                        if saved.is_ok() && recent.is_ok_and(|ids| ids.contains(&save_id)) {
                             crate::store::cursors_change(&cursors);
+                            crate::store::journal_change(&queue_change);
                         }
                     }
                     DbRequest::LoadAll(resp_tx) => {
@@ -190,34 +226,6 @@ impl DbService {
                                 Ok::<(), DbError<()>>(())
                             })
                             .await;
-                    }
-                    DbRequest::ChangeQueue(change) => {
-                        log_debug!(
-                            "💾 Pending mutations: -{} +{}",
-                            change.removed.len(),
-                            change.added.len()
-                        );
-                        let stored_change = change.clone();
-                        let _ = db
-                            .transaction(&["pending_mutations"])
-                            .rw()
-                            .run(|tx| async move {
-                                let store = tx.object_store("pending_mutations")?;
-                                let key = JsValue::from_str("pending");
-                                let stored = store
-                                    .get(&key)
-                                    .await?
-                                    .and_then(|v| serde_wasm_bindgen::from_value(v).ok())
-                                    .unwrap_or_default();
-                                let mutations = change.apply_to(stored);
-                                let js_val =
-                                    serde_wasm_bindgen::to_value(&mutations).expect("Mutation serialization failed");
-                                store.put_kv(&key, &js_val).await?;
-                                log_debug!("✅ Pending mutations saved");
-                                Ok::<(), DbError<()>>(())
-                            })
-                            .await;
-                        crate::store::journal_change(&stored_change);
                     }
                     DbRequest::LoadPendingMutations(resp_tx) => {
                         let _ = db
@@ -359,10 +367,10 @@ impl DbService {
         Self { sender: tx }
     }
 
-    pub fn save(&self, save: Save) {
+    pub fn save(&self, save: Save, queue: QueueChange) {
         let tx = self.sender.clone();
         spawn_local(async move {
-            let _ = tx.unbounded_send(DbRequest::Save(save));
+            let _ = tx.unbounded_send(DbRequest::Save(save, queue));
         });
     }
 
@@ -374,13 +382,6 @@ impl DbService {
             if let Some(items) = resp_rx.next().await {
                 callback(items);
             }
-        });
-    }
-
-    pub fn change_queue(&self, change: QueueChange) {
-        let tx = self.sender.clone();
-        spawn_local(async move {
-            let _ = tx.unbounded_send(DbRequest::ChangeQueue(change));
         });
     }
 

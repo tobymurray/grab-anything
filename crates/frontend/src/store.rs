@@ -175,16 +175,13 @@ impl ItemStore {
         if effects.items_changed {
             self.items.set(self.core.with_value(|c| c.items().to_vec()));
         }
-        self.db.with_value(|db| {
-            // In this order: a change leaves the stored queue only once its outcome is stored.
-            if !effects.save.is_empty() {
-                db.save(effects.save);
-            }
-            if !effects.queue.is_empty() {
-                journal_write(&effects.queue.add_to(journal_read()));
-                db.change_queue(effects.queue);
-            }
-        });
+        if !effects.queue.is_empty() {
+            // Only adds: a change leaves the stored queue together with its outcome being stored.
+            journal_write(&effects.queue.add_to(journal_read()));
+        }
+        if !effects.save.is_empty() || !effects.queue.is_empty() {
+            self.db.with_value(|db| db.save(effects.save, effects.queue));
+        }
         if let Some(list_id) = effects.forgotten {
             self.drop_access(list_id);
         }
