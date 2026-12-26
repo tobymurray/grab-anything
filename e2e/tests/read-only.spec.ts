@@ -538,7 +538,7 @@ test.describe("Several links for one list", () => {
       await expectWritable(tab);
     }
 
-    // The first tab never saw the read link, only the second did.
+    // The first tab never saw the read link.
     for (const tab of [first, second]) {
       await expect(tab.locator(readOnlyBadge)).toBeVisible({ timeout: 30_000 });
       await expect(tab.locator(".access-lost")).toBeHidden();

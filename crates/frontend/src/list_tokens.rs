@@ -1,23 +1,19 @@
 use serde::{Deserialize, Serialize};
 use shared::Permission;
 
-/// One capability token this device holds.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct HeldToken {
     pub token: String,
     pub permission: Permission,
     pub expires_at: Option<i64>,
-    /// The server refused it. Kept so that a list whose links all stopped working is still known
-    /// to be one, rather than a list made here that was never registered.
+    /// Refused tokens are kept because a list without any entry counts as made here and editable.
     pub rejected: bool,
 }
 
-/// Every token this device holds for one list.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct ListTokens(Vec<HeldToken>);
 
-/// A change to one token, made alike to the copy in memory and to the stored one, which other
-/// tabs change too.
+/// Storage gets changes rather than whole [`ListTokens`], since other tabs change it too.
 #[derive(Clone, Debug)]
 pub enum TokenChange {
     Add(HeldToken),
@@ -25,13 +21,11 @@ pub enum TokenChange {
 }
 
 impl ListTokens {
-    /// The tokens the server has not refused.
     pub fn usable(&self) -> impl Iterator<Item = &HeldToken> {
         self.0.iter().filter(|t| !t.rejected)
     }
 
-    /// Write beats read, then the later expiry wins. An expired token still counts until the
-    /// server refuses it, since this device's clock may be wrong.
+    /// An expired token still counts until the server refuses it, since this device's clock may be wrong.
     pub fn best(&self) -> Option<&HeldToken> {
         self.usable()
             .max_by_key(|t| (t.permission.can_write(), t.expires_at.unwrap_or(i64::MAX)))
@@ -41,7 +35,6 @@ impl ListTokens {
         self.best().is_some_and(|t| t.permission.can_write())
     }
 
-    /// Whether the token in use should have expired by now, going by this device's clock.
     pub fn looks_expired(&self, now: i64) -> bool {
         self.best().and_then(|t| t.expires_at).is_some_and(|at| at <= now)
     }
@@ -60,7 +53,6 @@ impl ListTokens {
         }
     }
 
-    /// Take in what another tab stored. A token refused in either copy stays refused.
     pub fn merge(&mut self, other: ListTokens) {
         for theirs in other.0 {
             match self.0.iter_mut().find(|t| t.token == theirs.token) {

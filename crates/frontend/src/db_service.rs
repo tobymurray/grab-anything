@@ -14,11 +14,9 @@ use std::collections::HashMap;
 use uuid::Uuid;
 use web_sys::wasm_bindgen::JsValue;
 
-/// Schema version; bumping it discards everything this browser stored, tokens included (a list got
-/// several tokens at 7).
+/// Bumping it discards everything this browser stored, including the tokens that are the only access to a list.
 pub const DB_VERSION: u32 = 7;
 
-/// The record of a list's tokens in the `tokens` store.
 #[derive(serde::Serialize, serde::Deserialize)]
 struct StoredTokens {
     list_id: Uuid,
@@ -61,11 +59,9 @@ pub enum DbRequest {
     DeleteList(Uuid),
     /// Load lists from IndexedDB
     LoadLists(mpsc::UnboundedSender<Vec<List>>),
-    /// Change one of a list's stored tokens, keeping what other tabs did to the others
     ChangeTokens(Uuid, TokenChange),
     LoadTokens(Uuid, oneshot::Sender<ListTokens>),
     LoadAllTokens(oneshot::Sender<HashMap<Uuid, ListTokens>>),
-    /// Delete all of a list's tokens
     DeleteTokens(Uuid),
 }
 

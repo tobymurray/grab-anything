@@ -35,8 +35,8 @@ pub struct ItemStore {
     current_list_id: RwSignal<Uuid>,
     /// Stable device identifier for mutation ordering
     device_id: StoredValue<String>,
-    /// A list without an entry was made here and is not registered yet, so it may be edited.
-    /// One whose entry has no usable token may be neither edited nor synced.
+    /// No entry means the list was made here and is not registered yet, so it may be edited; an entry
+    /// without a usable token means it may be neither edited nor synced.
     tokens: RwSignal<HashMap<Uuid, ListTokens>>,
     /// Per-list sync cursor (the server's `list_seq`); `None` means the list still needs a snapshot.
     cursors: StoredValue<HashMap<Uuid, i64>>,
@@ -297,7 +297,7 @@ impl ItemStore {
         self.tokens.with(|t| t.get(&list_id).is_some_and(|t| !t.can_write()))
     }
 
-    /// Whether every token for the list has stopped working. Tracks.
+    /// Tracks.
     pub fn has_lost_access(&self, list_id: Uuid) -> bool {
         self.tokens
             .with(|t| t.get(&list_id).is_some_and(|t| t.best().is_none()))
@@ -930,7 +930,6 @@ impl ItemStore {
         db.load_tokens(list_id).await
     }
 
-    /// Make a request with the list's best token, moving on to the next if the server refuses it.
     async fn with_token<T>(
         &self,
         list_id: Uuid,
@@ -1399,8 +1398,6 @@ impl ItemStore {
         });
     }
 
-    /// Revoke one of the list's tokens by id. After revoking this device's own token, a sync finds
-    /// that out from the server and moves on to the next one.
     pub fn revoke_token_by_id(
         &self,
         list_id: Uuid,
@@ -1416,6 +1413,7 @@ impl ItemStore {
                 })
                 .await;
             if result.is_ok() && is_current {
+                // The server's refusal makes the list move on to its next token.
                 store.run_sync("revoked-own-token", SyncScope::AllKnownLists);
             }
             callback(result);
@@ -1446,7 +1444,6 @@ impl ItemStore {
         });
     }
 
-    /// Accept a share link, in addition to the tokens this device already holds for the list.
     pub fn import_token(&self, list_id: Uuid, token: String, permission: String, expires_at: Option<i64>) {
         let store = *self;
         leptos::task::spawn_local(async move {

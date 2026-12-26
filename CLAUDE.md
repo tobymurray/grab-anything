@@ -249,8 +249,8 @@ visible whatever the filter, so a remote tick cannot remove an editor in use.
   - `lists`: List objects with `id` as key path
   - `pending_mutations`: Queued mutations for offline support
   - `tokens`: Capability tokens, one record per list with `list_id` as key path
-- Schema version 7 (bumping it clears every store, tokens included, and `localStorage`; v7
-  introduced several tokens per list). Adding a field does not need a bump: `Item` is deserialised through
+- Bumping `DB_VERSION` clears every store, tokens included, and `localStorage`. Without its
+  tokens a device cannot open its lists again. Adding a field does not need a bump: `Item` is deserialised through
   `StoredItem`, which fills in `notes` and `field_times` for items stored before they existed
 - Sync cursors live in `localStorage` (`sync_cursors:v2`), as does a synchronous journal of
   the pending queue (`pending_mutations_journal:v1`) that survives a reload racing an
