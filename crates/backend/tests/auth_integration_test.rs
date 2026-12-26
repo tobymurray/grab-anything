@@ -1,4 +1,4 @@
-/// Integration tests for Phase 6.2: token enforcement on HTTP data endpoints.
+/// Integration tests for token enforcement on HTTP data endpoints.
 ///
 /// Each test builds a minimal in-memory app (no CORS/tracing middleware) and
 /// sends requests through the full Axum routing stack using `tower::ServiceExt`.

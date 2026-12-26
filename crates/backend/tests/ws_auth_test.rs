@@ -1,4 +1,4 @@
-/// Integration tests for Phase 6.3: WebSocket authentication.
+/// Integration tests for WebSocket authentication.
 ///
 /// Each test spins up a real TCP listener so that we can exercise the full WS
 /// upgrade path.  The server uses a 200 ms auth timeout so tests run fast.

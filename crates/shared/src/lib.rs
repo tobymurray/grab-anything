@@ -600,7 +600,7 @@ pub fn calculate_reorder_position(list_items: &[Item], old_idx: usize, new_idx: 
 /// here guarantees that: any change to the protocol is a single-file edit that
 /// produces compile errors on every call site in both crates.
 ///
-/// ## Auth handshake (Phase 6.3)
+/// ## Auth handshake
 ///
 /// On connect the server waits up to 5 s for a client `Auth` message:
 /// 1. Client → Server: `Auth { tokens: [token1, token2, ...] }`
