@@ -668,6 +668,19 @@ pub fn check_protocol(client: u32, server: u32) -> ProtocolCheck {
     }
 }
 
+/// `list_id` was `id` before `token` existed. A server that old must refuse this request: it would
+/// ignore `token` and create a list nobody can open.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CreateListRequest {
+    pub list_id: Uuid,
+    pub name: String,
+    pub position: String,
+    pub is_default: bool,
+    /// The list's first write token, as [`validate_new_token`] allows.
+    pub token: String,
+    pub device_id: Option<String>,
+}
+
 /// `POST /api/sync` body: pending mutations plus the list's last seen cursor.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SyncRequest {
@@ -726,6 +739,24 @@ pub fn validate_notes(value: &str) -> Result<(), String> {
     }
     if value.chars().any(|c| c.is_control() && c != '\t' && c != '\n') {
         return Err("item notes contain control characters".to_string());
+    }
+    Ok(())
+}
+
+/// 128 bits in base64url without padding.
+pub const MIN_TOKEN_LEN: usize = 22;
+pub const MAX_TOKEN_LEN: usize = 64;
+
+/// Checks the shape only; it cannot tell whether the token is random.
+pub fn validate_new_token(token: &str) -> Result<(), String> {
+    if !(MIN_TOKEN_LEN..=MAX_TOKEN_LEN).contains(&token.len()) {
+        return Err(format!("token must be {MIN_TOKEN_LEN} to {MAX_TOKEN_LEN} characters"));
+    }
+    if !token
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err("token must be base64url or hex".to_string());
     }
     Ok(())
 }

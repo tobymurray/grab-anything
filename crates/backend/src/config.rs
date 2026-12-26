@@ -17,6 +17,8 @@ pub struct Config {
     pub auth_required: bool,
     pub rate_limit_per_minute: u32,
     pub rate_limit_unauth_per_minute: u32,
+    /// WebSocket connections one client may hold open; 0 disables the cap.
+    pub ws_max_connections_per_client: u32,
     pub trust_proxy_headers: bool,
     /// Mutation log rows older than this are pruned; 0 keeps the whole log.
     pub mutation_retention_days: u32,
@@ -49,6 +51,7 @@ impl Config {
 
         let rate_limit_per_minute = parse_u32_env("RATE_LIMIT_PER_MINUTE", 600)?;
         let rate_limit_unauth_per_minute = parse_u32_env("RATE_LIMIT_UNAUTH_PER_MINUTE", 60)?;
+        let ws_max_connections_per_client = parse_u32_env("WS_MAX_CONNECTIONS_PER_CLIENT", 50)?;
         let trust_proxy_headers = std::env::var("TRUST_PROXY_HEADERS")
             .map(|v| matches!(v.to_lowercase().as_str(), "on" | "true" | "1" | "yes"))
             .unwrap_or(false);
@@ -63,6 +66,7 @@ impl Config {
             auth_required,
             rate_limit_per_minute,
             rate_limit_unauth_per_minute,
+            ws_max_connections_per_client,
             trust_proxy_headers,
             mutation_retention_days,
             compaction_interval_secs,
@@ -141,9 +145,10 @@ impl Config {
         tracing::info!("   Static files: {}", self.static_files_path);
         tracing::info!("   Auth required: {}", self.auth_required);
         tracing::info!(
-            "   Rate limits: {}/min general, {}/min unauthenticated, trust proxy headers: {}",
+            "   Rate limits: {}/min general, {}/min unauthenticated, {} WebSockets per client, trust proxy headers: {}",
             self.rate_limit_per_minute,
             self.rate_limit_unauth_per_minute,
+            self.ws_max_connections_per_client,
             self.trust_proxy_headers
         );
         tracing::info!(

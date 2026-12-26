@@ -1,13 +1,13 @@
 use crate::log_debug;
 use crate::{
     config::AppConfig,
-    db_service::{DbService, change_pending},
+    db_service::{DbService, StoredToken, change_pending},
     device_id,
     sync_service::{SyncError, SyncService},
     ws_service::WebSocketService,
 };
 use leptos::prelude::*;
-use shared::{Item, List, Mutation};
+use shared::{Item, List, Mutation, Permission};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use uuid::Uuid;
 use wasm_bindgen::JsCast;
@@ -39,12 +39,16 @@ pub struct ItemStore {
     /// or shared-link token is saved.
     known_tokens: RwSignal<Vec<String>>,
     tokens_by_list: RwSignal<HashMap<Uuid, String>>,
+    /// Lists whose token only grants read access; no local change to them may be made or queued.
+    read_only_lists: RwSignal<HashSet<Uuid>>,
     /// Per-list sync cursor (the server's `list_seq`); `None` means the list still needs a snapshot.
     cursors: StoredValue<HashMap<Uuid, i64>>,
     /// Bumped when a WebSocket mutation arrives out of sequence, so the HTTP sync catches up.
     gap_detected: RwSignal<u64>,
     sync_in_flight: StoredValue<bool>,
     unclaimable_lists: StoredValue<HashSet<Uuid>>,
+    /// First tokens generated for this device's lists, until they are safely in IndexedDB.
+    claims: StoredValue<HashMap<Uuid, String>>,
     /// Lists whose token the server rejected; kept locally but no longer synced.
     revoked_lists: StoredValue<HashSet<Uuid>>,
     /// Highest `updated_at` this device has stamped, so stamps never go backwards.
@@ -224,10 +228,12 @@ impl ItemStore {
             device_id,
             known_tokens,
             tokens_by_list: RwSignal::new(HashMap::new()),
+            read_only_lists: RwSignal::new(HashSet::new()),
             cursors,
             gap_detected,
             sync_in_flight: StoredValue::new(false),
             unclaimable_lists: StoredValue::new(HashSet::new()),
+            claims: StoredValue::new(HashMap::new()),
             revoked_lists: StoredValue::new(HashSet::new()),
             last_stamp: StoredValue::new(0),
             newer_server_protocol: RwSignal::new(None),
@@ -273,11 +279,24 @@ impl ItemStore {
             log_debug!("⛔ Rejected invalid mutation: {}", _msg);
             return;
         }
+        if self.holds_read_only(mutation.list_id()) {
+            log_debug!("⛔ Rejected {} on a read-only list", mutation.mutation_type());
+            return;
+        }
 
         self.apply_locally(&mutation);
         self.persist_entity(&mutation);
         self.enqueue_pending(&mutation);
         self.send_over_ws_if_subscribed(mutation);
+    }
+
+    /// Whether this device may only read the list. Tracks, so the UI follows an upgrade.
+    pub fn is_read_only(&self, list_id: Uuid) -> bool {
+        self.read_only_lists.with(|r| r.contains(&list_id))
+    }
+
+    fn holds_read_only(&self, list_id: Uuid) -> bool {
+        self.read_only_lists.with_untracked(|r| r.contains(&list_id))
     }
 
     fn apply_locally(&self, mutation: &Mutation) {
@@ -313,7 +332,24 @@ impl ItemStore {
         log_debug!("📤 Sent mutation via WebSocket");
     }
 
+    /// Tokens load first so that a read-only list never renders as editable.
     fn restore_local_state(&self) {
+        let store = *self;
+        self.db.with_value(|db| {
+            db.load_all_tokens(move |stored| {
+                store.read_only_lists.set(
+                    stored
+                        .iter()
+                        .filter(|t| is_read_permission(&t.permission))
+                        .filter_map(|t| Uuid::parse_str(&t.list_id).ok())
+                        .collect(),
+                );
+                store.restore_lists_and_items(stored);
+            });
+        });
+    }
+
+    fn restore_lists_and_items(&self, stored_tokens: Vec<StoredToken>) {
         let store = *self;
         let db = self.db.with_value(|db| db.clone());
         let db_for_items = db.clone();
@@ -338,7 +374,6 @@ impl ItemStore {
                     store.items.set(loaded);
                 }
 
-                let db_for_tokens = db_for_pending.clone();
                 db_for_pending.load_pending_mutations(move |mut mutations| {
                     for m in read_pending_journal() {
                         if !mutations.contains(&m) {
@@ -366,21 +401,22 @@ impl ItemStore {
                         deferred_delete_write(None);
                     }
 
-                    db_for_tokens.load_all_tokens(move |stored| {
-                        let mut by_list = HashMap::new();
-                        let mut flat = Vec::new();
-                        for t in stored {
-                            if let Ok(list_id) = Uuid::parse_str(&t.list_id) {
-                                by_list.insert(list_id, t.token.clone());
-                            }
-                            flat.push(t.token);
+                    let mut by_list = HashMap::new();
+                    let mut flat = Vec::new();
+                    for t in stored_tokens {
+                        if let Ok(list_id) = Uuid::parse_str(&t.list_id) {
+                            by_list.insert(list_id, t.token.clone());
                         }
-                        log_debug!("🔑 Seeded {} token(s) from IndexedDB", flat.len());
-                        store.tokens_by_list.set(by_list);
-                        store.known_tokens.set(flat);
-                        store.storage_ready.set_value(true);
-                        store.initial_fetch();
-                    });
+                        flat.push(t.token);
+                    }
+                    log_debug!("🔑 Seeded {} token(s) from IndexedDB", flat.len());
+                    for id in by_list.keys() {
+                        store.drop_claim(*id);
+                    }
+                    store.tokens_by_list.set(by_list);
+                    store.known_tokens.set(flat);
+                    store.storage_ready.set_value(true);
+                    store.initial_fetch();
                 });
             });
         });
@@ -586,7 +622,7 @@ impl ItemStore {
         let device_id = self.device_id.with_value(|d| d.clone());
 
         for list_id in targets {
-            let group = groups.remove(&list_id).unwrap_or_default();
+            let mut group = groups.remove(&list_id).unwrap_or_default();
             if group.is_empty() && scope == SyncScope::PendingOnly {
                 continue;
             }
@@ -595,8 +631,22 @@ impl ItemStore {
                 continue;
             };
 
+            if !group.is_empty() && self.holds_read_only(list_id) {
+                // Queued before the list became read-only. Without a cursor the server sends a
+                // snapshot, which undoes the changes locally.
+                self.fail_mutations(&std::mem::take(&mut group), &SyncError::ReadOnly);
+                self.forget_cursor(list_id);
+            }
+
             let since = self.cursors.with_value(|c| c.get(&list_id).copied());
-            match self.sync.sync_list(&token, group.clone(), since, &device_id).await {
+            let result = self.sync.sync_list(&token, group.clone(), since, &device_id).await;
+            let token_replaced = self.tokens_by_list.with_untracked(|t| t.get(&list_id) != Some(&token));
+            if token_replaced {
+                log_debug!("⏭️  {} sync: list {} changed hands mid-round", _label, list_id);
+                self.full_round_owed.set_value(true);
+                continue;
+            }
+            match result {
                 Ok(response) => {
                     self.observe_server_protocol(response.protocol);
                     if !group.is_empty() {
@@ -653,16 +703,18 @@ impl ItemStore {
                             r.insert(list_id);
                         });
                     }
+                    if matches!(e, SyncError::ReadOnly) {
+                        self.remember_token(list_id, token, Permission::Read.as_str().to_string());
+                        self.forget_cursor(list_id);
+                        if !group.is_empty() {
+                            self.full_round_owed.set_value(true);
+                        }
+                    }
                     if e.is_retriable() {
                         self.full_round_owed.set_value(true);
                     }
                     if !e.is_retriable() && !group.is_empty() {
-                        self.failed_mutations.update(|failed| {
-                            for mutation in &group {
-                                failed.push((mutation.clone(), e.clone()));
-                            }
-                        });
-                        self.remove_from_pending(&group);
+                        self.fail_mutations(&group, &e);
                         log_debug!(
                             "⚠️  {} sync: moved {} mutation(s) for list {} to failed queue",
                             _label,
@@ -675,7 +727,22 @@ impl ItemStore {
         }
     }
 
-    /// Drop a list the server reports as deleted: its items, pending mutations, token and cursor.
+    /// Move mutations that can never sync out of the pending queue and report them to the user.
+    fn fail_mutations(&self, group: &[Mutation], error: &SyncError) {
+        self.failed_mutations
+            .update(|failed| failed.extend(group.iter().map(|m| (m.clone(), error.clone()))));
+        self.remove_from_pending(group);
+    }
+
+    /// Make the next sync of the list start from a snapshot.
+    fn forget_cursor(&self, list_id: Uuid) {
+        self.cursors.update_value(|c| {
+            c.remove(&list_id);
+        });
+        cursors_write(&self.cursors.get_value());
+    }
+
+    /// Drop this device's copy of a list: its items, pending mutations, token and cursor.
     fn forget_list(&self, list_id: Uuid) {
         let removed_items: Vec<Uuid> = self
             .items
@@ -693,10 +760,14 @@ impl ItemStore {
         if let Some(token) = token {
             self.known_tokens.update(|t| t.retain(|k| *k != token));
         }
-        self.cursors.update_value(|c| {
-            c.remove(&list_id);
+        self.read_only_lists.update(|r| {
+            r.remove(&list_id);
         });
-        cursors_write(&self.cursors.get_value());
+        self.revoked_lists.update_value(|r| {
+            r.remove(&list_id);
+        });
+        self.forget_cursor(list_id);
+        self.drop_claim(list_id);
         if self.current_list_id.get_untracked() == list_id {
             self.current_list_id.set(Uuid::nil());
         }
@@ -744,30 +815,58 @@ impl ItemStore {
         }
         let list = self.list_from_state_or_pending_add(list_id)?;
 
-        log_debug!("🪪 Registering list {} with the server and minting its token", list_id);
-        if let Err(_e) = self.sync.register_list(&list).await {
-            log_debug!("⚠️  Could not register list {}: {}", list_id, _e);
-            return None;
-        }
-        match self.sync.mint_bootstrap_token(list_id).await {
-            Ok(minted) => {
-                self.remember_token(list_id, minted.token.clone(), minted.permission);
-                Some(minted.token)
+        // Saved before the request: if the response is lost, the retry must present the same token.
+        let token = claim_read(list_id)
+            .or_else(|| self.claims.with_value(|c| c.get(&list_id).cloned()))
+            .unwrap_or_else(|| {
+                let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+                claim_write(list_id, &token);
+                token
+            });
+        // Kept in memory too, for a browser that refuses to store it.
+        self.claims.update_value(|c| {
+            c.insert(list_id, token.clone());
+        });
+
+        log_debug!("🪪 Registering list {} with the server", list_id);
+        match self.sync.register_list(&list, &token).await {
+            Ok(()) => {
+                // The claim stays until the token is seen in IndexedDB: that write may not finish.
+                self.remember_token(list_id, token.clone(), "write".to_string());
+                Some(token)
+            }
+            Err(SyncError::ListDeleted) => {
+                self.forget_list(list_id);
+                None
             }
             Err(e) => {
                 if list_already_claimed(&e) {
-                    log_debug!(
-                        "🔒 List {} already has tokens on the server; not ours to claim",
-                        list_id
-                    );
+                    log_debug!("🔒 List {} belongs to another device; not ours to claim", list_id);
                     self.unclaimable_lists.update_value(|u| {
                         u.insert(list_id);
                     });
+                    // Edits could never sync, so do not offer any.
+                    self.read_only_lists.update(|r| {
+                        r.insert(list_id);
+                    });
+                } else if matches!(e, SyncError::TokenAuthenticationFailed { .. }) {
+                    self.revoked_lists.update_value(|r| {
+                        r.insert(list_id);
+                    });
                 } else {
-                    log_debug!("⚠️  Could not mint bootstrap token for {}: {}", list_id, e);
+                    log_debug!("⚠️  Could not register list {}: {}", list_id, e);
                 }
                 None
             }
+        }
+    }
+
+    fn drop_claim(&self, list_id: Uuid) {
+        self.claims.update_value(|c| {
+            c.remove(&list_id);
+        });
+        if let Some(storage) = local_storage() {
+            let _ = storage.remove_item(&claim_key(list_id));
         }
     }
 
@@ -785,14 +884,23 @@ impl ItemStore {
     }
 
     fn remember_token(&self, list_id: Uuid, token: String, permission: String) {
-        self.tokens_by_list.update(|t| {
-            t.insert(list_id, token.clone());
-        });
-        self.known_tokens.update(|t| {
-            if !t.contains(&token) {
-                t.push(token.clone());
+        self.read_only_lists.update(|r| {
+            if is_read_permission(&permission) {
+                r.insert(list_id);
+            } else {
+                r.remove(&list_id);
             }
         });
+        let replaced = self
+            .tokens_by_list
+            .try_update(|t| t.insert(list_id, token.clone()))
+            .flatten();
+        if replaced.as_ref() != Some(&token) {
+            self.known_tokens.update(|t| {
+                t.retain(|k| Some(k) != replaced.as_ref());
+                t.push(token.clone());
+            });
+        }
         self.db.with_value(|db| db.save_token(list_id, token, permission));
     }
 
@@ -806,11 +914,15 @@ impl ItemStore {
 
     /// Merge the server's current state for one list: LWW per item field, and drop local items of
     /// that list the server no longer has unless a pending mutation still references them.
+    /// A read-only list has no local edits worth keeping, so the snapshot replaces it.
     fn apply_snapshot(&self, snapshot: shared::Snapshot) {
         let list_id = snapshot.list.id;
-        let merged_lists = self
-            .lists
-            .with_untracked(|local| shared::merge_lists_lww(local.clone(), vec![snapshot.list]));
+        let read_only = self.holds_read_only(list_id);
+        let mut local_lists = self.lists.get_untracked();
+        if read_only {
+            local_lists.retain(|l| l.id != list_id);
+        }
+        let merged_lists = shared::merge_lists_lww(local_lists, vec![snapshot.list]);
         if let Some(list) = merged_lists.iter().find(|l| l.id == list_id) {
             self.db.with_value(|db| db.update_list(list.clone()));
         }
@@ -822,12 +934,13 @@ impl ItemStore {
         let server_ids: HashSet<Uuid> = snapshot.items.iter().map(|i| i.id).collect();
         let (kept, dropped): (Vec<Item>, Vec<Item>) = self.items.with_untracked(|local| {
             local.iter().cloned().partition(|item| {
-                item.list_id != list_id || server_ids.contains(&item.id) || pending_targets.contains(&item.id)
+                item.list_id != list_id
+                    || (!read_only && (server_ids.contains(&item.id) || pending_targets.contains(&item.id)))
             })
         });
         let merged_items = shared::merge_items_lww(kept, snapshot.items);
         self.db.with_value(|db| {
-            for item in &dropped {
+            for item in dropped.iter().filter(|i| !server_ids.contains(&i.id)) {
                 db.delete(item.id);
             }
             for item in merged_items.iter().filter(|i| i.list_id == list_id) {
@@ -926,9 +1039,23 @@ impl ItemStore {
         let sync_interval = self.config.sync_interval_ms;
 
         leptos::task::spawn_local(async move {
+            let mut rounds_offline = 0;
             loop {
                 gloo_timers::future::TimeoutFuture::new(sync_interval).await;
-                store_copy.run_sync("periodic", SyncScope::PendingOnly);
+                // Without a socket nothing else brings in other people's edits. That is one request per
+                // list, so not every round: the server limits requests per address.
+                let scope = if store_copy.ws.connected_signal().get_untracked() {
+                    rounds_offline = 0;
+                    SyncScope::PendingOnly
+                } else {
+                    rounds_offline += 1;
+                    if rounds_offline % 4 == 1 {
+                        SyncScope::AllKnownLists
+                    } else {
+                        SyncScope::PendingOnly
+                    }
+                };
+                store_copy.run_sync("periodic", scope);
             }
         });
     }
@@ -1277,13 +1404,52 @@ impl ItemStore {
         });
     }
 
-    pub fn import_token(&self, list_id: Uuid, token: String, permission: String) {
-        self.remember_token(list_id, token.clone(), permission);
-        self.run_sync("join", SyncScope::AllKnownLists);
+    /// Accept a share link. A valid token this device already holds for the list is kept
+    /// unless the link grants more, so opening a read link never costs write access.
+    pub fn import_token(&self, list_id: Uuid, token: String, permission: String, expires_at: Option<i64>) {
+        let store = *self;
+        leptos::task::spawn_local(async move {
+            while !store.storage_ready.get_value() {
+                gloo_timers::future::TimeoutFuture::new(50).await;
+            }
+            // Another tab may have stored a better token since this one loaded.
+            let (tx, rx) = futures::channel::oneshot::channel();
+            store.db.with_value(|db| {
+                db.load_token(list_id, move |stored| {
+                    let _ = tx.send(stored);
+                });
+            });
+            if let Ok(Some(stored)) = rx.await {
+                store.remember_token(list_id, stored.token, stored.permission);
+            }
+            let held = match store.tokens_by_list.with_untracked(|t| t.get(&list_id).cloned()) {
+                Some(held) => match store.sync.token_info(&held).await {
+                    Ok(info) => Some((is_read_permission(&info.permission), info.expires_at)),
+                    Err(SyncError::TokenAuthenticationFailed { .. } | SyncError::ListDeleted) => None,
+                    Err(_) => Some((store.holds_read_only(list_id), None)),
+                },
+                None => None,
+            };
+            let offered = (is_read_permission(&permission), expires_at);
+            if held.is_none_or(|held| grants_more(offered, held)) {
+                store.remember_token(list_id, token, permission);
+                store.forget_cursor(list_id);
+            }
+            store.revoked_lists.update_value(|r| {
+                r.remove(&list_id);
+            });
+            store.run_sync("join", SyncScope::AllKnownLists);
+        });
     }
 
-    /// Delete a list (cannot delete default list)
+    /// Delete a list for everyone (cannot delete default list). A read-only list is only
+    /// removed from this device, since its holder may not delete it.
     pub fn delete_list(&self, list_id: Uuid) {
+        if self.holds_read_only(list_id) {
+            self.forget_list(list_id);
+            return;
+        }
+
         // Check if it's the default list
         let is_default = self.lists.with(|lists| {
             lists
@@ -1398,8 +1564,19 @@ enum SyncScope {
     AllKnownLists,
 }
 
+fn is_read_permission(permission: &str) -> bool {
+    permission.parse() == Ok(Permission::Read)
+}
+
+/// Whether token `a` is worth replacing token `b` with; each is `(read_only, expires_at)`.
+/// Write beats read, then the later expiry wins, `None` meaning never.
+fn grants_more(a: (bool, Option<i64>), b: (bool, Option<i64>)) -> bool {
+    let rank = |(read_only, expires_at): (bool, Option<i64>)| (!read_only, expires_at.unwrap_or(i64::MAX));
+    rank(a) > rank(b)
+}
+
 fn list_already_claimed(e: &SyncError) -> bool {
-    matches!(e, SyncError::ClientError { status: 400, .. })
+    matches!(e, SyncError::ClientError { status: 409, .. })
 }
 
 fn reconnect_ws_when_tokens_change(known_tokens: RwSignal<Vec<String>>, ws: WebSocketService) {
@@ -1449,16 +1626,19 @@ async fn refresh_service_worker() {
 /// `v1` cursors can be higher than the list's numbering, which would hide edits.
 const CURSORS_KEY: &str = "sync_cursors:v2";
 
+fn local_storage() -> Option<web_sys::Storage> {
+    web_sys::window().and_then(|w| w.local_storage().ok().flatten())
+}
+
 fn cursors_read() -> HashMap<Uuid, i64> {
-    web_sys::window()
-        .and_then(|w| w.local_storage().ok().flatten())
+    local_storage()
         .and_then(|s| s.get_item(CURSORS_KEY).ok().flatten())
         .and_then(|json| serde_json::from_str(&json).ok())
         .unwrap_or_default()
 }
 
 fn cursors_write(cursors: &HashMap<Uuid, i64>) {
-    if let Some(storage) = web_sys::window().and_then(|w| w.local_storage().ok().flatten())
+    if let Some(storage) = local_storage()
         && let Ok(json) = serde_json::to_string(cursors)
     {
         let _ = storage.set_item(CURSORS_KEY, &json);
@@ -1499,6 +1679,21 @@ pub fn on_page_hidden(f: impl Fn() + Clone + 'static) {
         on_visibility.remove();
         on_pagehide.remove();
     });
+}
+
+/// One key per list, so two tabs registering lists cannot erase each other's.
+fn claim_key(list_id: Uuid) -> String {
+    format!("list_claim:v1:{list_id}")
+}
+
+fn claim_read(list_id: Uuid) -> Option<String> {
+    local_storage()?.get_item(&claim_key(list_id)).ok().flatten()
+}
+
+fn claim_write(list_id: Uuid, token: &str) {
+    if let Some(storage) = local_storage() {
+        let _ = storage.set_item(&claim_key(list_id), token);
+    }
 }
 
 const PENDING_JOURNAL_KEY: &str = "pending_mutations_journal:v1";
@@ -1620,6 +1815,17 @@ mod tests {
         ]);
         assert_eq!(groups.len(), 1, "list and item mutations for one list share a group");
         assert_eq!(groups[&list_id].len(), 3);
+    }
+
+    #[test]
+    fn test_grants_more_prefers_write_then_later_expiry() {
+        use super::grants_more;
+        let (read, write) = (true, false);
+        assert!(grants_more((write, Some(1)), (read, None)));
+        assert!(!grants_more((read, None), (write, Some(1))));
+        assert!(!grants_more((write, Some(1)), (write, None)));
+        assert!(grants_more((read, Some(2)), (read, Some(1))));
+        assert!(!grants_more((write, None), (write, None)));
     }
 
     #[test]

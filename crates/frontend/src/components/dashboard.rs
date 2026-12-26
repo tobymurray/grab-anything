@@ -96,11 +96,21 @@ fn ListCard(list: List, store: ItemStore, #[prop(into)] is_current: Signal<bool>
             .with(|lists| lists.iter().find(|l| l.id == list_id).map(|l| l.name.clone()))
             .unwrap_or_else(|| initial_name.clone())
     });
+    let read_only = Memo::new(move |_| store.is_read_only(list_id));
     let is_default = list.is_default;
     let share_label = move || format!("Share {}", name.get());
-    let delete_label = move || format!("Delete {}", name.get());
-    let confirm_yes_label = move || format!("Yes, delete {}", name.get());
-    let confirm_no_label = move || format!("Cancel deleting {}", name.get());
+    // A read-only holder cannot delete the list, only drop this device's copy.
+    let delete_verb = move || if read_only.get() { "Remove" } else { "Delete" };
+    let delete_label = move || format!("{} {}", delete_verb(), name.get());
+    let confirm_question = move || {
+        if read_only.get() {
+            format!("Remove {} from this device?", name.get())
+        } else {
+            format!("Delete {} and all items?", name.get())
+        }
+    };
+    let confirm_yes_label = move || format!("Yes, {} {}", delete_verb().to_lowercase(), name.get());
+    let confirm_no_label = move || format!("Cancel, keep {}", name.get());
     let list_href = format!("/list/{}", list_id);
 
     let item_count = move || {
@@ -159,55 +169,60 @@ fn ListCard(list: List, store: ItemStore, #[prop(into)] is_current: Signal<bool>
                 {is_default.then(|| view! {
                     <span class="default-badge">"Default"</span>
                 })}
-                <button
-                    type="button"
-                    class="share-button"
-                    aria-label=share_label
-                    on:click=move |ev| {
-                        ev.stop_propagation();
-                        if share_state.get() == ShareState::Working { return; }
-                        share_state.set(ShareState::Working);
-                        store.mint_share_token(list_id, "write", Some(QUICK_SHARE_TTL_MS), move |result| {
-                            match result {
-                                Ok(token) => {
-                                    let origin = web_sys::window()
-                                        .and_then(|w| w.location().origin().ok())
-                                        .unwrap_or_default();
-                                    let join_url = crate::components::join_view::join_url(&origin, &token);
-                                    if let Some(window) = web_sys::window() {
-                                        let clipboard = window.navigator().clipboard();
-                                        let promise = clipboard.write_text(&join_url);
-                                        leptos::task::spawn_local(async move {
-                                            let _ = wasm_bindgen_futures::JsFuture::from(promise).await;
+                <Show when=move || read_only.get()>
+                    <span class="read-only-badge">"Read only"</span>
+                </Show>
+                <Show when=move || !read_only.get()>
+                    <button
+                        type="button"
+                        class="share-button"
+                        aria-label=share_label
+                        on:click=move |ev| {
+                            ev.stop_propagation();
+                            if share_state.get() == ShareState::Working { return; }
+                            share_state.set(ShareState::Working);
+                            store.mint_share_token(list_id, "write", Some(QUICK_SHARE_TTL_MS), move |result| {
+                                match result {
+                                    Ok(token) => {
+                                        let origin = web_sys::window()
+                                            .and_then(|w| w.location().origin().ok())
+                                            .unwrap_or_default();
+                                        let join_url = crate::components::join_view::join_url(&origin, &token);
+                                        if let Some(window) = web_sys::window() {
+                                            let clipboard = window.navigator().clipboard();
+                                            let promise = clipboard.write_text(&join_url);
+                                            leptos::task::spawn_local(async move {
+                                                let _ = wasm_bindgen_futures::JsFuture::from(promise).await;
+                                                share_state.set(ShareState::Copied);
+                                                gloo_timers::future::TimeoutFuture::new(2_000).await;
+                                                share_state.set(ShareState::Idle);
+                                            });
+                                        } else {
                                             share_state.set(ShareState::Copied);
+                                        }
+                                    }
+                                    Err(_) => {
+                                        share_state.set(ShareState::Error);
+                                        leptos::task::spawn_local(async move {
                                             gloo_timers::future::TimeoutFuture::new(2_000).await;
                                             share_state.set(ShareState::Idle);
                                         });
-                                    } else {
-                                        share_state.set(ShareState::Copied);
                                     }
                                 }
-                                Err(_) => {
-                                    share_state.set(ShareState::Error);
-                                    leptos::task::spawn_local(async move {
-                                        gloo_timers::future::TimeoutFuture::new(2_000).await;
-                                        share_state.set(ShareState::Idle);
-                                    });
-                                }
-                            }
-                        });
-                    }
-                >
-                    {move || match share_state.get() {
-                        ShareState::Working => "Sharing...",
-                        ShareState::Copied => "Copied!",
-                        ShareState::Error => "Error",
-                        ShareState::Idle => "Share",
-                    }}
-                </button>
+                            });
+                        }
+                    >
+                        {move || match share_state.get() {
+                            ShareState::Working => "Sharing...",
+                            ShareState::Copied => "Copied!",
+                            ShareState::Error => "Error",
+                            ShareState::Idle => "Share",
+                        }}
+                    </button>
+                </Show>
             </div>
 
-            {(!is_default).then(|| view! {
+            <Show when=move || read_only.get() || !is_default>
                 <div class="list-card-actions">
                     <Show
                         when=move || delete_confirmation.get()
@@ -221,12 +236,12 @@ fn ListCard(list: List, store: ItemStore, #[prop(into)] is_current: Signal<bool>
                                     delete_confirmation.set(true);
                                 }
                             >
-                                "Delete"
+                                {delete_verb}
                             </button>
                         }
                     >
                         <div class="confirm-delete" role="group" aria-label="Confirm delete">
-                            <span>"Delete " {move || name.get()} " and all items?"</span>
+                            <span>{confirm_question}</span>
                             <button
                                 type="button"
                                 class="confirm-yes"
@@ -252,7 +267,7 @@ fn ListCard(list: List, store: ItemStore, #[prop(into)] is_current: Signal<bool>
                         </div>
                     </Show>
                 </div>
-            })}
+            </Show>
         </div>
     }
 }

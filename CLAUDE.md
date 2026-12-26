@@ -145,7 +145,10 @@ pub enum Mutation {
   queue by `list_id()` and makes one request per list. The server rejects a batch with
   403 if any mutation targets a different list
 - A local list with no token is first registered (`POST /api/lists`, unauthenticated,
-  idempotent) and given a bootstrap token (`ItemStore::ensure_token`) before its first sync
+  idempotent) with a write token this device generates (`ItemStore::ensure_token`) before its
+  first sync. The token is kept in `localStorage` (`list_claim:v1:<list id>`) until a later startup
+  finds it in IndexedDB, so a lost response or an unfinished write is retried with the
+  same token
 - **Cursors, not timestamps.** Every applied mutation gets a per-list sequence number
   (`mutations.list_seq`). The response carries `cursor` (the highest seq covered) and the
   client stores it per list (`localStorage` key `sync_cursors:v2`) and sends it back as
@@ -214,7 +217,7 @@ pub fn apply_unified_mutation(&self, mutation: Mutation) {
 
 **Important**: `create_list()` and `delete_list()` route through `apply_unified_mutation()`.
 `create_list()` then triggers a sync round, which registers the list with the server
-(`POST /api/lists`, the one unauthenticated write) and mints its bootstrap token via
+(`POST /api/lists`, the one unauthenticated write) together with its first token via
 `ensure_token()` before the `ListAdd` is synced. Every user-entered string is passed
 through `sanitize_text()` and every mutation through `Mutation::validate()` before it is
 queued, mirroring the server's rules.
@@ -288,12 +291,23 @@ visible whatever the filter, so a remote tick cannot remove an editor in use.
   the local copy but stops syncing that list (`revoked_lists`)
 - Enforced on: `GET/POST /api/items`, `POST/DELETE /api/items/{id}`, `GET /api/lists`,
   `POST /api/sync` (writes additionally call `require_write`). `POST /api/sync` compares
-  every mutation's `list_id()` against the token's list
+  every mutation's `list_id()` against the token's list; a read token may call it to pull,
+  and any mutation in the request makes it a write. `apply_mutation` matches items on `list_id`
+  as well as `id`, since handlers only authorize the `list_id` the mutation claims
 - WebSocket: `ws_auth_phase` in `handlers.rs` runs the timed `Auth`/`AuthAck` handshake
-  and filters broadcasts per list in both directions (`tests/ws_auth_test.rs`)
-- Bootstrap: `POST /api/lists` needs no token; `POST /api/lists/{id}/tokens` mints the
-  first token for a list with no auth **only while the list has zero tokens**. After that,
-  `POST /api/lists/{id}/tokens/authorized` (write token) is required
+  and filters broadcasts per list in both directions (`tests/ws_auth_test.rs`). Inbound
+  mutations need a write token; `SocketGrants` verifies tokens again on every use, so
+  revocation and expiry reach open sockets
+- Read-only lists (`tests/read_only_test.rs`, `e2e/tests/read-only.spec.ts`): the client
+  gets `INSUFFICIENT_PERMISSION` as `SyncError::ReadOnly`, distinct from a revocation.
+  `ItemStore::is_read_only` hides editing in the UI and `apply_unified_mutation` refuses
+  the mutation. Dashboard "Remove" forgets the list on this device only. Snapshots replace
+  the local copy. `import_token` keeps a valid held token unless the link grants more
+  (write beats read, then later expiry)
+- Bootstrap: `POST /api/lists` needs no `Authorization`; the client generates the list's
+  first write token and sends it in the body, and `Database::register_list` stores list and
+  token in one transaction. The same id with any other token gets 409 `LIST_TAKEN`. More
+  tokens come from `POST /api/lists/{id}/tokens/authorized` (write token)
 - Management: `GET /api/lists/{id}/tokens` lists a list's tokens (metadata, `is_current`)
   and `DELETE /api/lists/{id}/tokens/{token_id}` revokes one; both need a write token for
   that list. The list view's "Access" button (`access_panel.rs`) is the UI for it
@@ -303,8 +317,9 @@ visible whatever the filter, so a remote tick cannot remove an editor in use.
   all of them in the WS handshake, and sends the per-list token as an `Authorization`
   header on every HTTP call (never in the URL — the request span logs the path only)
 - Abuse limits: per-client rate limiting (`rate_limit.rs`; `RATE_LIMIT_PER_MINUTE`,
-  `RATE_LIMIT_UNAUTH_PER_MINUTE`, `TRUST_PROXY_HEADERS`), 16 KiB / 64 KiB (`/api/items`) / 2 MiB (`/api/sync`) body limits,
-  256 KiB WebSocket frames, `shared::validate_*` on every write
+  `RATE_LIMIT_UNAUTH_PER_MINUTE`, `TRUST_PROXY_HEADERS`), 16 KiB / 64 KiB (`/api/items`) / 2 MiB
+  (`/api/sync`) body limits, 256 KiB WebSocket frames, `WS_MAX_CONNECTIONS_PER_CLIENT` open sockets per client, sockets
+  that answer no ping for 90 s are closed, `shared::validate_*` on every write
 
 Threat model and known gaps: [SECURITY.md](./SECURITY.md).
 
@@ -380,7 +395,8 @@ STATIC_FILES_PATH=../frontend/dist  # Path to frontend build
 RUST_LOG=backend=info               # Logging level
 BOOTSTRAP_AUTH=on                   # Default on. "off" bypasses all token checks (warned)
 RATE_LIMIT_PER_MINUTE=600           # Per-client cap on authenticated /api routes; 0 disables
-RATE_LIMIT_UNAUTH_PER_MINUTE=60     # Per-client cap on POST /api/lists, bootstrap mint, WS upgrade
+RATE_LIMIT_UNAUTH_PER_MINUTE=60     # Per-client cap on POST /api/lists and WS upgrades
+WS_MAX_CONNECTIONS_PER_CLIENT=50    # Open WebSockets per client; 0 disables
 TRUST_PROXY_HEADERS=off             # "on" behind a reverse proxy so X-Forwarded-For identifies the client
 MUTATION_RETENTION_DAYS=30          # Log rows older than this are pruned (0 keeps everything)
 COMPACTION_INTERVAL_SECS=3600       # Seconds between compaction passes (0 disables)
@@ -416,6 +432,7 @@ pub struct AppState {
     pub ws_client_count: Arc<AtomicUsize>,
     pub mutation_count: Arc<AtomicU64>,
     pub ws_auth_timeout: Duration,   // 5 s in production
+    pub ws_idle_timeout: Duration,   // 90 s; pings go out every third of it
     pub auth_required: bool,         // false only under BOOTSTRAP_AUTH=off
 }
 ```
@@ -528,7 +545,8 @@ cargo test -p backend
 Integration tests: `tests/sync_integration_test.rs` (FK ordering, idempotency, cascade
 deletes, tombstones, offline sync), `tests/auth_integration_test.rs` (403 without token,
 wrong-list token, read-only token on writes), `tests/ws_auth_test.rs` (auth timeout,
-per-list broadcast filtering), `tests/hardening_test.rs` (rate limits, body limits,
+per-list broadcast filtering), `tests/read_only_test.rs` (what a read token can and cannot
+do over HTTP and WebSocket), `tests/hardening_test.rs` (rate limits, body limits,
 validation, bypass mode, header tokens), `tests/item_fields_test.rs` (notes, per-field
 conflicts, migrating a pre-notes database). `router::build_router` is shared with `main.rs`
 so the tests run the real middleware stack.

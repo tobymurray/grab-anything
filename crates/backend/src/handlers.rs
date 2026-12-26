@@ -1,5 +1,5 @@
 use axum::{
-    Json,
+    Extension, Json,
     extract::{
         Path, State, WebSocketUpgrade,
         ws::{Message, WebSocket},
@@ -11,20 +11,23 @@ use futures::{
     sink::SinkExt,
     stream::{SplitSink, SplitStream, StreamExt},
 };
-use shared::{Mutation, PROTOCOL_VERSION, ProtocolCheck, SyncRequest, SyncResponse, WsMessage, check_protocol};
-use std::{collections::HashSet, sync::Arc};
+use shared::{
+    CreateListRequest, Mutation, PROTOCOL_VERSION, ProtocolCheck, SyncRequest, SyncResponse, WsMessage, check_protocol,
+};
+use std::{collections::HashMap, sync::Arc};
 use tracing::{debug, error, info, warn};
 use uuid::Uuid;
 
 use crate::{
     capability::{
-        AuthError, ExtractToken, create_bootstrap_token_if_none, create_token, error_response, list_tokens_for_list,
-        raw_token, require_write, revoke_token, revoke_token_by_id, token_matches, verify_token,
+        AuthError, ExtractToken, create_token, error_response, hash_token, list_tokens_for_list, raw_token,
+        require_write, revoke_token, revoke_token_by_id, token_matches, verify_token,
     },
     models::{
-        CreateItemRequest, CreateListRequest, CreateTokenRequest, CreateTokenResponse, DbItem, DbList,
-        TokenInfoResponse, TokenSummary, UpdateItemRequest,
+        CreateItemRequest, CreateTokenRequest, CreateTokenResponse, DbItem, DbList, TokenInfoResponse, TokenSummary,
+        UpdateItemRequest,
     },
+    rate_limit::ConnectionSlot,
     state::AppState,
 };
 
@@ -36,6 +39,8 @@ pub enum ApiError {
     BadRequest(String),
     Forbidden(String),
     Auth(AuthError),
+    /// The list id exists (or existed) and the request's token is not one of its tokens.
+    ListTaken,
     /// The client speaks a newer protocol than this server.
     ProtocolUnsupported {
         client: u32,
@@ -53,6 +58,11 @@ impl IntoResponse for ApiError {
             ApiError::BadRequest(msg) => error_response(StatusCode::BAD_REQUEST, "BAD_REQUEST", &msg),
             ApiError::Forbidden(msg) => error_response(StatusCode::FORBIDDEN, "FORBIDDEN", &msg),
             ApiError::Auth(e) => e.into_response(),
+            ApiError::ListTaken => error_response(
+                StatusCode::CONFLICT,
+                "LIST_TAKEN",
+                "This list id is already in use with a different token",
+            ),
             ApiError::ProtocolUnsupported { client } => error_response(
                 StatusCode::BAD_REQUEST,
                 "PROTOCOL_UNSUPPORTED",
@@ -112,25 +122,18 @@ pub async fn get_lists(
     }
 }
 
-/// POST /api/lists - Create a new list
+/// Repeating a request with the same token succeeds, so a client that lost the response can retry.
 pub async fn create_list(
     State(state): State<AppState>,
     Json(req): Json<CreateListRequest>,
 ) -> Result<Json<DbList>, ApiError> {
     shared::validate_text("list name", &req.name).map_err(ApiError::BadRequest)?;
     shared::validate_position("list position", &req.position).map_err(ApiError::BadRequest)?;
-
-    if let Some(existing) = state.db.get_list(req.id).await? {
-        tracing::debug!(list_id = %req.id, "List already exists, returning existing");
-        return Ok(Json(existing));
-    }
-    if state.db.is_list_deleted(req.id).await? {
-        return Err(ApiError::BadRequest(format!("List {} was deleted", req.id)));
-    }
+    shared::validate_new_token(&req.token).map_err(ApiError::BadRequest)?;
 
     let now = chrono::Utc::now().timestamp_millis();
     let list = DbList {
-        id: req.id,
+        id: req.list_id,
         name: req.name,
         created_at: now,
         updated_at: now,
@@ -138,12 +141,24 @@ pub async fn create_list(
         is_default: req.is_default,
     };
 
-    let mutation = Mutation::ListAdd(list.to_list());
-    let seq = state.db.apply_mutation(&mutation, now, "api", 0).await?;
-    state.broadcast_to_list(list.id, seq, "api", mutation);
-    tracing::info!(list_id = %list.id, name = %list.name, "Created list");
+    let registered = state
+        .db
+        .register_list(&list.to_list(), &hash_token(&req.token), now, req.device_id.as_deref())
+        .await?;
+    if let Some(seq) = registered {
+        state.broadcast_to_list(list.id, seq, "api", Mutation::ListAdd(list.to_list()));
+        tracing::info!(list_id = %list.id, "Created list");
+        return Ok(Json(list));
+    }
 
-    Ok(Json(list))
+    match verify_token(state.db.pool(), &req.token).await {
+        Ok(info) if info.list_id == req.list_id => {
+            let existing = state.db.get_list(req.list_id).await?.ok_or(ApiError::NotFound)?;
+            Ok(Json(existing))
+        }
+        Err(e @ (AuthError::ListDeleted | AuthError::RevokedToken | AuthError::InternalError)) => Err(e.into()),
+        _ => Err(ApiError::ListTaken),
+    }
 }
 
 /// POST /api/items - Create a new item in the token's list (requires write permission)
@@ -301,13 +316,16 @@ pub async fn delete_item(
 
 /// POST /api/sync: apply the client's mutations, then return either the list's
 /// mutations after `since` or, when `since` is missing or older than the retained
-/// history, a snapshot of the list.
+/// history, a snapshot of the list. A read token may pull; a request carrying any
+/// mutation needs a write token and is otherwise rejected before anything is applied.
 pub async fn sync_mutations(
     ExtractToken(token): ExtractToken,
     State(state): State<AppState>,
     Json(req): Json<SyncRequest>,
 ) -> Result<Json<SyncResponse>, ApiError> {
-    require_write(&token).map_err(ApiError::from)?;
+    if !req.mutations.is_empty() {
+        require_write(&token)?;
+    }
     if check_protocol(req.protocol, PROTOCOL_VERSION) == ProtocolCheck::ServerOutdated {
         return Err(ApiError::ProtocolUnsupported { client: req.protocol });
     }
@@ -390,7 +408,9 @@ pub async fn sync_mutations(
     }
 
     let floor = state.db.compaction_floor(token.list_id).await?;
-    let resumable = req.since.filter(|since| *since >= floor);
+    let head = state.db.list_cursor(token.list_id).await?;
+    // Only a database that went back in time leaves a cursor past the head.
+    let resumable = req.since.filter(|since| (floor..=head).contains(since));
     let response = match resumable {
         Some(since) => {
             let rows = state.db.mutations_after(token.list_id, since).await?;
@@ -427,19 +447,62 @@ pub async fn sync_mutations(
     Ok(Json(response))
 }
 
-pub async fn websocket_handler(ws: WebSocketUpgrade, State(state): State<AppState>) -> Response {
+pub async fn websocket_handler(
+    ws: WebSocketUpgrade,
+    State(state): State<AppState>,
+    slot: Option<Extension<Arc<ConnectionSlot>>>,
+) -> Response {
     ws.max_message_size(crate::router::WS_MAX_MESSAGE_BYTES)
         .max_frame_size(crate::router::WS_MAX_MESSAGE_BYTES)
-        .on_upgrade(|socket| handle_websocket(socket, state))
+        .on_upgrade(move |socket| async move {
+            // Dropping it frees the slot, so it has to live as long as the connection.
+            let _slot = slot;
+            handle_websocket(socket, state).await;
+        })
 }
 
-/// Returns `Some(authorized_lists)` on success, or `None` if the auth window
+/// The verified tokens a WebSocket client presented, by list. A token is verified again
+/// each time it is used, so one that is revoked or expires stops working on open sockets.
+struct SocketGrants(HashMap<Uuid, Vec<String>>);
+
+impl SocketGrants {
+    fn covers(&self, list_id: Uuid) -> bool {
+        self.0.contains_key(&list_id)
+    }
+
+    /// A deleted list stays readable: its holders still have to receive the deletion.
+    async fn can_read(&self, state: &AppState, list_id: Uuid) -> bool {
+        for token in self.0.get(&list_id).into_iter().flatten() {
+            if matches!(
+                verify_token(state.db.pool(), token).await,
+                Ok(_) | Err(AuthError::ListDeleted)
+            ) {
+                return true;
+            }
+        }
+        false
+    }
+
+    async fn can_write(&self, state: &AppState, list_id: Uuid) -> bool {
+        for token in self.0.get(&list_id).into_iter().flatten() {
+            if verify_token(state.db.pool(), token)
+                .await
+                .is_ok_and(|info| info.permission.can_write())
+            {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+/// Returns `Some(grants)` on success, or `None` if the auth window
 /// expired, the connection was closed, or the sender could not be flushed.
 async fn ws_auth_phase(
     sender: &mut SplitSink<WebSocket, Message>,
     receiver: &mut SplitStream<WebSocket>,
     state: &AppState,
-) -> Option<HashSet<Uuid>> {
+) -> Option<SocketGrants> {
     // Wait up to `ws_auth_timeout` for the client to send an Auth message.
     let tokens = tokio::time::timeout(state.ws_auth_timeout, async {
         while let Some(Ok(msg)) = receiver.next().await {
@@ -467,12 +530,12 @@ async fn ws_auth_phase(
     .ok()
     .flatten()?; // timeout or None → auth fails
 
-    // Verify each token and collect the set of authorized list_ids.
-    let mut authorized: HashSet<Uuid> = HashSet::new();
-    for token_str in &tokens {
-        match verify_token(state.db.pool(), token_str).await {
+    // Verify each token and group the valid ones by list.
+    let mut grants: HashMap<Uuid, Vec<String>> = HashMap::new();
+    for token_str in tokens {
+        match verify_token(state.db.pool(), &token_str).await {
             Ok(info) => {
-                authorized.insert(info.list_id);
+                grants.entry(info.list_id).or_default().push(token_str);
             }
             Err(AuthError::InternalError) => {
                 error!("WS auth: DB error verifying token");
@@ -485,13 +548,13 @@ async fn ws_auth_phase(
 
     // Acknowledge — tell the client which lists it is subscribed to.
     let ack = WsMessage::AuthAck {
-        subscribed_lists: authorized.iter().cloned().collect(),
+        subscribed_lists: grants.keys().copied().collect(),
         protocol: PROTOCOL_VERSION,
     };
     if let Ok(json) = serde_json::to_string(&ack)
         && sender.send(Message::Text(json.into())).await.is_ok()
     {
-        Some(authorized)
+        Some(SocketGrants(grants))
     } else {
         None // Failed to flush AuthAck
     }
@@ -501,18 +564,19 @@ async fn handle_websocket(socket: WebSocket, state: AppState) {
     let (mut sender, mut receiver) = socket.split();
 
     // Phase 1: authenticate within the configured timeout window.
-    let authorized = if state.auth_required {
+    // `None` means token checks are bypassed.
+    let grants = if state.auth_required {
         let Some(auth) = ws_auth_phase(&mut sender, &mut receiver, &state).await else {
             warn!("WS client failed to authenticate; closing connection");
             let _ = sender.close().await;
             return;
         };
-        auth
+        Some(auth)
     } else {
-        std::collections::HashSet::new()
+        None
     };
 
-    let authorized = Arc::new(authorized);
+    let grants = Arc::new(grants);
     let mut mutation_rx = state.subscribe_mutations();
 
     // Create channel for sending messages back from recv task (e.g. Pong).
@@ -523,22 +587,40 @@ async fn handle_websocket(socket: WebSocket, state: AppState) {
     info!(
         ws_clients,
         total_mutations,
-        authorized_lists = authorized.len(),
+        authorized_lists = grants.as_ref().as_ref().map_or(0, |g| g.0.len()),
         "WebSocket client authenticated and connected"
     );
 
     // Spawn task to forward mutations and responses to client.
-    // Only forwards mutations whose list_id is in the client's authorized set.
-    let authorized_send = authorized.clone();
-    let bypass_auth = !state.auth_required;
+    // Only forwards mutations for lists the client's tokens still grant access to.
+    let send_grants = grants.clone();
+    let send_state = state.clone();
+    let idle_timeout = state.ws_idle_timeout;
     let mut send_task = tokio::spawn(async move {
+        // Browsers answer pings by themselves, so only a connection whose peer is gone goes idle.
+        let mut ping = tokio::time::interval_at(tokio::time::Instant::now() + idle_timeout / 3, idle_timeout / 3);
         loop {
             tokio::select! {
+                _ = ping.tick() => {
+                    if sender.send(Message::Ping(Default::default())).await.is_err() {
+                        break;
+                    }
+                }
                 result = mutation_rx.recv() => {
                     match result {
                         Ok(applied) => {
-                            if !bypass_auth && !authorized_send.contains(&applied.list_id) {
-                                continue;
+                            if let Some(grants) = send_grants.as_ref() {
+                                if !grants.covers(applied.list_id) {
+                                    continue;
+                                }
+                                if !grants.can_read(&send_state, applied.list_id).await {
+                                    info!(
+                                        list_id = %applied.list_id,
+                                        "WS token no longer valid; closing so the client re-authenticates"
+                                    );
+                                    let _ = sender.close().await;
+                                    break;
+                                }
                             }
                             let msg = WsMessage::Mutated {
                                 mutation: applied.mutation,
@@ -580,12 +662,11 @@ async fn handle_websocket(socket: WebSocket, state: AppState) {
     });
 
     // Handle incoming messages from client.
-    // Validates that incoming mutations target an authorized list before applying.
+    // Applies a mutation only if the client holds a valid write token for its list.
     let recv_state = state.clone();
-    let bypass_auth_recv = !state.auth_required;
-    let authorized_recv = authorized.clone();
+    let recv_grants = grants.clone();
     let mut recv_task = tokio::spawn(async move {
-        while let Some(Ok(msg)) = receiver.next().await {
+        while let Ok(Some(Ok(msg))) = tokio::time::timeout(idle_timeout, receiver.next()).await {
             match msg {
                 Message::Text(text) => {
                     debug!("Received WebSocket message: {}", text);
@@ -612,11 +693,13 @@ async fn handle_websocket(socket: WebSocket, state: AppState) {
                                     continue;
                                 }
 
-                                if !bypass_auth_recv && !authorized_recv.contains(&list_id) {
+                                if let Some(grants) = recv_grants.as_ref()
+                                    && !grants.can_write(&recv_state, list_id).await
+                                {
                                     warn!(
                                         list_id = %list_id,
                                         mutation_type = mutation.mutation_type(),
-                                        "WS client sent mutation for unauthorized list; ignoring"
+                                        "WS client sent mutation without write access to its list; ignoring"
                                     );
                                     continue;
                                 }
@@ -671,55 +754,6 @@ async fn process_unified_mutation(state: &AppState, mutation: &Mutation, device_
 // ============================================================================
 // Capability Token Management Handlers
 // ============================================================================
-
-/// POST /api/lists/{list_id}/tokens - Create a new capability token for a list
-///
-/// Bootstrap behavior: If NO tokens exist for the list yet, this endpoint allows
-/// unauthenticated token creation (giving the list creator their first token).
-/// After the first token exists, only write tokens can create additional tokens.
-pub async fn create_list_token(
-    State(state): State<AppState>,
-    Path(list_id): Path<Uuid>,
-    Json(req): Json<CreateTokenRequest>,
-) -> Result<Json<CreateTokenResponse>, ApiError> {
-    // Verify list exists
-    let _list = state.db.get_list(list_id).await?.ok_or(ApiError::NotFound)?;
-
-    // Parse permission
-    let permission = req
-        .permission
-        .parse::<shared::Permission>()
-        .map_err(|_| ApiError::BadRequest("Invalid permission".to_string()))?;
-    validate_expiry(req.expires_at)?;
-
-    let Some(token) = create_bootstrap_token_if_none(
-        state.db.pool(),
-        list_id,
-        permission,
-        req.expires_at,
-        req.device_id.clone(),
-    )
-    .await?
-    else {
-        return Err(ApiError::BadRequest(
-            "Tokens already exist. Use authenticated endpoint with write permission.".to_string(),
-        ));
-    };
-
-    tracing::info!(
-        list_id = %list_id,
-        permission = %permission.as_str(),
-        "Created bootstrap token (first token for list)"
-    );
-
-    Ok(Json(CreateTokenResponse {
-        token: token.token,
-        list_id,
-        permission: permission.as_str().to_string(),
-        created_at: shared::current_timestamp_ms(),
-        expires_at: req.expires_at,
-    }))
-}
 
 /// POST /api/lists/{list_id}/tokens/authorized - Create token with authentication
 ///

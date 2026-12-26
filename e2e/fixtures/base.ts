@@ -1,3 +1,4 @@
+import { randomBytes } from "crypto";
 import { test as base, Locator, Page, expect } from "@playwright/test";
 import { spawn } from "child_process";
 import * as fs from "fs";
@@ -241,28 +242,19 @@ export function backendUrl(endpoint: string): string {
   return `http://localhost:${backendPort}/api/${endpoint.replace(/^\//, "")}`;
 }
 
-/** Create a list + bootstrap token via the backend API (no auth required). */
+/** Returns the list's write token. */
 export async function apiCreateListWithToken(
   listId: string,
   name: string
 ): Promise<string> {
-  // Create list (unauthenticated)
-  const listRes = await fetch(backendUrl("lists"), {
+  const token = randomBytes(16).toString("hex");
+  const res = await fetch(backendUrl("lists"), {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ id: listId, name, position: "a0", is_default: false }),
+    body: JSON.stringify({ list_id: listId, name, position: "a0", is_default: false, token }),
   });
-  if (!listRes.ok) throw new Error(`POST /api/lists failed: ${listRes.status}`);
-
-  // Bootstrap first token (no auth needed for first token on a list)
-  const tokRes = await fetch(backendUrl(`lists/${listId}/tokens`), {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ permission: "write", expires_at: null }),
-  });
-  if (!tokRes.ok) throw new Error(`POST /api/lists/${listId}/tokens failed: ${tokRes.status}`);
-  const { token } = await tokRes.json();
-  return token as string;
+  if (!res.ok) throw new Error(`POST /api/lists failed: ${res.status}`);
+  return token;
 }
 
 // ── Internal ──────────────────────────────────────────────────────────────────

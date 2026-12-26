@@ -66,8 +66,7 @@ info:
     The server never returns 401.
 
     The only unauthenticated write is `POST /api/lists`, which bootstraps a new list.
-    The intended flow is: create the list, then mint its first token with
-    `POST /api/lists/{list_id}/tokens` (works only while the list has zero tokens).
+    The client generates the list's first write token and sends it with that request.
 
     Setting the server environment variable `BOOTSTRAP_AUTH=off` disables all token
     checks (the server logs a warning). It is intended only for bootstrapping an existing
@@ -382,16 +381,16 @@ paths:
       description: |
         Creates a new list with a client-generated ID. **No capability token is required**;
         this is the only unauthenticated write in the API and is the bootstrap step for a
-        brand-new list. After creating a list, mint its first token with
-        `POST /api/lists/{list_id}/tokens`.
+        brand-new list. The client also generates the list's first `write` token; the server
+        stores both in one transaction, so a list never exists without a token.
 
-        Idempotent on `id`: if a list with the given ID already exists, the existing list
-        is returned unchanged. The server sets `created_at` and `updated_at`.
+        Idempotent: repeating the request with the same `id` and `token` returns the existing
+        list unchanged. If the ID is taken and `token` is not a valid token of that list, the
+        answer is 409 `LIST_TAKEN`. The server sets `created_at` and `updated_at`.
 
         `name` must be at most 1000 chars with no control characters and `position` must be
-        a valid order key (see `OrderKey`); either failing yields 400. If the ID carries a
-        deletion tombstone (the list was deleted earlier) the request is rejected with 400
-        `List <id> was deleted`; deleted lists cannot be resurrected.
+        a valid order key (see `OrderKey`); either failing yields 400. Deleted lists
+        cannot be resurrected: the list's own token gets 410, any other token 409.
 
         Creating the list applies and logs a `ListAdd` mutation, which becomes sequence
         number 1 of the new list, and broadcasts it as a `Mutated` frame
@@ -413,7 +412,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/DbList'
         '400':
-          description: "Invalid name or position, or the list ID has a deletion tombstone (`errcode: BAD_REQUEST`)"
+          description: "Invalid name, position or token (`errcode: BAD_REQUEST`)"
           content:
             application/json:
               schema:
@@ -423,10 +422,21 @@ paths:
                   value:
                     errcode: BAD_REQUEST
                     error: 'list position is not a valid order key: "2.0"'
-                tombstoned:
+                invalidToken:
                   value:
                     errcode: BAD_REQUEST
-                    error: "List 660e8400-e29b-41d4-a716-446655440000 was deleted"
+                    error: "token must be 22 to 64 characters"
+        '409':
+          description: "The list ID is in use and the token is not one of that list's (`errcode: LIST_TAKEN`)"
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+              example:
+                errcode: LIST_TAKEN
+                error: "This list id is already in use with a different token"
+        '410':
+          $ref: '#/components/responses/Gone'
         '500':
           $ref: '#/components/responses/DatabaseError'
 
@@ -438,8 +448,9 @@ paths:
         mutations and pulls either the list's mutation log after its cursor or, when it has
         no usable cursor, a snapshot of the list's current state.
 
-        **Requires a `write` token, even for a pull-only sync with an empty `mutations`
-        array.** A `read` token yields 403 `INSUFFICIENT_PERMISSION`. If the token's list
+        A `read` token may pull: send an empty `mutations` array. **Pushing requires a
+        `write` token**; a request with any mutation made with a `read` token yields 403
+        `INSUFFICIENT_PERMISSION` and applies nothing. If the token's list
         has been deleted, every sync for it (push or pull) yields 410 `LIST_DELETED`; the
         client should drop the list locally. On `TOKEN_REVOKED` / `TOKEN_UNKNOWN` /
         `TOKEN_EXPIRED` it should keep the local copy read-only instead.
@@ -646,7 +657,7 @@ paths:
         '403':
           description: |
             Missing/invalid token (`TOKEN_UNKNOWN`, `TOKEN_REVOKED`, `TOKEN_EXPIRED`), a
-            `read` token (`INSUFFICIENT_PERMISSION`), or a mutation targeting a list other
+            `read` token sending mutations (`INSUFFICIENT_PERMISSION`), or a mutation targeting a list other
             than the token's list (`FORBIDDEN`).
           content:
             application/json:
@@ -747,59 +758,6 @@ paths:
           $ref: '#/components/responses/Forbidden'
         '410':
           $ref: '#/components/responses/Gone'
-        '500':
-          $ref: '#/components/responses/DatabaseError'
-    post:
-      summary: Create a capability token (bootstrap)
-      description: |
-        Creates the **first** capability token for a list. No authentication is required,
-        but this works only while the list has zero tokens. Once any token exists the
-        endpoint returns 400 `Tokens already exist. Use authenticated endpoint with write
-        permission.` and you must use `/api/lists/{list_id}/tokens/authorized` instead.
-
-        Returns 404 if the list does not exist, and 400 `Invalid permission` if
-        `permission` is not `read` or `write`.
-      tags:
-        - tokens
-      security: []
-      parameters:
-        - name: list_id
-          in: path
-          required: true
-          schema:
-            type: string
-            format: uuid
-          description: List UUID
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              $ref: '#/components/schemas/CreateTokenRequest'
-      responses:
-        '200':
-          description: Token created successfully
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/CreateTokenResponse'
-        '400':
-          description: "Tokens already exist for this list, or the permission string is invalid (`errcode: BAD_REQUEST`)"
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ErrorBody'
-              examples:
-                tokensExist:
-                  value:
-                    errcode: BAD_REQUEST
-                    error: "Tokens already exist. Use authenticated endpoint with write permission."
-                invalidPermission:
-                  value:
-                    errcode: BAD_REQUEST
-                    error: "Invalid permission"
-        '404':
-          $ref: '#/components/responses/NotFound'
         '500':
           $ref: '#/components/responses/DatabaseError'
 
@@ -980,11 +938,14 @@ paths:
            the client compares `AuthAck.protocol` with its own and, when the server is
            newer, updates itself (see "Protocol versioning").
         5. From then on the server forwards only `Mutated` broadcasts whose `list_id` is
-           in the subscription set, and accepts only inbound `Mutate` frames whose
-           mutation `list_id()` is in the set. Mutations for other lists are ignored with a
-           server-side warning (no error is sent to the client). Both `read` and `write`
-           tokens subscribe to broadcasts; the WebSocket path does not currently
-           distinguish read from write for inbound mutations.
+           in the subscription set, and accepts only inbound `Mutate` frames for which the
+           client presented a `write` token for the mutation's `list_id()`. Other mutations
+           are ignored with a server-side warning (no error is sent to the client). Both
+           `read` and `write` tokens subscribe to broadcasts.
+        6. Tokens are verified again on every use. Once a list's token has been revoked or
+           has expired, its inbound mutations are ignored, and instead of forwarding the
+           list's next broadcast the server closes the socket so that the client
+           re-authenticates and learns why over `POST /api/sync`.
 
         **Message Types** (internally tagged via `type`):
         - `Auth` (client -> server): raw capability tokens plus the client's `protocol`
@@ -1194,12 +1155,13 @@ components:
       type: object
       description: Request to create a new list (unauthenticated bootstrap)
       required:
-        - id
+        - list_id
         - name
         - position
         - is_default
+        - token
       properties:
-        id:
+        list_id:
           type: string
           format: uuid
           description: Client-generated list ID (for idempotency)
@@ -1214,6 +1176,19 @@ components:
           type: boolean
           description: Whether this should be the default list
           default: false
+        token:
+          type: string
+          description: |
+            The list's first write token, generated by the client from a cryptographic random
+            source (at least 128 bits). Only its SHA-256 hash is stored.
+          minLength: 22
+          maxLength: 64
+          pattern: '^[A-Za-z0-9_-]+$'
+          example: 5f0c4b1e9d7a4c38a2b6e1f09c3d7a55
+        device_id:
+          type: string
+          nullable: true
+          description: Recorded as the token's `created_by_device_id`
 
     SyncRequest:
       type: object
@@ -1258,7 +1233,7 @@ components:
             32-bit). Optional; clients from before versioning omit it and are treated as
             `0`. A value **greater** than the server's version is rejected with 400
             `PROTOCOL_UNSUPPORTED`; a lower value is served normally.
-          example: 1
+          example: 2
 
     SyncResponse:
       type: object
@@ -1309,7 +1284,7 @@ components:
             The server's wire-protocol version (`shared::PROTOCOL_VERSION`, unsigned
             32-bit). A client that sees a value greater than its own is outdated and
             should update itself (see "Protocol versioning").
-          example: 1
+          example: 2
 
     Snapshot:
       type: object
@@ -1796,7 +1771,7 @@ components:
             The client's wire-protocol version (`shared::PROTOCOL_VERSION`, unsigned
             32-bit). Optional; clients from before versioning omit it and are treated as
             `0`. The server logs a mismatch but always replies `AuthAck`.
-          example: 1
+          example: 2
       example:
         type: Auth
         tokens: ["Zm9vYmFyYmF6cXV4MTIzNDU2"]
@@ -1828,7 +1803,7 @@ components:
             The server's wire-protocol version (`shared::PROTOCOL_VERSION`, unsigned
             32-bit). A client that sees a value greater than its own is outdated and
             should update itself (see "Protocol versioning").
-          example: 1
+          example: 2
       example:
         type: AuthAck
         subscribed_lists: ["660e8400-e29b-41d4-a716-446655440000"]
@@ -1839,7 +1814,7 @@ components:
       description: |
         Client -> server: apply `mutation`. The server validates it (`Mutation::validate`;
         an invalid mutation is ignored with a server-side warning), checks that its
-        `list_id()` is in the connection's subscribed set (otherwise ignored), applies and
+        connection holds a valid `write` token for its `list_id()` (otherwise ignored), applies and
         logs it with the list's next `list_seq`, and broadcasts a `Mutated` frame carrying
         that `seq` to every subscriber of the list, including the sender. Failures are
         logged server-side and never reported to the sender.
@@ -2100,7 +2075,7 @@ components:
           type: integer
           minimum: 0
           description: Wire-protocol version this server speaks (unsigned 32-bit).
-          example: 1
+          example: 2
         server:
           type: string
           description: |

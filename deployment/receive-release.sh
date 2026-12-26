@@ -21,6 +21,8 @@ stopped= switched=
 trap '' HUP PIPE
 finish() {
     set +e
+    # A second Ctrl-C must not cut the recovery short.
+    trap '' INT TERM
     rm -rf "$staging"
     [[ -n $stopped ]] || return
     if [[ -n $switched ]]; then
@@ -55,6 +57,14 @@ point_current_at() {
     mv -T "$ROOT/current.new" "$ROOT/current"
 }
 
+# As in restore-backup.sh, for when this copy goes back. A database from before this column still deploys.
+stamp() {
+    local columns
+    columns=$(sqlite3 "$1" "SELECT group_concat(name) FROM pragma_table_info('lists')") || return 1
+    [[ ,$columns, == *,compaction_floor,* ]] || return 0
+    sqlite3 -bail "$1" "UPDATE lists SET compaction_floor = MAX(compaction_floor, $(date +%s%3N))"
+}
+
 previous=$(readlink "$ROOT/current" || true)
 # A unique directory per deploy, so redeploying a commit never overwrites the running release.
 release=$ROOT/releases/$(date -u +%Y%m%dT%H%M%S)-${version:0:12}
@@ -66,7 +76,7 @@ stopped=1
 sudo systemctl stop grab-anything
 if [[ -f $DB ]]; then
     backup=$BACKUPS/$(basename "$release").db
-    if ! sqlite3 "$DB" ".backup '$backup'"; then
+    if ! sqlite3 "$DB" ".backup '$backup'" || ! stamp "$backup"; then
         echo "Backup failed; keeping the current release"
         rm -f "$backup"
         exit 1

@@ -4,9 +4,9 @@ use axum::{
     http::{Request, StatusCode, header},
 };
 use backend::{
-    capability::{create_bootstrap_token_if_none, create_token},
+    capability::{create_token, revoke_token},
     db::Database,
-    rate_limit::{RateLimiter, RateLimits},
+    rate_limit::{ConnectionLimiter, RateLimiter, RateLimits},
     router::{DEFAULT_BODY_LIMIT, RouterOptions, build_router},
     state::AppState,
 };
@@ -34,6 +34,7 @@ fn unauth_limit(per_minute: u32, trust_proxy_headers: bool) -> RateLimits {
     RateLimits {
         general: RateLimiter::per_minute(0),
         unauthenticated: RateLimiter::per_minute(per_minute),
+        ws_connections: ConnectionLimiter::new(0),
         trust_proxy_headers,
     }
 }
@@ -58,7 +59,7 @@ fn get_req(uri: &str) -> Request<Body> {
 }
 
 fn list_body(id: Uuid) -> serde_json::Value {
-    serde_json::json!({ "id": id, "name": "Test", "position": "a0", "is_default": false })
+    serde_json::json!({ "list_id": id, "name": "Test", "position": "a0", "is_default": false, "token": Uuid::new_v4().simple().to_string() })
 }
 
 fn list_body_forwarded_from(ip: &str) -> Request<Body> {
@@ -75,14 +76,6 @@ fn item_add(list_id: Uuid, title: &str) -> serde_json::Value {
 
 fn sync_body(mutations: Vec<serde_json::Value>) -> serde_json::Value {
     serde_json::json!({ "mutations": mutations, "since": null })
-}
-
-fn bootstrap_token_req(list_id: Uuid) -> Request<Body> {
-    json_req(
-        "POST",
-        &format!("/api/lists/{list_id}/tokens"),
-        serde_json::json!({ "permission": "write" }),
-    )
 }
 
 async fn create_list(app: &Router, id: Uuid) {
@@ -130,16 +123,6 @@ async fn unauthenticated_list_creation_is_rate_limited() {
         .unwrap();
     assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
     assert!(resp.headers().contains_key("retry-after"), "429 must carry Retry-After");
-}
-
-#[tokio::test]
-async fn bootstrap_token_minting_shares_the_unauthenticated_bucket() {
-    let (app, _) = build_app(true, unauth_limit(1, false)).await;
-    let list_id = Uuid::new_v4();
-    create_list(&app, list_id).await;
-
-    let resp = app.clone().oneshot(bootstrap_token_req(list_id)).await.unwrap();
-    assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
 }
 
 #[tokio::test]
@@ -194,7 +177,7 @@ async fn oversized_list_body_is_rejected() {
         .oneshot(json_req(
             "POST",
             "/api/lists",
-            serde_json::json!({ "id": Uuid::new_v4(), "name": huge_name, "position": "a0", "is_default": false }),
+            serde_json::json!({ "list_id": Uuid::new_v4(), "name": huge_name, "position": "a0", "is_default": false, "token": Uuid::new_v4().simple().to_string() }),
         ))
         .await
         .unwrap();
@@ -238,7 +221,7 @@ async fn over_long_list_name_is_a_400_not_a_row() {
         .oneshot(json_req(
             "POST",
             "/api/lists",
-            serde_json::json!({ "id": id, "name": "x".repeat(shared::MAX_TEXT_LEN + 1), "position": "a0", "is_default": false }),
+            serde_json::json!({ "list_id": id, "name": "x".repeat(shared::MAX_TEXT_LEN + 1), "position": "a0", "is_default": false, "token": Uuid::new_v4().simple().to_string() }),
         ))
         .await
         .unwrap();
@@ -328,33 +311,138 @@ async fn bypass_mode_sync_and_reads_work_without_tokens() {
     assert_eq!(body_json(resp).await.as_array().unwrap().len(), 2);
 }
 
-// ─── bootstrap minting ──────────────────────────────────────────────────────
+// ─── registering a list ─────────────────────────────────────────────────────
+
+fn list_body_with(id: Uuid, token: &str) -> serde_json::Value {
+    let mut body = list_body(id);
+    body["token"] = token.into();
+    body
+}
+
+async fn register(app: &Router, id: Uuid, token: &str) -> axum::response::Response {
+    let req = json_req("POST", "/api/lists", list_body_with(id, token));
+    app.clone().oneshot(req).await.unwrap()
+}
 
 #[tokio::test]
-async fn bootstrap_mint_is_atomic_and_one_shot() {
+async fn a_new_list_is_usable_with_the_token_it_was_created_with() {
+    let (app, _) = build_app(true, RateLimits::disabled()).await;
+    let id = Uuid::new_v4();
+    let token = Uuid::new_v4().simple().to_string();
+    assert_eq!(register(&app, id, &token).await.status(), StatusCode::OK);
+
+    let resp = app
+        .clone()
+        .oneshot(bearer(
+            json_req("POST", "/api/sync", sync_body(vec![item_add(id, "Milk")])),
+            &token,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    let again = register(&app, id, &token).await;
+    assert_eq!(again.status(), StatusCode::OK, "a lost response can be retried");
+    assert_eq!(body_json(again).await["name"], "Test");
+}
+
+#[tokio::test]
+async fn nobody_else_can_claim_a_list_by_its_id() {
     let (app, state) = build_app(true, RateLimits::disabled()).await;
-    let list_id = Uuid::new_v4();
-    create_list(&app, list_id).await;
+    let id = Uuid::new_v4();
+    create_list(&app, id).await;
+    let other_list = Uuid::new_v4();
+    let other_token = Uuid::new_v4().simple().to_string();
+    register(&app, other_list, &other_token).await;
 
-    let mut handles = Vec::new();
-    for _ in 0..10 {
-        let pool = state.db.pool().clone();
-        handles.push(tokio::spawn(async move {
-            create_bootstrap_token_if_none(&pool, list_id, Permission::Write, None, None)
-                .await
-                .unwrap()
-        }));
+    for token in [Uuid::new_v4().simple().to_string(), other_token] {
+        let resp = register(&app, id, &token).await;
+        assert_eq!(resp.status(), StatusCode::CONFLICT);
+        let body = body_string(resp).await;
+        assert!(body.contains("LIST_TAKEN"));
+        assert!(!body.contains("\"name\""), "the list's name must not leak: {body}");
     }
-    let mut winners = 0;
-    for h in handles {
-        if h.await.unwrap().is_some() {
-            winners += 1;
-        }
-    }
-    assert_eq!(winners, 1, "exactly one concurrent bootstrap mint may succeed");
 
-    let resp = app.oneshot(bootstrap_token_req(list_id)).await.unwrap();
-    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    // A list without any token, however it came to exist, is not claimable either.
+    let orphan = shared::List {
+        id: Uuid::new_v4(),
+        name: "Orphan".into(),
+        created_at: 1,
+        updated_at: 1,
+        position: "a0".into(),
+        is_default: false,
+    };
+    let add = shared::Mutation::ListAdd(orphan.clone());
+    state.db.apply_mutation(&add, 1, "test", 0).await.unwrap();
+    let resp = register(&app, orphan.id, &Uuid::new_v4().simple().to_string()).await;
+    assert_eq!(resp.status(), StatusCode::CONFLICT);
+
+    let mint_without_a_token = json_req(
+        "POST",
+        &format!("/api/lists/{}/tokens", orphan.id),
+        serde_json::json!({ "permission": "write" }),
+    );
+    let resp = app.oneshot(mint_without_a_token).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::METHOD_NOT_ALLOWED);
+}
+
+#[tokio::test]
+async fn registering_again_with_a_revoked_token_says_so() {
+    let (app, state) = build_app(true, RateLimits::disabled()).await;
+    let (id, token) = (Uuid::new_v4(), Uuid::new_v4().simple().to_string());
+    register(&app, id, &token).await;
+    revoke_token(state.db.pool(), &token).await.unwrap();
+    let body = body_string(register(&app, id, &token).await).await;
+    assert!(body.contains("TOKEN_REVOKED"), "{body}");
+}
+
+#[tokio::test]
+async fn concurrent_claims_of_one_id_have_one_winner() {
+    // A file, not ":memory:", so the pool's connections share one database.
+    let path = std::env::temp_dir().join(format!("grab-anything-claims-{}.db", Uuid::new_v4()));
+    let db = Database::new(&format!("sqlite:{}", path.display())).await.unwrap();
+    let app = build_router(AppState::new(db), RouterOptions::default());
+    let id = Uuid::new_v4();
+    let claims = (0..10).map(|_| {
+        let app = app.clone();
+        tokio::spawn(async move { register(&app, id, &Uuid::new_v4().simple().to_string()).await.status() })
+    });
+    let mut statuses = Vec::new();
+    for claim in claims.collect::<Vec<_>>() {
+        statuses.push(claim.await.unwrap());
+    }
+    for suffix in ["", "-shm", "-wal"] {
+        let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+    }
+    let count = |s| statuses.iter().filter(|x| **x == s).count();
+    assert_eq!(
+        (count(StatusCode::OK), count(StatusCode::CONFLICT)),
+        (1, 9),
+        "{statuses:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_deleted_list_cannot_be_registered_again() {
+    let (app, state) = build_app(true, RateLimits::disabled()).await;
+    let id = Uuid::new_v4();
+    let token = Uuid::new_v4().simple().to_string();
+    register(&app, id, &token).await;
+    let delete = shared::Mutation::ListDelete(id);
+    state.db.apply_mutation(&delete, 1, "test", 0).await.unwrap();
+
+    assert_eq!(register(&app, id, &token).await.status(), StatusCode::GONE);
+    let stranger = Uuid::new_v4().simple().to_string();
+    assert_eq!(register(&app, id, &stranger).await.status(), StatusCode::CONFLICT);
+}
+
+#[tokio::test]
+async fn weak_or_malformed_tokens_are_rejected() {
+    let (app, _) = build_app(true, RateLimits::disabled()).await;
+    for token in ["", "short", &"x".repeat(65), "has spaces in it, 22 chars+"] {
+        let resp = register(&app, Uuid::new_v4(), token).await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{token:?}");
+    }
 }
 
 // ─── token management auth ──────────────────────────────────────────────────

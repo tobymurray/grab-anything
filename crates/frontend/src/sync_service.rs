@@ -1,7 +1,7 @@
 use crate::app_config::FrontendConfig;
 use crate::log_debug;
-use serde::{Deserialize, Serialize};
-use shared::{List, Mutation, SyncRequest, SyncResponse};
+use serde::Deserialize;
+use shared::{CreateListRequest, List, Mutation, SyncRequest, SyncResponse};
 use uuid::Uuid;
 use web_sys::console;
 
@@ -40,6 +40,9 @@ pub enum SyncError {
     /// Sync will fail but local operations continue
     TokenAuthenticationFailed { message: String },
 
+    /// The token is valid but only grants read access, so the changes sent with it were refused.
+    ReadOnly,
+
     /// The list was deleted on the server; the local copy should be discarded.
     ListDeleted,
 
@@ -60,6 +63,7 @@ impl SyncError {
             SyncError::ForeignKeyViolation { .. } => false,
             // Token auth failures are NOT retriable - user needs new token
             SyncError::TokenAuthenticationFailed { .. } => false,
+            SyncError::ReadOnly => false,
             SyncError::ListDeleted => false,
             SyncError::ServerOutdated => true,
         }
@@ -85,6 +89,9 @@ impl SyncError {
                     message
                 )
             }
+            SyncError::ReadOnly => {
+                "This list is shared with you as read only, so your changes to it were not saved.".to_string()
+            }
             SyncError::ListDeleted => "This list was deleted on another device.".to_string(),
             SyncError::ServerOutdated => "The server is being updated; changes will sync shortly.".to_string(),
         }
@@ -98,6 +105,9 @@ impl SyncError {
         }
         if errcode.as_deref() == Some("PROTOCOL_UNSUPPORTED") {
             return SyncError::ServerOutdated;
+        }
+        if errcode.as_deref() == Some("INSUFFICIENT_PERMISSION") {
+            return SyncError::ReadOnly;
         }
         if status == 403 {
             return SyncError::TokenAuthenticationFailed {
@@ -172,14 +182,6 @@ impl std::fmt::Display for SyncError {
     }
 }
 
-#[derive(Debug, Serialize)]
-struct CreateListPayload<'a> {
-    id: Uuid,
-    name: &'a str,
-    position: &'a str,
-    is_default: bool,
-}
-
 #[derive(Debug, Clone, Deserialize)]
 pub struct TokenResponse {
     pub token: String,
@@ -196,6 +198,15 @@ pub struct TokenSummary {
     pub revoked_at: Option<i64>,
     pub created_by_device_id: Option<String>,
     pub is_current: bool,
+}
+
+/// What `GET /api/tokens/info` reports about the token presented to it.
+#[derive(Debug, Clone, Deserialize)]
+pub struct TokenInfo {
+    pub list_id: Uuid,
+    pub list_name: String,
+    pub permission: String,
+    pub expires_at: Option<i64>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -233,36 +244,22 @@ impl SyncService {
             .map_err(|e| SyncError::SerializationError(format!("JSON parse error: {:?}", e)))
     }
 
-    pub async fn register_list(&self, list: &List) -> Result<(), SyncError> {
+    /// Safe to repeat with the same token.
+    pub async fn register_list(&self, list: &List, token: &str) -> Result<(), SyncError> {
         let url = FrontendConfig::get().api_endpoint("lists");
-        let payload = CreateListPayload {
-            id: list.id,
-            name: &list.name,
-            position: &list.position,
+        let payload = CreateListRequest {
+            list_id: list.id,
+            name: list.name.clone(),
+            position: list.position.clone(),
             is_default: list.is_default,
+            token: token.to_string(),
+            device_id: Some(crate::device_id::get_or_create_device_id()),
         };
         let request = gloo_net::http::Request::post(&url)
             .json(&payload)
             .map_err(|e| SyncError::SerializationError(format!("JSON serialize error: {:?}", e)))?;
         ok_or_error(request.send().await, "Failed to register list").await?;
         Ok(())
-    }
-
-    pub async fn mint_bootstrap_token(&self, list_id: Uuid) -> Result<TokenResponse, SyncError> {
-        let url = format!("{}/api/lists/{}/tokens", FrontendConfig::get().api_url, list_id);
-        let payload = serde_json::json!({
-            "permission": "write",
-            "expires_at": null,
-            "device_id": crate::device_id::get_or_create_device_id()
-        });
-        let request = gloo_net::http::Request::post(&url)
-            .json(&payload)
-            .map_err(|e| SyncError::SerializationError(format!("JSON serialize error: {:?}", e)))?;
-        let response = ok_or_error(request.send().await, "Failed to mint bootstrap token").await?;
-        response
-            .json()
-            .await
-            .map_err(|e| SyncError::SerializationError(format!("JSON parse error: {:?}", e)))
     }
 
     pub async fn mint_share_token(
@@ -287,6 +284,16 @@ impl SyncService {
             .json(&payload)
             .map_err(|e| SyncError::SerializationError(format!("JSON serialize error: {:?}", e)))?;
         let response = ok_or_error(request.send().await, "Failed to mint share token").await?;
+        response
+            .json()
+            .await
+            .map_err(|e| SyncError::SerializationError(format!("JSON parse error: {:?}", e)))
+    }
+
+    pub async fn token_info(&self, token: &str) -> Result<TokenInfo, SyncError> {
+        let url = FrontendConfig::get().api_endpoint("tokens/info");
+        let request = gloo_net::http::Request::get(&url).header("Authorization", &format!("Bearer {token}"));
+        let response = ok_or_error(request.send().await, "Failed to look up token").await?;
         response
             .json()
             .await
@@ -413,6 +420,18 @@ mod tests {
             matches!(err, SyncError::TokenAuthenticationFailed { .. }),
             "403 should produce TokenAuthenticationFailed"
         );
+    }
+
+    #[test]
+    fn test_from_http_error_separates_read_only_from_revoked() {
+        let body = |errcode: &str| format!(r#"{{"errcode":"{errcode}","error":"no"}}"#);
+        let read_only = SyncError::from_http_error(403, body("INSUFFICIENT_PERMISSION"));
+        assert!(matches!(read_only, SyncError::ReadOnly));
+        assert!(!read_only.is_retriable());
+        for errcode in ["TOKEN_REVOKED", "TOKEN_EXPIRED", "TOKEN_UNKNOWN"] {
+            let err = SyncError::from_http_error(403, body(errcode));
+            assert!(matches!(err, SyncError::TokenAuthenticationFailed { .. }), "{errcode}");
+        }
     }
 
     #[test]

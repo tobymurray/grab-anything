@@ -42,6 +42,8 @@ pub fn ItemView(
     announce: WriteSignal<String>,
 ) -> impl IntoView {
     let id = item.id;
+    let list_id = item.list_id;
+    let read_only = Memo::new(move |_| store.is_read_only(list_id));
     let saved = Memo::new(move |previous: Option<&Item>| {
         store
             .items()
@@ -177,7 +179,7 @@ pub fn ItemView(
                     class="toggle"
                     aria-label=toggle_label
                     prop:checked=move || completed.get()
-                    prop:disabled=move || reordering.get()
+                    prop:disabled=move || reordering.get() || read_only.get()
                     on:change=move |ev| store.set_complete(id, event_target_checked(&ev))
                 />
                 <button
@@ -239,6 +241,7 @@ pub fn ItemView(
                         maxlength=shared::MAX_TEXT_LEN.to_string()
                         autocomplete="off"
                         enterkeyhint="done"
+                        prop:readOnly=move || read_only.get()
                         prop:value=shown(title_draft, title)
                         on:input=move |ev| type_into(title_draft, title, event_target_value(&ev))
                         on:blur=move |_| save_title()
@@ -255,21 +258,24 @@ pub fn ItemView(
                         id=notes_field.clone()
                         rows="4"
                         maxlength=shared::MAX_NOTES_LEN.to_string()
-                        placeholder="Add details"
+                        placeholder=move || if read_only.get() { "" } else { "Add details" }
+                        prop:readOnly=move || read_only.get()
                         prop:value=shown(notes_draft, notes)
                         on:input=move |ev| type_into(notes_draft, notes, event_target_value(&ev))
                         on:blur=move |_| save_notes()
                     />
-                    <div class="details-actions">
-                        <button
-                            type="button"
-                            class="delete-item"
-                            aria-label=move || format!("Delete {}", title.get())
-                            on:click=delete
-                        >
-                            "Delete"
-                        </button>
-                    </div>
+                    <Show when=move || !read_only.get()>
+                        <div class="details-actions">
+                            <button
+                                type="button"
+                                class="delete-item"
+                                aria-label=move || format!("Delete {}", title.get())
+                                on:click=delete
+                            >
+                                "Delete"
+                            </button>
+                        </div>
+                    </Show>
                 </div>
             </Show>
         </li>
