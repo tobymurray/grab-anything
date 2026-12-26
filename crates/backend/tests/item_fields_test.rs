@@ -168,7 +168,9 @@ async fn a_mutation_naming_another_list_cannot_touch_the_item() {
     let mut on_a_client = vec![milk.clone()];
     attack.iter().for_each(|m| m.apply_to_items(&mut on_a_client));
     apply(&state.db, &[Mutation::ListAdd(list)]).await;
-    apply(&state.db, &attack).await;
+    for m in &attack {
+        assert!(state.db.apply_mutation(m, 1, "d", 0).await.is_err());
+    }
     assert_eq!(stored(&state.db, milk.id).await, milk);
     assert_eq!(on_a_client, vec![milk.clone()]);
 
