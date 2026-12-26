@@ -432,6 +432,15 @@ impl ItemStore {
             self.lists.update(|lists| {
                 mutation.apply_to_lists(lists);
             });
+            // Save the merged list, not the payload: a replayed ListAdd may carry an older name.
+            let id = mutation.target_id();
+            let merged = self
+                .lists
+                .with_untracked(|lists| lists.iter().find(|l| l.id == id).cloned());
+            self.db.with_value(|db| match merged {
+                Some(list) => db.update_list(list),
+                None => db.delete_list(id),
+            });
         }
 
         // Deduplicate item mutations: keep only the latest mutation per
@@ -1118,18 +1127,20 @@ impl ItemStore {
         self.run_sync("create-list", SyncScope::PendingOnly);
     }
 
-    pub fn rename_list(&self, id: Uuid, name: String) {
+    /// Returns false if this device no longer has the list.
+    pub fn rename_list(&self, id: Uuid, name: String) -> bool {
         let Some(updated_at) = self
             .lists
             .with_untracked(|lists| lists.iter().find(|l| l.id == id).map(|l| l.updated_at))
         else {
-            return;
+            return false;
         };
         self.apply_unified_mutation(Mutation::ListUpdateName {
             id,
             name: sanitize_text(&name),
             updated_at: self.stamp(updated_at),
         });
+        true
     }
 
     /// Fetch the list's tokens (metadata only) for the access panel.

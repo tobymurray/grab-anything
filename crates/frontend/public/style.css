@@ -519,6 +519,7 @@ input:focus-visible,
 
 .header-bar {
     display: flex;
+    flex-wrap: wrap;
     justify-content: space-between;
     align-items: center;
     gap: 10px;
@@ -530,6 +531,10 @@ input:focus-visible,
     display: flex;
     align-items: center;
     gap: 10px;
+}
+
+.header-bar-left {
+    flex-wrap: wrap;
 }
 
 .header-bar h1 {
@@ -620,12 +625,6 @@ input:focus-visible,
 
 .todoapp.reordering label {
     cursor: default;
-}
-
-@media (max-width: 600px) {
-    .header-bar {
-        flex-wrap: wrap;
-    }
 }
 
 /* Dashboard Styles */

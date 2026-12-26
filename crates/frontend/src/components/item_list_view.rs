@@ -176,9 +176,9 @@ pub fn ItemListView(store: ItemStore) -> impl IntoView {
         if let Some(name) = outcome.value
             && !name.is_empty()
             && name != untrack(list_name)
+            && store.rename_list(untrack(list_id), name.clone())
         {
             announcement.set(format!("List renamed to {name}."));
-            store.rename_list(untrack(list_id), name);
         }
         if outcome.by_keyboard {
             focus_after_render(".rename-list".to_string());
