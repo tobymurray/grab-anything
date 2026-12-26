@@ -1,6 +1,6 @@
-grabanything.technicallyrural.com {
+grab-anything.technicallyrural.com {
         log {
-                output file /var/lib/caddy/logs/grabanything.log
+                output file /var/lib/caddy/logs/grab-anything.log
                 format json
         }
 
@@ -53,4 +53,8 @@ grabanything.technicallyrural.com {
         }
 
         encode zstd gzip
+}
+
+grabanything.technicallyrural.com {
+        redir https://grab-anything.technicallyrural.com{uri} permanent
 }
