@@ -64,6 +64,34 @@ pub struct ItemStore {
     /// `shown_items`, and no `ItemDelete` exists yet.
     deferred_delete: RwSignal<Option<DeferredDelete>>,
     deferred_delete_serial: StoredValue<u64>,
+    deleted_items: StoredValue<DeletedItems>,
+}
+
+/// Items the server has said are deleted. Its messages can overtake each other, so one sent before a
+/// deletion may arrive after it and still carry the item. Our own unsent deletions are not included:
+/// the server may refuse them.
+#[derive(Default)]
+struct DeletedItems(HashSet<(Uuid, Uuid)>);
+
+impl DeletedItems {
+    fn apply_from_server(&mut self, mutation: &Mutation, items: &mut Vec<Item>) {
+        match mutation {
+            Mutation::ItemDelete { id, list_id } => {
+                self.0.insert((*list_id, *id));
+            }
+            Mutation::ItemAdd(item) if self.contains(item) => return,
+            _ => {}
+        }
+        mutation.apply_to_items(items);
+    }
+
+    fn contains(&self, item: &Item) -> bool {
+        self.0.contains(&(item.list_id, item.id))
+    }
+
+    fn forget_list(&mut self, list_id: Uuid) {
+        self.0.retain(|(list, _)| *list != list_id);
+    }
 }
 
 /// See [`ItemStore::delete_item_with_undo`].
@@ -104,6 +132,7 @@ impl ItemStore {
         // Initialize sequence number
         let cursors = StoredValue::new(cursors_read());
         let gap_detected = RwSignal::new(0u64);
+        let deleted_items = StoredValue::new(DeletedItems::default());
 
         let known_tokens = RwSignal::new(Vec::<String>::new());
 
@@ -157,7 +186,7 @@ impl ItemStore {
                         mutation.apply_to_lists(lists);
                     });
                     items.update(|items| {
-                        mutation.apply_to_items(items);
+                        deleted_items.update_value(|deleted| deleted.apply_from_server(&mutation, items));
                     });
 
                     // Persist to IndexedDB based on mutation type
@@ -177,10 +206,8 @@ impl ItemStore {
                                 db.delete_list(*id);
                             }
                             // Item mutations
-                            Mutation::ItemAdd(item) => {
-                                db.add(item.clone());
-                            }
-                            Mutation::ItemUpdateTitle { id, .. }
+                            Mutation::ItemAdd(Item { id, .. })
+                            | Mutation::ItemUpdateTitle { id, .. }
                             | Mutation::ItemSetComplete { id, .. }
                             | Mutation::ItemUpdatePosition { id, .. }
                             | Mutation::ItemUpdateNotes { id, .. } => {
@@ -242,6 +269,7 @@ impl ItemStore {
             shown_items,
             deferred_delete,
             deferred_delete_serial: StoredValue::new(0),
+            deleted_items,
         };
 
         reconnect_ws_when_tokens_change(known_tokens, ws);
@@ -508,9 +536,11 @@ impl ItemStore {
         });
         if !item_mutations.is_empty() {
             self.items.update(|items| {
-                for mutation in &item_mutations {
-                    mutation.apply_to_items(items);
-                }
+                self.deleted_items.update_value(|deleted| {
+                    for mutation in &item_mutations {
+                        deleted.apply_from_server(mutation, items);
+                    }
+                });
             });
             let touched: HashSet<Uuid> = item_mutations.iter().map(|m| m.target_id()).collect();
             self.items.with_untracked(|items| {
@@ -666,6 +696,10 @@ impl ItemStore {
                             snapshot.items.len(),
                             response.reset
                         );
+                        if response.reset {
+                            // The server may have been restored from a backup that still has them.
+                            self.deleted_items.update_value(|deleted| deleted.forget_list(list_id));
+                        }
                         self.apply_snapshot(snapshot);
                     }
                     if !response.mutations.is_empty() {
@@ -915,8 +949,10 @@ impl ItemStore {
     /// Merge the server's current state for one list: LWW per item field, and drop local items of
     /// that list the server no longer has unless a pending mutation still references them.
     /// A read-only list has no local edits worth keeping, so the snapshot replaces it.
-    fn apply_snapshot(&self, snapshot: shared::Snapshot) {
+    fn apply_snapshot(&self, mut snapshot: shared::Snapshot) {
         let list_id = snapshot.list.id;
+        self.deleted_items
+            .with_value(|deleted| snapshot.items.retain(|item| !deleted.contains(item)));
         let read_only = self.holds_read_only(list_id);
         let mut local_lists = self.lists.get_untracked();
         if read_only {
@@ -1213,8 +1249,7 @@ impl ItemStore {
 
     /// Hide the item now and delete it once [`UNDO_WINDOW_MS`] has passed without
     /// [`Self::undo_delete`]. The `ItemDelete` is held back rather than undone by re-adding
-    /// the item: the server's log compaction drops every add of an item that was ever
-    /// deleted, so a re-added id would vanish from devices that sync later.
+    /// the item: the server refuses to add an item that was already deleted.
     ///
     /// Only the latest deletion can be undone; an earlier one still waiting goes through.
     pub fn delete_item_with_undo(&self, id: Uuid, neighbour: Option<Uuid>) {
@@ -1774,6 +1809,32 @@ mod tests {
         assert_eq!(pending, vec![later.clone()]);
         super::confirm_pending(&mut pending, &later);
         assert!(pending.is_empty());
+    }
+
+    #[test]
+    fn a_late_add_does_not_undo_a_deletion_the_server_confirmed() {
+        let add = |list, title| Mutation::ItemAdd(Item::new(list, title, "a0"));
+        let list_id = Uuid::now_v7();
+        let gone = add(list_id, "gone");
+        let id = gone.target_id();
+        let mut deleted = super::DeletedItems::default();
+        let mut items = vec![];
+        for m in [&gone, &Mutation::ItemDelete { id, list_id }, &gone] {
+            deleted.apply_from_server(m, &mut items);
+        }
+        assert!(items.is_empty());
+
+        let elsewhere = Item {
+            id,
+            ..Item::new(Uuid::now_v7(), "elsewhere", "a0")
+        };
+        deleted.apply_from_server(&Mutation::ItemAdd(elsewhere), &mut items);
+        assert_eq!(items.len(), 1, "the id only counts in its own list");
+
+        items.clear();
+        deleted.forget_list(list_id);
+        deleted.apply_from_server(&gone, &mut items);
+        assert_eq!(items.len(), 1);
     }
 
     #[test]
