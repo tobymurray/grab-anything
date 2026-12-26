@@ -65,7 +65,7 @@ impl AppState {
     /// Broadcast a mutation scoped to a specific list.
     ///
     /// The `list_id` is carried in the broadcast envelope so that WebSocket
-    /// clients can filter to only the lists they are authorized for (6.3).
+    /// clients can filter to only the lists they are authorized for.
     pub fn broadcast_to_list(&self, list_id: Uuid, seq: i64, device_id: &str, mutation: Mutation) {
         let total = self.mutation_count.fetch_add(1, Ordering::Relaxed) + 1;
         let queue_depth = self.mutation_tx.len();

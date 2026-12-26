@@ -224,7 +224,7 @@ impl WebSocketService {
 
         log_debug!("✅ WebSocket connected to: {}", ws_url);
 
-        // Phase 6.3 handshake: server expects an `Auth` message within its
+        // Handshake: server expects an `Auth` message within its
         // `ws_auth_timeout` window (5 s by default) and will close the
         // connection otherwise. We send it before any mutation traffic.
         let tokens = tokens_provider();
