@@ -1378,7 +1378,8 @@ async fn refresh_service_worker() {
     }
 }
 
-const CURSORS_KEY: &str = "sync_cursors:v1";
+/// `v1` cursors can be higher than the list's numbering, which would hide edits.
+const CURSORS_KEY: &str = "sync_cursors:v2";
 
 fn cursors_read() -> HashMap<Uuid, i64> {
     web_sys::window()

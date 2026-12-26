@@ -1,6 +1,6 @@
 const VERSION = 'v3';
 const CACHE_PREFIX = 'grab-anything-';
-let CACHE_NAME = `${CACHE_PREFIX}${VERSION}`;
+const CACHE_NAME = `${CACHE_PREFIX}${VERSION}`;
 
 const STATIC_ASSETS = [
   '/',
@@ -22,26 +22,21 @@ const HASHED_ASSET_RE = /\/frontend-[a-f0-9]+/;
 async function discoverAssets() {
   const found = new Set(STATIC_ASSETS);
 
-  try {
-    const response = await fetch('/index.html', { cache: 'no-cache' });
-    if (!response.ok) {
-      throw new Error(`index.html fetch returned ${response.status}`);
-    }
-    const html = (await response.text()).replace(HTML_COMMENT_RE, '');
+  const response = await fetch('/index.html', { cache: 'no-cache' });
+  if (!response.ok) {
+    throw new Error(`index.html fetch returned ${response.status}`);
+  }
+  const html = (await response.text()).replace(HTML_COMMENT_RE, '');
 
-    for (const match of html.matchAll(SCRIPT_SRC_OR_LINK_HREF_RE)) {
-      addIfLocal(found, match[1]);
-    }
-    for (const match of html.matchAll(QUOTED_WASM_PATH_RE)) {
-      addIfLocal(found, match[1]);
-    }
+  for (const match of html.matchAll(SCRIPT_SRC_OR_LINK_HREF_RE)) {
+    addIfLocal(found, match[1]);
+  }
+  for (const match of html.matchAll(QUOTED_WASM_PATH_RE)) {
+    addIfLocal(found, match[1]);
+  }
 
-    const hashed = [...found].filter(p => HASHED_ASSET_RE.test(p));
-    if (hashed.length === 0) {
-      console.warn('[SW] No hashed Trunk assets found in index.html; precaching static list only');
-    }
-  } catch (error) {
-    console.error('[SW] Asset discovery from index.html failed, using static list:', error);
+  if (![...found].some(p => HASHED_ASSET_RE.test(p))) {
+    throw new Error('index.html references no hashed Trunk assets');
   }
 
   return [...found].sort();
@@ -54,28 +49,6 @@ function addIfLocal(set, value) {
   if (pathOnly.length > 1 || pathOnly === '/') set.add(pathOnly);
 }
 
-async function hashAssetList(assets) {
-  const text = assets.join('\n');
-  try {
-    const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text));
-    return [...new Uint8Array(digest)]
-      .slice(0, 6)
-      .map(b => b.toString(16).padStart(2, '0'))
-      .join('');
-  } catch (_) {
-    return fnv1aHex(text);
-  }
-}
-
-function fnv1aHex(text) {
-  let h = 0x811c9dc5;
-  for (let i = 0; i < text.length; i++) {
-    h ^= text.charCodeAt(i);
-    h = Math.imul(h, 0x01000193) >>> 0;
-  }
-  return h.toString(16).padStart(8, '0');
-}
-
 self.addEventListener('install', (event) => {
   console.log('[SW] Installing service worker...');
 
@@ -83,14 +56,12 @@ self.addEventListener('install', (event) => {
     (async () => {
       try {
         const assets = await discoverAssets();
-        const hash = await hashAssetList(assets);
-        CACHE_NAME = `${CACHE_PREFIX}${VERSION}-${hash}`;
 
         console.log(`[SW] Caching ${assets.length} assets to ${CACHE_NAME}`);
 
-        // Open cache and add all assets atomically
         const cache = await caches.open(CACHE_NAME);
-        await cache.addAll(assets);
+        // 'reload' skips the HTTP cache, which can still hold the previous release's files.
+        await cache.addAll(assets.map(path => new Request(path, { cache: 'reload' })));
 
         console.log('[SW] All assets cached successfully');
         console.log('[SW] Cache name:', CACHE_NAME);

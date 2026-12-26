@@ -14,6 +14,11 @@ so they cover a bad deploy, not a lost server.
 
 ## One-time setup
 
+Setup turns token checks on. A device that has a list but no token for it then stops syncing
+that list without saying so. If the server was running with `BOOTSTRAP_AUTH=off`, then after
+the first deploy open each shared list on one device and send a write link from **Access** to
+the others. Opening it also sends the edits that were waiting on that device.
+
 1. Create a key: `ssh-keygen -t ed25519 -N '' -C grab-anything-ci -f ci-key`
 2. Copy this directory to the server and run, as root,
    `./setup-server.sh "<contents of ci-key.pub>"`. It copies the old
@@ -44,5 +49,6 @@ systemctl start grab-anything
 
 If the newer release changed the schema, also copy its backup (taken just before that
 release started, and named after it) over `data/grocery_list.db` while the service is stopped.
+That discards every edit made since.
 
 Logs: `journalctl -u grab-anything`.

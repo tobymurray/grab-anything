@@ -82,8 +82,4 @@ cargo fmt --all -- --check
 
 ## Deployment
 
-```bash
-./deploy.sh
-```
-
-Deploys to VPS via SSH. Backend runs as systemd service behind Caddy reverse proxy with automatic HTTPS.
+A push to `master` deploys once CI passes. The backend runs as a systemd service behind Caddy, which handles HTTPS. Setup and rollback: [deployment/README.md](./deployment/README.md).

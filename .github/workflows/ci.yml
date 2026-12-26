@@ -83,7 +83,13 @@ jobs:
         API_URL: https://grabanything.technicallyrural.com
         ENVIRONMENT: production
       run: trunk build --release
-    
+
+    # Browsers fetch a new release only when this file differs from the one they installed.
+    - name: Stamp the service worker
+      run: |
+        sed -i "s/^const VERSION = .*/const VERSION = '$GITHUB_SHA';/" crates/frontend/dist/service-worker.js
+        grep -q "^const VERSION = '$GITHUB_SHA';" crates/frontend/dist/service-worker.js
+
     - name: Upload dist artifacts
       uses: actions/upload-artifact@v7
       with:
@@ -244,20 +250,32 @@ jobs:
     concurrency:
       group: production
       cancel-in-progress: false
+      queue: max
     steps:
+    # An older commit can get here last: its jobs were slower, or were re-run.
+    - name: Check that this is still the head of master
+      id: master
+      run: |
+        head=$(git ls-remote "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" refs/heads/master | cut -f1)
+        test -n "$head"
+        [ "$head" = "$GITHUB_SHA" ] && echo "head=true" >> "$GITHUB_OUTPUT" || echo "::notice::Not deploying: master is now $head"
+
     - name: Download frontend
+      if: steps.master.outputs.head == 'true'
       uses: actions/download-artifact@v8
       with:
         name: dist
         path: release/frontend
 
     - name: Download backend
+      if: steps.master.outputs.head == 'true'
       uses: actions/download-artifact@v8
       with:
         name: backend
         path: release
 
     - name: Send release to the server
+      if: steps.master.outputs.head == 'true'
       env:
         DEPLOY_HOST: ${{ vars.DEPLOY_HOST }}
         DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
@@ -273,6 +291,7 @@ jobs:
           "grab-anything-deploy@$DEPLOY_HOST" < release.tar.gz
 
     - name: Check the public site
+      if: steps.master.outputs.head == 'true'
       run: |
         curl -fsS --retry 5 --retry-all-errors --max-time 10 \
           https://grabanything.technicallyrural.com/api/versions | grep "$GITHUB_SHA"

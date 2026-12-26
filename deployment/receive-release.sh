@@ -16,8 +16,32 @@ exec 9>"$ROOT/releases/.lock"
 flock -n 9 || { echo "Another deploy is running"; exit 1; }
 
 staging=$(mktemp -d "$ROOT/releases/.incoming.XXXXXX")
-trap 'rm -rf "$staging"' EXIT
-tar -xzf - --no-same-owner -C "$staging"
+stopped= switched=
+# Losing the SSH connection must not skip this: ignored, a write to it just fails.
+trap '' HUP PIPE
+finish() {
+    set +e
+    rm -rf "$staging"
+    [[ -n $stopped ]] || return
+    if [[ -n $switched ]]; then
+        echo "Release $version did not come up; rolling back"
+        sudo systemctl stop grab-anything
+        # The new release may have migrated the schema, so the old binary gets the old database.
+        if [[ -n $previous && -n $backup ]]; then
+            chmod 660 "$backup" && rm -f "$DB"-{journal,wal,shm} && mv "$backup" "$DB"
+        fi
+        [[ -z $previous ]] || point_current_at "$previous"
+    fi
+    sudo systemctl start grab-anything
+    [[ $(readlink "$ROOT/current") == "$release" ]] || rm -rf "$release"
+    if curl -fs --max-time 2 --retry 10 --retry-connrefused --retry-delay 1 "$VERSIONS_URL" > /dev/null; then
+        echo "Back on ${previous:-nothing}"
+    else
+        echo "The backend is DOWN"
+    fi
+}
+trap finish EXIT
+timeout 120 tar -xzf - --no-same-owner -C "$staging"
 
 version=$(cat "$staging/VERSION")
 [[ $version =~ ^[0-9a-f]{40}$ ]] || { echo "VERSION is not a commit SHA"; exit 1; }
@@ -37,23 +61,25 @@ release=$ROOT/releases/$(date -u +%Y%m%dT%H%M%S)-${version:0:12}
 mv -T "$staging" "$release"
 
 echo "Stopping the backend and backing up the database"
-sudo systemctl stop grab-anything
 backup=
+stopped=1
+sudo systemctl stop grab-anything
 if [[ -f $DB ]]; then
     backup=$BACKUPS/$(basename "$release").db
     if ! sqlite3 "$DB" ".backup '$backup'"; then
         echo "Backup failed; keeping the current release"
-        sudo systemctl start grab-anything
-        rm -rf "$release"
+        rm -f "$backup"
         exit 1
     fi
 fi
 
+switched=1
 point_current_at "$release"
 sudo systemctl start grab-anything || true
 
 for _ in $(seq 30); do
     if curl -fs --max-time 2 "$VERSIONS_URL" | grep -q "\"$version\""; then
+        stopped=
         echo "Running $version"
         # Names start with a UTC timestamp, so a plain sort is oldest first.
         find "$ROOT/releases" -mindepth 1 -maxdepth 1 -type d -name '2*' | sort | head -n -$KEEP | xargs -r rm -rf
@@ -63,17 +89,4 @@ for _ in $(seq 30); do
     sleep 1
 done
 
-echo "Release $version did not come up; rolling back"
-sudo systemctl stop grab-anything || true
-if [[ -n $previous ]]; then
-    # The new release may have migrated the schema, so the old binary gets the old database.
-    if [[ -n $backup ]]; then
-        rm -f "$DB-wal" "$DB-shm"
-        cat "$backup" > "$DB"
-    fi
-    point_current_at "$previous"
-    sudo systemctl start grab-anything
-    rm -rf "$release"
-    echo "Rolled back to $previous"
-fi
 exit 1

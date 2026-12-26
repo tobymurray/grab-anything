@@ -212,7 +212,7 @@ async fn client_behind_the_compaction_floor_gets_a_reset_snapshot() {
     let stale = sync(&app, &token, vec![], Some(1)).await;
     assert!(stale.reset, "a cursor below the floor must be reset");
     assert_eq!(stale.snapshot.unwrap().items[0].id, milk.id);
-    assert_eq!(stale.cursor, 0, "the log is empty again");
+    assert_eq!(stale.cursor, 2, "an emptied log does not start numbering again");
 
     let current = sync(&app, &token, vec![], Some(2)).await;
     assert!(!current.reset, "a cursor at the floor may resume");
