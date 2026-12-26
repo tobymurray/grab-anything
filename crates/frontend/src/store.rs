@@ -1367,8 +1367,7 @@ async fn refresh_service_worker() {
     }
 }
 
-/// Cursors under `v1` may be row ids from a server run with `BOOTSTRAP_AUTH=off`, or predate a
-/// restart of the list's numbering, and would hide edits. Dropping them costs one snapshot.
+/// `v1` cursors can be higher than the list's numbering, which would hide edits.
 const CURSORS_KEY: &str = "sync_cursors:v2";
 
 fn cursors_read() -> HashMap<Uuid, i64> {

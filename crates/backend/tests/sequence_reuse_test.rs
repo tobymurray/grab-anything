@@ -1,4 +1,3 @@
-//! A list never reuses a sequence number, even once its log rows are gone.
 use axum::{
     Router,
     body::{Body, to_bytes},
@@ -56,7 +55,6 @@ async fn token(state: &AppState, list_id: Uuid) -> String {
         .token
 }
 
-/// A device as the frontend behaves: it stores `cursor` and sends it back.
 #[derive(Default)]
 struct Device {
     since: Value,
@@ -91,7 +89,6 @@ impl Device {
     }
 }
 
-/// Retention empties an idle list's log.
 #[tokio::test]
 async fn edits_after_retention_empties_the_log_reach_a_current_device() {
     let db = Database::new(":memory:").await.unwrap();
@@ -124,7 +121,6 @@ async fn edits_after_retention_empties_the_log_reach_a_current_device() {
     );
 }
 
-/// Compaction drops a late update to a deleted item even when it holds the highest sequence.
 #[tokio::test]
 async fn edits_after_compaction_drops_the_newest_row_reach_a_current_device() {
     let db = Database::new(":memory:").await.unwrap();

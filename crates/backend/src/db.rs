@@ -9,8 +9,8 @@ use uuid::Uuid;
 
 use crate::models::DbItem;
 
-/// The highest `list_seq` a list has used. Retention can empty the log, so the floor counts
-/// too: a reused number would hide the new mutation from every device already past it.
+/// Retention can empty the log, so the floor counts too: a reused number would hide the new mutation from
+/// every device already past it.
 const LIST_HEAD: &str = "SELECT MAX(COALESCE((SELECT MAX(list_seq) FROM mutations WHERE list_id = ?), 0), \
                                 COALESCE((SELECT compaction_floor FROM lists WHERE id = ?), 0))";
 
