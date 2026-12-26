@@ -147,7 +147,6 @@ Priority gaps:
 
 ### 7.2 Fix deployment path mismatches
 
-- [ ] `deploy.sh` generates systemd service inline — remove or sync `deployment/grab-anything.service`
 - [ ] Add `STATIC_FILES_PATH` to the generated `.env` (currently relies on Caddy, backend fallback points to wrong path)
 - [ ] Test a full deploy cycle end-to-end
 
