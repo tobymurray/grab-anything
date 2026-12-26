@@ -373,8 +373,20 @@ pub async fn sync_mutations(
         let since = req.since.unwrap_or(0);
         let rows = state.db.mutations_after_any_list(since).await?;
         let cursor = rows.last().map(|(_, id)| *id).unwrap_or(since);
+        let mut mutations: Vec<Mutation> = Vec::new();
+        let mut log: Vec<Mutation> = rows.into_iter().map(|(m, _)| m).collect();
+        if req.since.is_none() {
+            // The log alone cannot rebuild a list, because old rows are dropped from it.
+            let lists = state.db.get_all_lists().await?;
+            let items = state.db.get_all_items().await?;
+            mutations.extend(lists.iter().map(|l| Mutation::ListAdd(l.to_list())));
+            mutations.extend(items.iter().map(|i| Mutation::ItemAdd(i.to_item())));
+            log.retain(|m| matches!(m, Mutation::ListDelete(_) | Mutation::ItemDelete { .. }));
+        }
+        mutations.extend(log);
+        mutations.extend(already_deleted);
         return Ok(Json(SyncResponse {
-            mutations: rows.into_iter().map(|(m, _)| m).chain(already_deleted).collect(),
+            mutations,
             cursor,
             snapshot: None,
             reset: false,
