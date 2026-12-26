@@ -182,6 +182,20 @@ impl Database {
         .execute(&self.pool)
         .await?;
 
+        // Not in the log, which is pruned, and per list, because clients choose the ids and a token covers one list.
+        sqlx::query(
+            r#"
+            CREATE TABLE IF NOT EXISTS deleted_items (
+                list_id TEXT NOT NULL,
+                item_id TEXT NOT NULL,
+                PRIMARY KEY (list_id, item_id),
+                FOREIGN KEY (list_id) REFERENCES lists(id) ON DELETE CASCADE
+            ) WITHOUT ROWID
+            "#,
+        )
+        .execute(&self.pool)
+        .await?;
+
         // Capability tokens table: stores hashed tokens for list access control
         // This enables capability-based security: possession of a token grants access
         sqlx::query(
@@ -435,19 +449,6 @@ impl Database {
         Ok(())
     }
 
-    pub async fn delete_item(&self, id: Uuid) -> Result<()> {
-        sqlx::query(
-            r#"
-            DELETE FROM items WHERE id = ?
-            "#,
-        )
-        .bind(id.to_string())
-        .execute(&self.pool)
-        .await?;
-
-        Ok(())
-    }
-
     // List operations
     pub async fn get_all_lists(&self) -> Result<Vec<crate::models::DbList>> {
         let lists = sqlx::query_as::<_, crate::models::DbList>(
@@ -552,8 +553,8 @@ impl Database {
         Ok(items)
     }
 
-    /// Apply a unified mutation with proper logging, cascade deletes, and tombstone checking
-    /// Applies `mutation` and appends it to the log; returns its per-list sequence number.
+    /// Applies `mutation` and appends it to the log; returns its per-list sequence number, or `None` if it
+    /// was refused, unlogged, because its item was already deleted from the list.
     /// Updates only take effect when their `updated_at` is newer than the last write to the
     /// same item field, or to the list (last write wins, ties keep the row). This matches
     /// `Mutation::apply_to_items` / `apply_to_lists`, so a late-arriving stale update can never
@@ -564,8 +565,9 @@ impl Database {
         timestamp: i64,
         device_id: &str,
         sequence_number: i64,
-    ) -> Result<i64> {
-        let mut tx = self.pool.begin().await?;
+    ) -> Result<Option<i64>> {
+        // SQLite does not wait for the lock when a transaction that began by reading turns to writing.
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let seq = self
             .apply_mutation_tx(&mut tx, mutation, timestamp, device_id, sequence_number)
             .await?;
@@ -609,7 +611,7 @@ impl Database {
             .apply_mutation_tx(&mut tx, &Mutation::ListAdd(list.clone()), timestamp, "api", 0)
             .await?;
         tx.commit().await?;
-        Ok(Some(seq))
+        Ok(seq)
     }
 
     async fn apply_mutation_tx(
@@ -619,13 +621,8 @@ impl Database {
         timestamp: i64,
         device_id: &str,
         sequence_number: i64,
-    ) -> Result<i64> {
-        let seq = self
-            .log_unified_mutation_tx(tx, mutation, timestamp, device_id, sequence_number)
-            .await?;
-
-        // `list_id` comes from the client, and is all that its token was checked against. List changes are
-        // exempt: anyone could block a list by adding an item with its id elsewhere.
+    ) -> Result<Option<i64>> {
+        // Anyone could block changes to a list by adding or deleting an item with its id, so they skip both checks.
         let changes_a_list = matches!(
             mutation,
             Mutation::ListAdd(_)
@@ -633,6 +630,23 @@ impl Database {
                 | Mutation::ListUpdatePosition { .. }
                 | Mutation::ListDelete(_)
         );
+        if !changes_a_list {
+            let deleted: bool =
+                sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM deleted_items WHERE list_id = ? AND item_id = ?)")
+                    .bind(mutation.list_id().to_string())
+                    .bind(mutation.target_id().to_string())
+                    .fetch_one(&mut **tx)
+                    .await?;
+            if deleted {
+                return Ok(None);
+            }
+        }
+
+        let seq = self
+            .log_unified_mutation_tx(tx, mutation, timestamp, device_id, sequence_number)
+            .await?;
+
+        // `list_id` comes from the client, and is all that its token was checked against.
         let item_is_in_another_list: bool =
             sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM items WHERE id = ? AND list_id != ?)")
                 .bind(mutation.target_id().to_string())
@@ -717,7 +731,7 @@ impl Database {
                         .await?;
 
                 if tombstone.is_some() {
-                    return Ok(seq);
+                    return Ok(Some(seq));
                 }
 
                 // Delete the list (CASCADE handles items via FK constraint)
@@ -878,10 +892,18 @@ impl Database {
                     .bind(list_id.to_string())
                     .execute(&mut **tx)
                     .await?;
+                // Even if there was no such item: its add may still be on the way.
+                sqlx::query(
+                    "INSERT OR IGNORE INTO deleted_items (list_id, item_id) SELECT id, ? FROM lists WHERE id = ?",
+                )
+                .bind(id.to_string())
+                .bind(list_id.to_string())
+                .execute(&mut **tx)
+                .await?;
             }
         }
 
-        Ok(seq)
+        Ok(Some(seq))
     }
 
     /// Appends `mutation` to the log without applying it; returns its per-list sequence number.
@@ -892,7 +914,7 @@ impl Database {
         device_id: &str,
         sequence_number: i64,
     ) -> Result<i64> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let seq = self
             .log_unified_mutation_tx(&mut tx, mutation, timestamp, device_id, sequence_number)
             .await?;
