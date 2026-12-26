@@ -142,7 +142,7 @@ pub enum Mutation {
   403 if any mutation targets a different list
 - A local list with no token is first registered (`POST /api/lists`, unauthenticated,
   idempotent) with a write token this device generates (`ItemStore::ensure_token`) before its
-  first sync. The token is kept in `localStorage` (`list_claims:v1`) until a later startup
+  first sync. The token is kept in `localStorage` (`list_claim:v1:<list id>`) until a later startup
   finds it in IndexedDB, so a lost response or an unfinished write is retried with the
   same token
 - **Cursors, not timestamps.** Every applied mutation gets a per-list sequence number

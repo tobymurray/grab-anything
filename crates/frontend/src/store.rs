@@ -213,7 +213,7 @@ impl ItemStore {
             gap_detected,
             sync_in_flight: StoredValue::new(false),
             unclaimable_lists: StoredValue::new(HashSet::new()),
-            claims: StoredValue::new(claims_read()),
+            claims: StoredValue::new(HashMap::new()),
             revoked_lists: StoredValue::new(HashSet::new()),
             last_stamp: StoredValue::new(0),
             newer_server_protocol: RwSignal::new(None),
@@ -353,10 +353,9 @@ impl ItemStore {
                             flat.push(t.token);
                         }
                         log_debug!("🔑 Seeded {} token(s) from IndexedDB", flat.len());
-                        store
-                            .claims
-                            .update_value(|c| c.retain(|id, _| !by_list.contains_key(id)));
-                        claims_write(&store.claims.get_value());
+                        for id in by_list.keys() {
+                            store.drop_claim(*id);
+                        }
                         store.tokens_by_list.set(by_list);
                         store.known_tokens.set(flat);
                         store.storage_ready.set_value(true);
@@ -767,13 +766,16 @@ impl ItemStore {
         let list = self.list_from_state_or_pending_add(list_id)?;
 
         // Saved before the request: if the response is lost, the retry must present the same token.
-        let token = self.claims.with_value(|c| c.get(&list_id).cloned()).unwrap_or_else(|| {
-            let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
-            self.claims.update_value(|c| {
-                c.insert(list_id, token.clone());
+        let token = claim_read(list_id)
+            .or_else(|| self.claims.with_value(|c| c.get(&list_id).cloned()))
+            .unwrap_or_else(|| {
+                let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+                claim_write(list_id, &token);
+                token
             });
-            claims_write(&self.claims.get_value());
-            token
+        // Kept in memory too, for a browser that refuses to store it.
+        self.claims.update_value(|c| {
+            c.insert(list_id, token.clone());
         });
 
         log_debug!("🪪 Registering list {} with the server", list_id);
@@ -793,6 +795,10 @@ impl ItemStore {
                     self.unclaimable_lists.update_value(|u| {
                         u.insert(list_id);
                     });
+                } else if matches!(e, SyncError::TokenAuthenticationFailed { .. }) {
+                    self.revoked_lists.update_value(|r| {
+                        r.insert(list_id);
+                    });
                 } else {
                     log_debug!("⚠️  Could not register list {}: {}", list_id, e);
                 }
@@ -805,7 +811,9 @@ impl ItemStore {
         self.claims.update_value(|c| {
             c.remove(&list_id);
         });
-        claims_write(&self.claims.get_value());
+        if let Some(storage) = local_storage() {
+            let _ = storage.remove_item(&claim_key(list_id));
+        }
     }
 
     fn list_from_state_or_pending_add(&self, list_id: Uuid) -> Option<List> {
@@ -965,7 +973,13 @@ impl ItemStore {
         leptos::task::spawn_local(async move {
             loop {
                 gloo_timers::future::TimeoutFuture::new(sync_interval).await;
-                store_copy.run_sync("periodic", SyncScope::PendingOnly);
+                // Without a socket nothing else brings in other people's edits.
+                let scope = if store_copy.ws.connected_signal().get_untracked() {
+                    SyncScope::PendingOnly
+                } else {
+                    SyncScope::AllKnownLists
+                };
+                store_copy.run_sync("periodic", scope);
             }
         });
     }
@@ -1415,37 +1429,38 @@ async fn refresh_service_worker() {
 
 /// `v1` cursors can be higher than the list's numbering, which would hide edits.
 const CURSORS_KEY: &str = "sync_cursors:v2";
-const CLAIMS_KEY: &str = "list_claims:v1";
+
+fn local_storage() -> Option<web_sys::Storage> {
+    web_sys::window().and_then(|w| w.local_storage().ok().flatten())
+}
 
 fn cursors_read() -> HashMap<Uuid, i64> {
-    storage_read(CURSORS_KEY)
-}
-
-fn cursors_write(cursors: &HashMap<Uuid, i64>) {
-    storage_write(CURSORS_KEY, cursors);
-}
-
-fn claims_read() -> HashMap<Uuid, String> {
-    storage_read(CLAIMS_KEY)
-}
-
-fn claims_write(claims: &HashMap<Uuid, String>) {
-    storage_write(CLAIMS_KEY, claims);
-}
-
-fn storage_read<T: serde::de::DeserializeOwned>(key: &str) -> HashMap<Uuid, T> {
-    web_sys::window()
-        .and_then(|w| w.local_storage().ok().flatten())
-        .and_then(|s| s.get_item(key).ok().flatten())
+    local_storage()
+        .and_then(|s| s.get_item(CURSORS_KEY).ok().flatten())
         .and_then(|json| serde_json::from_str(&json).ok())
         .unwrap_or_default()
 }
 
-fn storage_write<T: serde::Serialize>(key: &str, map: &HashMap<Uuid, T>) {
-    if let Some(storage) = web_sys::window().and_then(|w| w.local_storage().ok().flatten())
-        && let Ok(json) = serde_json::to_string(map)
+fn cursors_write(cursors: &HashMap<Uuid, i64>) {
+    if let Some(storage) = local_storage()
+        && let Ok(json) = serde_json::to_string(cursors)
     {
-        let _ = storage.set_item(key, &json);
+        let _ = storage.set_item(CURSORS_KEY, &json);
+    }
+}
+
+/// One key per list, so two tabs registering lists cannot erase each other's.
+fn claim_key(list_id: Uuid) -> String {
+    format!("list_claim:v1:{list_id}")
+}
+
+fn claim_read(list_id: Uuid) -> Option<String> {
+    local_storage()?.get_item(&claim_key(list_id)).ok().flatten()
+}
+
+fn claim_write(list_id: Uuid, token: &str) {
+    if let Some(storage) = local_storage() {
+        let _ = storage.set_item(&claim_key(list_id), token);
     }
 }
 

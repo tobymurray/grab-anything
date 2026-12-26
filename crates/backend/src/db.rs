@@ -542,8 +542,7 @@ impl Database {
         Ok(seq)
     }
 
-    /// Creates `list` together with its first write token. Returns the sequence number of its
-    /// `ListAdd`, or `None` if the list id is taken, was deleted, or the token already exists.
+    /// Returns the `ListAdd`'s sequence number, or `None` if the list id was ever used or the token exists.
     pub async fn register_list(
         &self,
         list: &shared::List,
@@ -599,7 +598,7 @@ impl Database {
             sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM items WHERE id = ? AND list_id != ?)")
                 .bind(mutation.target_id().to_string())
                 .bind(mutation.list_id().to_string())
-                .fetch_one(&mut *tx)
+                .fetch_one(&mut **tx)
                 .await?;
         if item_is_in_another_list {
             return Err(anyhow::anyhow!("The item is not in list {}", mutation.list_id()));

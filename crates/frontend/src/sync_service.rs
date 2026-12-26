@@ -1,7 +1,7 @@
 use crate::app_config::FrontendConfig;
 use crate::log_debug;
-use serde::{Deserialize, Serialize};
-use shared::{List, Mutation, SyncRequest, SyncResponse};
+use serde::Deserialize;
+use shared::{CreateListRequest, List, Mutation, SyncRequest, SyncResponse};
 use uuid::Uuid;
 use web_sys::console;
 
@@ -172,16 +172,6 @@ impl std::fmt::Display for SyncError {
     }
 }
 
-#[derive(Debug, Serialize)]
-struct CreateListPayload<'a> {
-    id: Uuid,
-    name: &'a str,
-    position: &'a str,
-    is_default: bool,
-    token: &'a str,
-    device_id: String,
-}
-
 #[derive(Debug, Clone, Deserialize)]
 pub struct TokenResponse {
     pub token: String,
@@ -235,16 +225,16 @@ impl SyncService {
             .map_err(|e| SyncError::SerializationError(format!("JSON parse error: {:?}", e)))
     }
 
-    /// Creates `list` on the server with `token` as its first write token. Safe to repeat.
+    /// Safe to repeat with the same token.
     pub async fn register_list(&self, list: &List, token: &str) -> Result<(), SyncError> {
         let url = FrontendConfig::get().api_endpoint("lists");
-        let payload = CreateListPayload {
-            id: list.id,
-            name: &list.name,
-            position: &list.position,
+        let payload = CreateListRequest {
+            list_id: list.id,
+            name: list.name.clone(),
+            position: list.position.clone(),
             is_default: list.is_default,
-            token,
-            device_id: crate::device_id::get_or_create_device_id(),
+            token: token.to_string(),
+            device_id: Some(crate::device_id::get_or_create_device_id()),
         };
         let request = gloo_net::http::Request::post(&url)
             .json(&payload)

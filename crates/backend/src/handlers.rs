@@ -11,7 +11,9 @@ use futures::{
     sink::SinkExt,
     stream::{SplitSink, SplitStream, StreamExt},
 };
-use shared::{Mutation, PROTOCOL_VERSION, ProtocolCheck, SyncRequest, SyncResponse, WsMessage, check_protocol};
+use shared::{
+    CreateListRequest, Mutation, PROTOCOL_VERSION, ProtocolCheck, SyncRequest, SyncResponse, WsMessage, check_protocol,
+};
 use std::{collections::HashSet, sync::Arc};
 use tracing::{debug, error, info, warn};
 use uuid::Uuid;
@@ -22,8 +24,8 @@ use crate::{
         require_write, revoke_token, revoke_token_by_id, token_matches, verify_token,
     },
     models::{
-        CreateItemRequest, CreateListRequest, CreateTokenRequest, CreateTokenResponse, DbItem, DbList,
-        TokenInfoResponse, TokenSummary, UpdateItemRequest,
+        CreateItemRequest, CreateTokenRequest, CreateTokenResponse, DbItem, DbList, TokenInfoResponse, TokenSummary,
+        UpdateItemRequest,
     },
     rate_limit::ConnectionSlot,
     state::AppState,
@@ -120,11 +122,7 @@ pub async fn get_lists(
     }
 }
 
-/// POST /api/lists - Create a new list and its first write token
-///
-/// The client generates the token, so the list is never without one and a client that lost
-/// the response can repeat the request. For a list that already exists the token must be one
-/// of that list's tokens; anyone else gets 409 and learns nothing about the list.
+/// Repeating a request with the same token succeeds, so a client that lost the response can retry.
 pub async fn create_list(
     State(state): State<AppState>,
     Json(req): Json<CreateListRequest>,
@@ -135,7 +133,7 @@ pub async fn create_list(
 
     let now = chrono::Utc::now().timestamp_millis();
     let list = DbList {
-        id: req.id,
+        id: req.list_id,
         name: req.name,
         created_at: now,
         updated_at: now,
@@ -154,11 +152,11 @@ pub async fn create_list(
     }
 
     match verify_token(state.db.pool(), &req.token).await {
-        Ok(info) if info.list_id == req.id => {
-            let existing = state.db.get_list(req.id).await?.ok_or(ApiError::NotFound)?;
+        Ok(info) if info.list_id == req.list_id => {
+            let existing = state.db.get_list(req.list_id).await?.ok_or(ApiError::NotFound)?;
             Ok(Json(existing))
         }
-        Err(e @ (AuthError::ListDeleted | AuthError::InternalError)) => Err(e.into()),
+        Err(e @ (AuthError::ListDeleted | AuthError::RevokedToken | AuthError::InternalError)) => Err(e.into()),
         _ => Err(ApiError::ListTaken),
     }
 }
@@ -441,7 +439,7 @@ pub async fn websocket_handler(
     ws.max_message_size(crate::router::WS_MAX_MESSAGE_BYTES)
         .max_frame_size(crate::router::WS_MAX_MESSAGE_BYTES)
         .on_upgrade(move |socket| async move {
-            // Held until the connection ends, which is what counts it against the client's cap.
+            // Dropping it frees the slot, so it has to live as long as the connection.
             let _slot = slot;
             handle_websocket(socket, state).await;
         })

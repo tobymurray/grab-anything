@@ -30,8 +30,7 @@ pub struct AppState {
     pub ws_client_count: Arc<AtomicUsize>,
     /// Total mutations broadcast since server start (monotonically increasing).
     pub mutation_count: Arc<AtomicU64>,
-    /// How long the WebSocket handler waits for the initial `Auth` message before
-    /// closing the connection.  Defaults to 5 s; tests use a shorter value.
+    /// How long a new WebSocket may take to send its `Auth` message.
     pub ws_auth_timeout: Duration,
     /// A WebSocket that sends nothing for this long, not even a reply to our pings, is closed.
     pub ws_idle_timeout: Duration,

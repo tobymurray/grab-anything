@@ -4,7 +4,7 @@ use axum::{
     http::{Request, StatusCode, header},
 };
 use backend::{
-    capability::create_token,
+    capability::{create_token, revoke_token},
     db::Database,
     rate_limit::{ConnectionLimiter, RateLimiter, RateLimits},
     router::{DEFAULT_BODY_LIMIT, RouterOptions, build_router},
@@ -59,7 +59,7 @@ fn get_req(uri: &str) -> Request<Body> {
 }
 
 fn list_body(id: Uuid) -> serde_json::Value {
-    serde_json::json!({ "id": id, "name": "Test", "position": "a0", "is_default": false, "token": Uuid::new_v4().simple().to_string() })
+    serde_json::json!({ "list_id": id, "name": "Test", "position": "a0", "is_default": false, "token": Uuid::new_v4().simple().to_string() })
 }
 
 fn list_body_forwarded_from(ip: &str) -> Request<Body> {
@@ -177,7 +177,7 @@ async fn oversized_list_body_is_rejected() {
         .oneshot(json_req(
             "POST",
             "/api/lists",
-            serde_json::json!({ "id": Uuid::new_v4(), "name": huge_name, "position": "a0", "is_default": false, "token": Uuid::new_v4().simple().to_string() }),
+            serde_json::json!({ "list_id": Uuid::new_v4(), "name": huge_name, "position": "a0", "is_default": false, "token": Uuid::new_v4().simple().to_string() }),
         ))
         .await
         .unwrap();
@@ -221,7 +221,7 @@ async fn over_long_list_name_is_a_400_not_a_row() {
         .oneshot(json_req(
             "POST",
             "/api/lists",
-            serde_json::json!({ "id": id, "name": "x".repeat(shared::MAX_TEXT_LEN + 1), "position": "a0", "is_default": false, "token": Uuid::new_v4().simple().to_string() }),
+            serde_json::json!({ "list_id": id, "name": "x".repeat(shared::MAX_TEXT_LEN + 1), "position": "a0", "is_default": false, "token": Uuid::new_v4().simple().to_string() }),
         ))
         .await
         .unwrap();
@@ -377,14 +377,23 @@ async fn nobody_else_can_claim_a_list_by_its_id() {
     let resp = register(&app, orphan.id, &Uuid::new_v4().simple().to_string()).await;
     assert_eq!(resp.status(), StatusCode::CONFLICT);
 
-    // The old way in is gone.
-    let mint = json_req(
+    let mint_without_a_token = json_req(
         "POST",
         &format!("/api/lists/{}/tokens", orphan.id),
         serde_json::json!({ "permission": "write" }),
     );
-    let resp = app.oneshot(mint).await.unwrap();
+    let resp = app.oneshot(mint_without_a_token).await.unwrap();
     assert_eq!(resp.status(), StatusCode::METHOD_NOT_ALLOWED);
+}
+
+#[tokio::test]
+async fn registering_again_with_a_revoked_token_says_so() {
+    let (app, state) = build_app(true, RateLimits::disabled()).await;
+    let (id, token) = (Uuid::new_v4(), Uuid::new_v4().simple().to_string());
+    register(&app, id, &token).await;
+    revoke_token(state.db.pool(), &token).await.unwrap();
+    let body = body_string(register(&app, id, &token).await).await;
+    assert!(body.contains("TOKEN_REVOKED"), "{body}");
 }
 
 #[tokio::test]

@@ -294,7 +294,7 @@ async fn test_ws_rejects_mutation_for_unauthorized_list() {
     assert!(in_db.is_none(), "Unauthorized mutation must not be persisted in the DB");
 }
 
-/// Serves the real router, whose middleware enforces the connection cap.
+/// Unlike `start_ws_server`, runs the middleware too.
 async fn start_full_server(state: AppState, max_connections: u32) -> String {
     use backend::rate_limit::{ConnectionLimiter, RateLimits};
     use backend::router::{RouterOptions, build_router};

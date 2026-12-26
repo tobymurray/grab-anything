@@ -1099,13 +1099,13 @@ components:
       type: object
       description: Request to create a new list (unauthenticated bootstrap)
       required:
-        - id
+        - list_id
         - name
         - position
         - is_default
         - token
       properties:
-        id:
+        list_id:
           type: string
           format: uuid
           description: Client-generated list ID (for idempotency)

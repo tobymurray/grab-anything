@@ -4,12 +4,6 @@ import { v4 as uuidv4 } from "uuid";
 const WS_AUTH_SELECTOR = '.todoapp[data-ws-state="authenticated"]';
 const WS_AUTH_TIMEOUT = 10_000;
 
-/**
- * Multi-tab sync tests.
- *
- * The list and its token are created via the API and seeded into IndexedDB in
- * both tabs, which then reload to pick the token up.
- */
 test.describe("Multi-Tab Sync (WebSocket broadcast)", () => {
   let listId: string;
   let token: string;

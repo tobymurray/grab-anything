@@ -1,4 +1,4 @@
-import { test, expect, navigateToList, addItem, getTokenForList, backendUrl, apiCreateListWithToken, waitForApp } from "../fixtures/base";
+import { test, expect, navigateToList, addItem, getTokenForList, backendUrl, apiCreateListWithToken, waitForApp, seedListWithToken } from "../fixtures/base";
 import { v4 as uuidv4 } from "uuid";
 
 async function waitForToken(page: import("@playwright/test").Page, listId: string): Promise<string> {
@@ -15,6 +15,16 @@ async function apiItems(token: string): Promise<Array<{ title: string; list_id: 
   const res = await fetch(backendUrl("items"), { headers: { Authorization: `Bearer ${token}` } });
   if (!res.ok) throw new Error(`GET /api/items -> ${res.status}`);
   return res.json();
+}
+
+async function apiAddItem(token: string, listId: string, title: string) {
+  const item = { id: uuidv4(), list_id: listId, title, completed: false, position: "a0", updated_at: Date.now() };
+  const res = await fetch(backendUrl("sync"), {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+    body: JSON.stringify({ mutations: [{ ItemAdd: item }], since: null, device_id: "peer", protocol: 2 }),
+  });
+  expect(res.status).toBe(200);
 }
 
 test.describe("List bootstrap under enforced auth", () => {
@@ -273,4 +283,49 @@ test.describe("List bootstrap with a lost response", () => {
       "Still syncs"
     );
   });
+
+  test("another tab creating a list does not lose the token of one still being registered", async ({ page, context }) => {
+    const other = await context.newPage();
+    await other.goto("/");
+    await waitForApp(other);
+
+    let answered = 0;
+    let dropResponses = true;
+    await page.route("**/api/lists", async (route) => {
+      const response = await route.fetch();
+      answered++;
+      await (dropResponses ? route.abort() : route.fulfill({ response }));
+    });
+    const listId = await navigateToList(page, `Lost-${Date.now()}`);
+    await expect.poll(() => answered, { timeout: 15_000 }).toBeGreaterThan(0);
+    await navigateToList(other, `Other-${Date.now()}`);
+
+    dropResponses = false;
+    await page.reload();
+    await waitForToken(page, listId);
+  });
+});
+
+test("edits by others arrive while the server refuses the live connection", async ({ page }) => {
+  const listId = uuidv4();
+  const name = `Refused-${Date.now()}`;
+  const token = await apiCreateListWithToken(listId, name);
+  let attempts = 0;
+  await page.routeWebSocket("**/api/ws", (ws) => {
+    attempts++;
+    void ws.close();
+  });
+  await page.goto("/");
+  await waitForApp(page);
+  await seedListWithToken(page, listId, name, token);
+  await page.goto(`/list/${listId}`);
+  await expect(page.locator("h1")).toHaveText(name);
+  // Past the round every page load runs.
+  await page.waitForTimeout(3_000);
+  await apiAddItem(token, listId, "Eggs");
+  await expect(page.locator(".todo-list li")).toHaveCount(1, { timeout: 15_000 });
+
+  const before = attempts;
+  await page.waitForTimeout(10_000);
+  expect(attempts - before, "each refusal doubles the wait").toBeLessThan(4);
 });

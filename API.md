@@ -181,7 +181,7 @@ POST /api/lists
 Content-Type: application/json
 
 {
-  "id": "660e8400-e29b-41d4-a716-446655440000",
+  "list_id": "660e8400-e29b-41d4-a716-446655440000",
   "name": "Work Tasks",
   "position": "a1",
   "is_default": false,
@@ -192,7 +192,7 @@ Content-Type: application/json
 
 **No token required.** This is the only unauthenticated write in the API and is the bootstrap step for a brand-new list: the client generates a UUID and the list's first `write` token, and the server stores both in one transaction, so a list never exists without a token. `token` must be 22 to 64 characters of `A-Z a-z 0-9 - _` and must come from a cryptographic random source with at least 128 bits; the server stores only its SHA-256 hash.
 
-Idempotent: repeating the request with the same `id` and `token` returns the existing list unchanged, so a client that lost the response can retry. If the ID is taken and `token` is not a valid token of that list, the answer is `409 LIST_TAKEN`. The server sets `created_at` / `updated_at`.
+Idempotent: repeating the request with the same `list_id` and `token` returns the existing list unchanged, so a client that lost the response can retry. If the ID is taken and `token` is not a valid token of that list, the answer is `409 LIST_TAKEN`. The server sets `created_at` / `updated_at`.
 
 `name` must be at most 1000 chars with no control characters and `position` must be a valid [order key](#order-keys-positions); either failing yields `400 BAD_REQUEST`. Deleted lists cannot be resurrected: the list's own token gets `410 LIST_DELETED`, any other token `409 LIST_TAKEN`.
 

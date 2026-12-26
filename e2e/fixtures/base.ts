@@ -213,7 +213,7 @@ export function backendUrl(endpoint: string): string {
   return `http://localhost:${backendPort}/api/${endpoint.replace(/^\//, "")}`;
 }
 
-/** Create a list via the backend API; returns the write token it was created with. */
+/** Returns the list's write token. */
 export async function apiCreateListWithToken(
   listId: string,
   name: string
@@ -222,7 +222,7 @@ export async function apiCreateListWithToken(
   const res = await fetch(backendUrl("lists"), {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ id: listId, name, position: "a0", is_default: false, token }),
+    body: JSON.stringify({ list_id: listId, name, position: "a0", is_default: false, token }),
   });
   if (!res.ok) throw new Error(`POST /api/lists failed: ${res.status}`);
   return token;

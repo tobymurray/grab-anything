@@ -32,11 +32,11 @@ async fn build_test_app() -> (Router, AppState) {
     (app, state)
 }
 
-/// POST /api/lists to create a list; returns its first write token.
+/// Returns the list's write token.
 async fn create_list(app: Router, list_id: Uuid) -> String {
     let token = Uuid::new_v4().simple().to_string();
     let body = serde_json::json!({
-        "id": list_id,
+        "list_id": list_id,
         "name": "Test List",
         "position": "a0",
         "is_default": false,
@@ -136,10 +136,8 @@ async fn test_get_lists_bearer_token_returns_200_and_filters_to_one_list() {
     let (app, _state) = build_test_app().await;
     let list_id = Uuid::new_v4();
 
-    // Create the list (unauthenticated) with its first write token
     let token = create_list(app.clone(), list_id).await;
 
-    // Step 3: GET /api/lists with Bearer token
     let resp = app
         .oneshot(
             Request::builder()
@@ -242,7 +240,6 @@ async fn test_read_only_token_cannot_create_item() {
 
     create_list(app.clone(), list_id).await;
 
-    // Issue a read-only token directly via the DB.
     let read_token = create_token(state.db.pool(), list_id, Permission::Read, None, None)
         .await
         .unwrap();
@@ -440,9 +437,8 @@ async fn test_sync_returns_only_mutations_for_token_list() {
 async fn test_sync_rejects_changes_to_an_item_in_another_list() {
     let (app, state) = build_test_app().await;
     let (own, other) = (Uuid::new_v4(), Uuid::new_v4());
-    create_list(app.clone(), own).await;
+    let token = create_list(app.clone(), own).await;
     create_list(app.clone(), other).await;
-    let token = bootstrap_token(app.clone(), own, "write").await;
 
     let item = shared::Item {
         id: Uuid::new_v4(),
