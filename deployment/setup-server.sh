@@ -16,7 +16,7 @@ CADDYFILE=/etc/caddy/Caddyfile
 
 [[ $EUID -eq 0 ]] || { echo "Run as root"; exit 1; }
 [[ $KEY =~ ^ssh-ed25519\ [A-Za-z0-9+/=]+(\ [A-Za-z0-9@._-]+)?$ ]] || { echo "Expected one ssh-ed25519 public key"; exit 1; }
-for tool in sqlite3 curl flock sudo; do
+for tool in sqlite3 curl flock sudo gzip; do
     command -v $tool > /dev/null || { echo "Missing: $tool"; exit 1; }
 done
 
@@ -25,12 +25,14 @@ id $DEPLOYER &> /dev/null || useradd --system --create-home --home-dir /var/lib/
 
 install -d -m 755 $ROOT
 install -d -m 755 -o $DEPLOYER -g $DEPLOYER $ROOT/releases
-install -d -m 2770 -o grab-anything -g grab-anything $ROOT/data $ROOT/data/backups
+install -d -m 2770 -o grab-anything -g grab-anything $ROOT/data $ROOT/data/backups $ROOT/data/backups/daily
 # The deploy user swaps $ROOT/current, so it needs to write to the directory itself.
 chown $DEPLOYER:$DEPLOYER $ROOT
 
 install -m 755 receive-release.sh /usr/local/bin/grab-anything-receive-release
-install -m 644 grab-anything.service /etc/systemd/system/grab-anything.service
+install -m 755 backup.sh /usr/local/bin/grab-anything-backup
+install -m 755 restore-backup.sh /usr/local/bin/grab-anything-restore
+install -m 644 grab-anything.service grab-anything-backup.service grab-anything-backup.timer /etc/systemd/system/
 [[ -f /etc/grab-anything.env ]] || install -m 640 -g grab-anything grab-anything.env /etc/grab-anything.env
 
 cat > /etc/sudoers.d/grab-anything-deploy.tmp << EOF
@@ -64,6 +66,11 @@ if [[ ! -e $ROOT/current && -d $OLD ]]; then
     systemctl start grab-anything
 fi
 systemctl enable grab-anything
+systemctl enable --now grab-anything-backup.timer
+# Take one now, so a broken backup shows up here and not on the day it is needed.
+if [[ -f $ROOT/data/grocery_list.db ]]; then
+    systemctl start grab-anything-backup || { journalctl -u grab-anything-backup -n 20 --no-pager; exit 1; }
+fi
 
 if [[ -f $CADDYFILE ]] && grep -q "$OLD/frontend" $CADDYFILE; then
     cp $CADDYFILE $CADDYFILE.before-cd
