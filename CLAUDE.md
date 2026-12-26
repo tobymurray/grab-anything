@@ -365,7 +365,13 @@ neighbours in the *resulting* order. `validate_position` rejects anything that i
 well-formed key. Databases from before this change are converted on startup
 (`Database::convert_numeric_positions_to_keys`).
 
-Drag-and-drop uses **SortableJS 1.15.7**, vendored at `public/vendor/Sortable.min.js` (hash and upgrade steps in `public/vendor/README.md`) and precached by the service worker so it works offline. The `on_end` callback in `item_list_view.rs` calculates new fractional positions and emits `ItemUpdatePosition` mutations. The accessible path is **reorder mode** ("Reorder" button in the list header): per-row Move up/down buttons, an `aria-live` announcement per move, and an explicit re-focus after each move — Leptos's keyed `<For>` does not keep focus on a moved node. Both paths call `shared::calculate_reorder_position` on the same position-sorted visible slice.
+Drag-and-drop uses **SortableJS 1.15.7**, vendored at `public/vendor/Sortable.min.js` (hash and upgrade steps in `public/vendor/README.md`) and precached by the service worker so it works offline. The `on_end` callback in `item_list_view.rs` calculates new fractional positions and emits `ItemUpdatePosition` mutations. The accessible path is **reorder mode** ("Reorder" button in the list header): per-row Move up/down buttons, an `aria-live` announcement per move, and `refocus_move_button` after each move, which scrolls to the button and picks the other one when the first becomes disabled. Both paths call `shared::calculate_reorder_position` on the same position-sorted visible slice.
+
+**Never let a row that has the focus move in the DOM**: the browser would drop the focus, and with it
+whatever is typed next. So the `rows` given to the item list's `<For>` keep their old order
+(`keep_rows_in_place`; the `<For>` only adds and removes), and `arrange_rows` then puts the DOM in the
+list's order by moving the other rows around the focused one. Refocusing after a move is not
+enough: it saves the draft in Chromium and breaks an IME composition.
 
 ## Configuration System
 
@@ -561,7 +567,8 @@ Projects: `firefox`, `webkit`, `chromium`; run one with `--project=webkit`. Rate
 disabled for the suite (it creates dozens of lists a minute from one IP). `a11y.spec.ts`
 runs axe-core WCAG 2.2 AA checks; `reorder-mode.spec.ts` and `list-bootstrap.spec.ts`
 cover the accessible reorder path and the list-registration flow; `item-details.spec.ts`
-covers expanding, editing, undo and two devices editing one item.
+covers expanding, editing, undo and two devices editing one item; `focus-on-reorder.spec.ts`
+covers someone else changing the list while a field or button in it has the focus.
 
 ### Manual Testing
 
