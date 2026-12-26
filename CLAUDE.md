@@ -492,8 +492,7 @@ panic = 'abort'
 
 A push to `master` deploys once every CI job passes (`deploy` in `.github/workflows/ci.yml`),
 with a database backup and automatic rollback. Setup, manual rollback and what CI does *not*
-update: [deployment/README.md](./deployment/README.md). `deploy.sh` is the older manual path
-for the previous server layout; do not run it on a server set up for CI deploys.
+update: [deployment/README.md](./deployment/README.md).
 
 ## Testing
 
