@@ -92,6 +92,7 @@ pub fn ItemListView(store: ItemStore) -> impl IntoView {
     });
 
     let read_only = Memo::new(move |_| store.is_read_only(list_id()));
+    let lost_access = Memo::new(move |_| store.has_lost_access(list_id()));
     let reordering = RwSignal::new(false);
     let open = RwSignal::new(HashSet::<Uuid>::new());
     let show_mode = move |mode: Mode| {
@@ -324,6 +325,12 @@ pub fn ItemListView(store: ItemStore) -> impl IntoView {
                     <span class="offline-text">
                         "Offline - changes will sync when reconnected"
                     </span>
+                </div>
+
+                <div class="access-lost" role="status">
+                    {move || lost_access.get().then_some(
+                        "This device no longer has access to this list. Your copy stays here, but it no longer syncs and can't be changed. Ask for a new share link."
+                    )}
                 </div>
 
                 <div class="visually-hidden reorder-live" aria-live="polite" aria-atomic="true">

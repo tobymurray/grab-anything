@@ -38,7 +38,12 @@ pub enum SyncError {
 
     /// Token authentication failure (revoked, expired, or invalid)
     /// Sync will fail but local operations continue
-    TokenAuthenticationFailed { message: String },
+    TokenAuthenticationFailed {
+        message: String,
+        /// Revoked or expired, so never valid again. An unknown token may only mean that the
+        /// server is running with the wrong database.
+        permanent: bool,
+    },
 
     /// The token is valid but only grants read access, so the changes sent with it were refused.
     ReadOnly,
@@ -83,7 +88,7 @@ impl SyncError {
             SyncError::ForeignKeyViolation { message, .. } => {
                 format!("Sync conflict: {}", message)
             }
-            SyncError::TokenAuthenticationFailed { message } => {
+            SyncError::TokenAuthenticationFailed { message, .. } => {
                 format!(
                     "Access to this list was removed ({}). Your copy stays on this device but no longer syncs; ask for a new share link.",
                     message
@@ -116,6 +121,7 @@ impl SyncError {
                 } else {
                     message
                 },
+                permanent: matches!(errcode.as_deref(), Some("TOKEN_REVOKED" | "TOKEN_EXPIRED")),
             };
         }
         let body = message;
@@ -290,16 +296,6 @@ impl SyncService {
             .map_err(|e| SyncError::SerializationError(format!("JSON parse error: {:?}", e)))
     }
 
-    pub async fn token_info(&self, token: &str) -> Result<TokenInfo, SyncError> {
-        let url = FrontendConfig::get().api_endpoint("tokens/info");
-        let request = gloo_net::http::Request::get(&url).header("Authorization", &format!("Bearer {token}"));
-        let response = ok_or_error(request.send().await, "Failed to look up token").await?;
-        response
-            .json()
-            .await
-            .map_err(|e| SyncError::SerializationError(format!("JSON parse error: {:?}", e)))
-    }
-
     /// Returns every token minted for the list, oldest last.
     pub async fn list_tokens(&self, list_id: Uuid, token: &str) -> Result<Vec<TokenSummary>, SyncError> {
         let url = format!("{}/api/lists/{}/tokens", FrontendConfig::get().api_url, list_id);
@@ -391,6 +387,7 @@ mod tests {
     fn test_token_auth_failed_not_retriable() {
         let err = SyncError::TokenAuthenticationFailed {
             message: "revoked".to_string(),
+            permanent: true,
         };
         assert!(!err.is_retriable());
     }
@@ -438,7 +435,7 @@ mod tests {
     fn test_from_http_error_403_empty_body_uses_default_message() {
         let err = SyncError::from_http_error(403, "".to_string());
         match err {
-            SyncError::TokenAuthenticationFailed { message } => {
+            SyncError::TokenAuthenticationFailed { message, .. } => {
                 assert_eq!(message, "Token revoked or expired");
             }
             _ => panic!("expected TokenAuthenticationFailed"),
@@ -606,7 +603,7 @@ mod tests {
 
         let revoked = SyncError::from_http_error(403, r#"{"errcode":"TOKEN_REVOKED","error":"revoked"}"#.into());
         match revoked {
-            SyncError::TokenAuthenticationFailed { message } => assert_eq!(message, "revoked"),
+            SyncError::TokenAuthenticationFailed { message, .. } => assert_eq!(message, "revoked"),
             other => panic!("unexpected {other:?}"),
         }
 

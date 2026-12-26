@@ -200,9 +200,7 @@ export async function seedListWithToken(
           // Store the token
           tx.objectStore("tokens").put({
             list_id: listId,
-            token,
-            permission: "Write",
-            created_at: now,
+            tokens: [{ token, permission: "Write", expires_at: null, rejected: false }],
           });
         };
       });
@@ -211,7 +209,7 @@ export async function seedListWithToken(
   );
 }
 
-/** Read the stored token for a list from IndexedDB. */
+/** Read a list's stored token from IndexedDB: a write token if it has one, else a read token. */
 export async function getTokenForList(page: Page, listId: string): Promise<string | null> {
   return page.evaluate(async (id) => {
     return new Promise<string | null>((resolve) => {
@@ -221,7 +219,10 @@ export async function getTokenForList(page: Page, listId: string): Promise<strin
         if (!db.objectStoreNames.contains("tokens")) { resolve(null); return; }
         const tx = db.transaction("tokens", "readonly");
         const getReq = tx.objectStore("tokens").get(id);
-        getReq.onsuccess = () => resolve(getReq.result?.token ?? null);
+        getReq.onsuccess = () => {
+          const tokens: Array<{ token: string; permission: string }> = getReq.result?.tokens ?? [];
+          resolve((tokens.find((t) => t.permission === "Write") ?? tokens[0])?.token ?? null);
+        };
         getReq.onerror = () => resolve(null);
       };
       req.onerror = () => resolve(null);

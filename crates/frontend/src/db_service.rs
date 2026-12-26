@@ -1,22 +1,65 @@
-use crate::log_debug;
-use futures::{StreamExt, channel::mpsc};
+use crate::{
+    list_tokens::{HeldToken, ListTokens, TokenChange},
+    log_debug,
+};
+use futures::{
+    StreamExt,
+    channel::{mpsc, oneshot},
+};
 use indexed_db::{Database, Error as DbError, Factory};
 use leptos::task::spawn_local;
 use serde_wasm_bindgen;
-use shared::{Item, List, Mutation};
+use shared::{Item, List, Mutation, Permission};
+use std::collections::HashMap;
 use uuid::Uuid;
 use web_sys::wasm_bindgen::JsValue;
 
 /// Schema version; bumping it discards items, lists and the pending queue (positions became order keys at 6).
 pub const DB_VERSION: u32 = 6;
 
-/// Stored capability token with metadata
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
-pub struct StoredToken {
-    pub list_id: String, // UUID as string for IndexedDB key
-    pub token: String,
-    pub permission: String, // "read" or "write"
-    pub created_at: i64,
+/// The record of a list's tokens in the `tokens` store.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(from = "TokenRecord")]
+struct StoredTokens {
+    list_id: Uuid,
+    tokens: ListTokens,
+}
+
+/// A record as it may be stored: before a list could have several tokens it held only one.
+#[derive(serde::Deserialize)]
+struct TokenRecord {
+    list_id: Uuid,
+    #[serde(default)]
+    tokens: ListTokens,
+    token: Option<String>,
+    permission: Option<String>,
+}
+
+impl From<TokenRecord> for StoredTokens {
+    fn from(record: TokenRecord) -> Self {
+        let mut tokens = record.tokens;
+        if let Some(token) = record.token {
+            tokens.apply(TokenChange::Add(HeldToken {
+                token,
+                permission: record
+                    .permission
+                    .and_then(|p| p.parse().ok())
+                    .unwrap_or(Permission::Read),
+                expires_at: None,
+                rejected: false,
+            }));
+        }
+        Self {
+            list_id: record.list_id,
+            tokens,
+        }
+    }
+}
+
+fn read_tokens(record: JsValue) -> Option<StoredTokens> {
+    serde_wasm_bindgen::from_value(record)
+        .inspect_err(|_e| log_debug!("❌ Failed to deserialize tokens: {:?}", _e))
+        .ok()
 }
 
 /// The stored queue is shared by every open tab, so one tab may only take out what it put in or loaded.
@@ -27,7 +70,6 @@ pub fn change_pending(mut stored: Vec<Mutation>, removed: &[Mutation], added: &[
 }
 
 /// Requests for the DB task
-#[derive(Clone)]
 pub enum DbRequest {
     Add(Item),
     Update(Item),
@@ -48,14 +90,12 @@ pub enum DbRequest {
     DeleteList(Uuid),
     /// Load lists from IndexedDB
     LoadLists(mpsc::UnboundedSender<Vec<List>>),
-    /// Save capability token for a list
-    SaveToken(StoredToken),
-    /// Load token for a specific list
-    LoadToken(Uuid, mpsc::UnboundedSender<Option<StoredToken>>),
-    /// Load every stored capability token (for WS auth handshake on startup)
-    LoadAllTokens(mpsc::UnboundedSender<Vec<StoredToken>>),
-    /// Delete token for a list (after revocation)
-    DeleteToken(Uuid),
+    /// Change one of a list's stored tokens, keeping what other tabs did to the others
+    ChangeTokens(Uuid, TokenChange),
+    LoadTokens(Uuid, oneshot::Sender<ListTokens>),
+    LoadAllTokens(oneshot::Sender<HashMap<Uuid, ListTokens>>),
+    /// Delete all of a list's tokens
+    DeleteTokens(Uuid),
 }
 
 #[derive(Clone)]
@@ -340,106 +380,54 @@ impl DbService {
                             }
                         }
                     }
-                    DbRequest::SaveToken(stored_token) => {
-                        log_debug!(
-                            "🔑 Saving token for list {} (permission: {})",
-                            stored_token.list_id,
-                            stored_token.permission
-                        );
+                    DbRequest::ChangeTokens(list_id, change) => {
                         let _ = db
                             .transaction(&["tokens"])
                             .rw()
-                            .run(|tx| async move {
-                                let js_val =
-                                    serde_wasm_bindgen::to_value(&stored_token).expect("Token serialization failed");
-                                tx.object_store("tokens")?.put(&js_val).await?;
-                                log_debug!("✅ Token saved");
+                            .run(move |tx| async move {
+                                let store = tx.object_store("tokens")?;
+                                let stored = store.get(&JsValue::from_str(&list_id.to_string())).await?;
+                                if stored.is_none() && matches!(change, TokenChange::Reject(_)) {
+                                    // Another tab removed the list.
+                                    return Ok(());
+                                }
+                                let mut tokens = stored.and_then(read_tokens).map(|r| r.tokens).unwrap_or_default();
+                                tokens.apply(change);
+                                let record = serde_wasm_bindgen::to_value(&StoredTokens { list_id, tokens })
+                                    .expect("Token serialization failed");
+                                store.put(&record).await?;
                                 Ok::<(), DbError<()>>(())
                             })
                             .await;
                     }
-                    DbRequest::LoadToken(list_id, resp_tx) => {
-                        log_debug!("🔍 Loading token for list {}", list_id);
-                        let list_id_str = list_id.to_string();
-                        let _list_id_clone = list_id;
-                        match db
+                    DbRequest::LoadTokens(list_id, resp_tx) => {
+                        let stored = db
                             .transaction(&["tokens"])
                             .run(move |tx| async move {
-                                let key = JsValue::from_str(&list_id_str);
-                                let result = tx.object_store("tokens")?.get(&key).await;
-
-                                match result {
-                                    Ok(Some(js_val)) => match serde_wasm_bindgen::from_value::<StoredToken>(js_val) {
-                                        Ok(token) => {
-                                            log_debug!("✅ Token found for list {}", _list_id_clone);
-                                            Ok(Some(token))
-                                        }
-                                        Err(_e) => {
-                                            log_debug!("❌ Failed to deserialize token: {:?}", _e);
-                                            Ok(None)
-                                        }
-                                    },
-                                    Ok(None) => {
-                                        log_debug!("ℹ️  No token found for list {}", _list_id_clone);
-                                        Ok(None)
-                                    }
-                                    Err(_e) => {
-                                        log_debug!("❌ Error loading token: {:?}", _e);
-                                        Ok(None)
-                                    }
-                                }
+                                tx.object_store("tokens")?
+                                    .get(&JsValue::from_str(&list_id.to_string()))
+                                    .await
                             })
-                            .await
-                        {
-                            Ok(token) => {
-                                let _ = resp_tx.unbounded_send(token);
-                            }
-                            Err(_e) => {
-                                log_debug!("❌ Transaction error: {:?}", _e);
-                                let _ = resp_tx.unbounded_send(None);
-                            }
-                        }
+                            .await;
+                        let record = stored.ok().flatten().and_then(read_tokens);
+                        let _ = resp_tx.send(record.map(|r| r.tokens).unwrap_or_default());
                     }
                     DbRequest::LoadAllTokens(resp_tx) => {
-                        log_debug!("🔍 Loading all tokens from IndexedDB...");
-                        match db
+                        let stored = db
                             .transaction(&["tokens"])
-                            .run(|tx| async move {
-                                let entries = tx.object_store("tokens")?.get_all(None).await.unwrap_or_default();
-                                let tokens: Vec<StoredToken> = entries
-                                    .into_iter()
-                                    .filter_map(|v| match serde_wasm_bindgen::from_value::<StoredToken>(v.clone()) {
-                                        Ok(t) => Some(t),
-                                        Err(_e) => {
-                                            log_debug!("❌ Failed to deserialize token: {:?}", _e);
-                                            None
-                                        }
-                                    })
-                                    .collect();
-                                log_debug!("📦 Loaded {} tokens from IndexedDB", tokens.len());
-                                Ok::<Vec<StoredToken>, DbError<()>>(tokens)
-                            })
-                            .await
-                        {
-                            Ok(tokens) => {
-                                let _ = resp_tx.unbounded_send(tokens);
-                            }
-                            Err(_e) => {
-                                log_debug!("❌ Error loading all tokens: {:?}", _e);
-                                let _ = resp_tx.unbounded_send(Vec::new());
-                            }
-                        }
+                            .run(|tx| async move { tx.object_store("tokens")?.get_all(None).await })
+                            .await;
+                        let records = stored.unwrap_or_default().into_iter().filter_map(read_tokens);
+                        let _ = resp_tx.send(records.map(|r| (r.list_id, r.tokens)).collect());
                     }
-                    DbRequest::DeleteToken(list_id) => {
-                        log_debug!("🗑️  Deleting token for list {}", list_id);
-                        let list_id_str = list_id.to_string();
+                    DbRequest::DeleteTokens(list_id) => {
                         let _ = db
                             .transaction(&["tokens"])
                             .rw()
                             .run(move |tx| async move {
-                                let key = JsValue::from_str(&list_id_str);
-                                tx.object_store("tokens")?.delete(&key).await?;
-                                log_debug!("✅ Token deleted");
+                                tx.object_store("tokens")?
+                                    .delete(&JsValue::from_str(&list_id.to_string()))
+                                    .await?;
                                 Ok::<(), DbError<()>>(())
                             })
                             .await;
@@ -538,51 +526,26 @@ impl DbService {
         });
     }
 
-    /// Save capability token for a list
-    pub fn save_token(&self, list_id: Uuid, token: String, permission: String) {
-        let tx = self.sender.clone();
+    pub fn change_tokens(&self, list_id: Uuid, change: TokenChange) {
+        let _ = self.sender.unbounded_send(DbRequest::ChangeTokens(list_id, change));
+    }
+
+    pub async fn load_tokens(&self, list_id: Uuid) -> ListTokens {
+        let (resp_tx, resp_rx) = oneshot::channel();
+        let _ = self.sender.unbounded_send(DbRequest::LoadTokens(list_id, resp_tx));
+        resp_rx.await.unwrap_or_default()
+    }
+
+    pub fn load_all_tokens(&self, callback: impl FnOnce(HashMap<Uuid, ListTokens>) + 'static) {
+        let (resp_tx, resp_rx) = oneshot::channel();
+        let _ = self.sender.unbounded_send(DbRequest::LoadAllTokens(resp_tx));
         spawn_local(async move {
-            let stored_token = StoredToken {
-                list_id: list_id.to_string(),
-                token,
-                permission,
-                created_at: shared::current_timestamp_ms(),
-            };
-            let _ = tx.unbounded_send(DbRequest::SaveToken(stored_token));
+            callback(resp_rx.await.unwrap_or_default());
         });
     }
 
-    /// Load capability token for a list
-    pub fn load_token(&self, list_id: Uuid, callback: impl FnOnce(Option<StoredToken>) + 'static) {
-        let tx = self.sender.clone();
-        spawn_local(async move {
-            let (resp_tx, mut resp_rx) = mpsc::unbounded();
-            let _ = tx.unbounded_send(DbRequest::LoadToken(list_id, resp_tx));
-            if let Some(token) = resp_rx.next().await {
-                callback(token);
-            }
-        });
-    }
-
-    /// Load every stored capability token. Used at startup to seed the WS auth
-    /// handshake before opening the WebSocket.
-    pub fn load_all_tokens(&self, callback: impl FnOnce(Vec<StoredToken>) + 'static) {
-        let tx = self.sender.clone();
-        spawn_local(async move {
-            let (resp_tx, mut resp_rx) = mpsc::unbounded();
-            let _ = tx.unbounded_send(DbRequest::LoadAllTokens(resp_tx));
-            if let Some(tokens) = resp_rx.next().await {
-                callback(tokens);
-            }
-        });
-    }
-
-    /// Delete token for a list (after revocation)
-    pub fn delete_token(&self, list_id: Uuid) {
-        let tx = self.sender.clone();
-        spawn_local(async move {
-            let _ = tx.unbounded_send(DbRequest::DeleteToken(list_id));
-        });
+    pub fn delete_tokens(&self, list_id: Uuid) {
+        let _ = self.sender.unbounded_send(DbRequest::DeleteTokens(list_id));
     }
 }
 
@@ -590,62 +553,42 @@ impl DbService {
 mod tests {
     use super::*;
 
-    #[test]
-    fn test_stored_token_round_trips_via_json() {
-        let token = StoredToken {
-            list_id: "018f4e6b-0000-7000-8000-000000000001".to_string(),
-            token: "super-secret-token".to_string(),
-            permission: "write".to_string(),
-            created_at: 1_700_000_000_000,
-        };
-
-        let json = serde_json::to_string(&token).expect("serialize StoredToken");
-        let back: StoredToken = serde_json::from_str(&json).expect("deserialize StoredToken");
-
-        assert_eq!(back.list_id, token.list_id);
-        assert_eq!(back.token, token.token);
-        assert_eq!(back.permission, token.permission);
-        assert_eq!(back.created_at, token.created_at);
+    fn parse(json: serde_json::Value) -> StoredTokens {
+        serde_json::from_value(json).expect("deserialize StoredTokens")
     }
 
     #[test]
-    fn test_stored_token_read_permission_round_trips() {
-        let token = StoredToken {
-            list_id: "018f4e6b-0000-7000-8000-000000000002".to_string(),
-            token: "read-only-token".to_string(),
-            permission: "read".to_string(),
-            created_at: 0,
+    fn stored_tokens_round_trip() {
+        let mut tokens = ListTokens::default();
+        for (token, permission, expires_at) in [
+            ("r", Permission::Read, None),
+            ("w", Permission::Write, Some(1_700_000_000_000)),
+        ] {
+            tokens.apply(TokenChange::Add(HeldToken {
+                token: token.to_string(),
+                permission,
+                expires_at,
+                rejected: false,
+            }));
+        }
+        tokens.apply(TokenChange::Reject("w".to_string()));
+        let list_id = Uuid::now_v7();
+        let record = StoredTokens {
+            list_id,
+            tokens: tokens.clone(),
         };
-
-        let json = serde_json::to_string(&token).unwrap();
-        let back: StoredToken = serde_json::from_str(&json).unwrap();
-        assert_eq!(back.permission, "read");
+        let back = parse(serde_json::to_value(&record).unwrap());
+        assert_eq!((back.list_id, back.tokens), (list_id, tokens));
     }
 
     #[test]
-    fn test_db_request_token_variants_constructible() {
-        use uuid::Uuid;
-
-        let list_id = Uuid::new_v4();
-        let token = StoredToken {
-            list_id: list_id.to_string(),
-            token: "tok".to_string(),
-            permission: "write".to_string(),
-            created_at: 42,
-        };
-
-        let save_req = DbRequest::SaveToken(token.clone());
-        let delete_req = DbRequest::DeleteToken(list_id);
-
-        assert!(matches!(save_req, DbRequest::SaveToken(_)));
-        assert!(matches!(delete_req, DbRequest::DeleteToken(_)));
-
-        match save_req {
-            DbRequest::SaveToken(t) => {
-                assert_eq!(t.list_id, list_id.to_string());
-                assert_eq!(t.permission, "write");
-            }
-            _ => panic!("expected SaveToken"),
+    fn a_record_of_a_single_token_is_still_read() {
+        for (permission, writable) in [("write", true), ("Write", true), ("read", false)] {
+            let record = parse(serde_json::json!({
+                "list_id": Uuid::now_v7(), "token": "t", "permission": permission, "created_at": 0
+            }));
+            assert_eq!(record.tokens.best().map(|t| t.token.as_str()), Some("t"));
+            assert_eq!(record.tokens.can_write(), writable);
         }
     }
 }

@@ -345,3 +345,162 @@ test.describe("Read-only share links", () => {
     await expect(other.locator(addInput)).toBeHidden();
   });
 });
+
+test.describe("Several links for one list", () => {
+  /** Stops only the write token presented. */
+  async function revokeWriteToken(token: string): Promise<void> {
+    const res = await fetch(backendUrl("tokens/revoke"), {
+      method: "DELETE",
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    expect(res.ok).toBe(true);
+  }
+
+  async function acceptAll(page: Page, tokens: string[]): Promise<void> {
+    for (const token of tokens) {
+      await acceptLink(page, `/join#${token}`);
+      await expect(item(page, "Milk")).toBeVisible({ timeout: 15_000 });
+    }
+    await expect(page.locator('[data-ws-state="authenticated"]')).toBeVisible({ timeout: 15_000 });
+  }
+
+  test("a read link takes over when the write link accepted after it expires", async ({ page }) => {
+    const { listId, owner } = await serverList();
+    const expiresAt = Date.now() + 15_000;
+    await acceptAll(page, [await mint(listId, owner, "read"), await mint(listId, owner, "write", expiresAt)]);
+    await expectWritable(page);
+    await addItem(page, "While allowed");
+    await expect.poll(() => serverTitles(owner)).toContain("While allowed");
+
+    let sockets = 0;
+    page.on("websocket", () => sockets++);
+    await expect(page.locator(readOnlyBadge)).toBeVisible({ timeout: 25_000 });
+    expect(Date.now()).toBeGreaterThanOrEqual(expiresAt);
+    await expect(page.locator(addInput)).toBeHidden();
+    await expect(page.locator(".access-lost")).toBeHidden();
+
+    await apiAddItem(owner, "After expiry");
+    await expect(item(page, "After expiry")).toBeVisible({ timeout: 10_000 });
+    await page.waitForTimeout(6_000);
+    expect(sockets).toBeLessThanOrEqual(1);
+
+    await page.reload();
+    await expect(page.locator(readOnlyBadge)).toBeVisible({ timeout: 15_000 });
+    await expect(item(page, "After expiry")).toBeVisible();
+  });
+
+  test("edits still queued when the write link expires are reported and undone", async ({ page, backendControl }) => {
+    const { listId, owner } = await serverList();
+    const expiresAt = Date.now() + 12_000;
+    await acceptAll(page, [await mint(listId, owner, "read"), await mint(listId, owner, "write", expiresAt)]);
+    await backendControl.stop();
+    await addItem(page, "Unsaved");
+    await page.waitForTimeout(Math.max(0, expiresAt - Date.now()));
+    await backendControl.start();
+
+    await expect(page.locator(readOnlyBadge)).toBeVisible({ timeout: 30_000 });
+    await expect(page.locator(".error-banner")).toContainText("read only");
+    await expect(item(page, "Unsaved")).toHaveCount(0, { timeout: 15_000 });
+    await expect(item(page, "Milk")).toBeVisible();
+    expect(await pendingCount(page)).toBe(0);
+    expect(await serverTitles(owner)).toEqual(["Milk"]);
+  });
+
+  test("a read link takes over when the write link is revoked", async ({ page }) => {
+    const { listId, owner } = await serverList();
+    const write = await mint(listId, owner, "write");
+    await acceptAll(page, [await mint(listId, owner, "read"), write]);
+    await expectWritable(page);
+
+    await revokeWriteToken(write);
+    await addItem(page, "Refused");
+    await expect(page.locator(readOnlyBadge)).toBeVisible({ timeout: 15_000 });
+    await expect(item(page, "Refused")).toHaveCount(0, { timeout: 15_000 });
+    await apiAddItem(owner, "After revocation");
+    await expect(item(page, "After revocation")).toBeVisible({ timeout: 10_000 });
+  });
+
+  test("the second of two write links takes over for edits when the first is revoked", async ({ page }) => {
+    const { listId, owner } = await serverList();
+    const first = await mint(listId, owner, "write");
+    await acceptAll(page, [first, await mint(listId, owner, "write", Date.now() + 3_600_000)]);
+
+    await revokeWriteToken(first);
+    await addItem(page, "Bread");
+    await expect.poll(() => serverTitles(owner), { timeout: 15_000 }).toContain("Bread");
+    await expectWritable(page);
+    await expect(page.locator(".error-banner")).toBeHidden();
+  });
+
+  test("the second of two write links takes over for sharing when the first is revoked", async ({ page }) => {
+    const { listId, owner } = await serverList();
+    const first = await mint(listId, owner, "write");
+    await acceptAll(page, [first, await mint(listId, owner, "write", Date.now() + 3_600_000)]);
+
+    await revokeWriteToken(first);
+    await page.locator("button.access-toggle").click();
+    await expect(page.locator(".access-row", { hasText: "this device" })).toBeVisible({ timeout: 10_000 });
+    await page.locator("button.access-create").click();
+    await expect(page.locator(".access-link-text")).toContainText("/join#", { timeout: 10_000 });
+  });
+
+  test("a list whose links have all stopped working stays as a copy until a new link arrives", async ({ page }) => {
+    const { listId, owner } = await serverList();
+    const expiresAt = Date.now() + 12_000;
+    await acceptAll(page, [await mint(listId, owner, "read"), await mint(listId, owner, "write", expiresAt)]);
+    await expectWritable(page);
+    await revoke(listId, owner, "read");
+
+    const explanation = page.locator(".access-lost");
+    await expect(page.locator(addInput)).toBeHidden({ timeout: 25_000 });
+    await expect(explanation).toContainText("Ask for a new share link");
+    await expect(item(page, "Milk")).toBeVisible();
+
+    let syncs = 0;
+    page.on("request", (r) => {
+      if (r.url().endsWith("/api/sync")) syncs++;
+    });
+    await apiAddItem(owner, "Private");
+    await page.waitForTimeout(8_000);
+    expect(syncs).toBe(0);
+    await expect(item(page, "Private")).toHaveCount(0);
+
+    await page.reload();
+    await expect(item(page, "Milk")).toBeVisible({ timeout: 15_000 });
+    await expect(explanation).toBeVisible();
+    await expect(page.locator(addInput)).toBeHidden();
+    expect(syncs).toBe(0);
+
+    await acceptLink(page, `/join#${await mint(listId, owner, "write")}`);
+    await expect(item(page, "Private")).toBeVisible({ timeout: 4_000 });
+    await expectWritable(page);
+    await expect(explanation).toBeHidden();
+  });
+
+  test("links accepted in two tabs are both kept", async ({ context }) => {
+    const { listId, owner } = await serverList();
+    const [first, second] = [await context.newPage(), await context.newPage()];
+    const expiresAt = Date.now() + 20_000;
+    // Both tabs load before either has a token.
+    for (const [tab, token] of [
+      [first, await mint(listId, owner, "write", expiresAt)],
+      [second, await mint(listId, owner, "read")],
+    ] as const) {
+      await tab.goto(`/join#${token}`);
+      await tab.locator("button.join-accept").waitFor({ timeout: 15_000 });
+    }
+    for (const tab of [first, second]) {
+      await tab.locator("button.join-accept").click();
+      await expect(item(tab, "Milk")).toBeVisible({ timeout: 15_000 });
+      await expectWritable(tab);
+    }
+
+    // The first tab never saw the read link, only the second did.
+    for (const tab of [first, second]) {
+      await expect(tab.locator(readOnlyBadge)).toBeVisible({ timeout: 30_000 });
+      await expect(tab.locator(".access-lost")).toBeHidden();
+    }
+    await apiAddItem(owner, "After expiry");
+    for (const tab of [first, second]) await expect(item(tab, "After expiry")).toBeVisible({ timeout: 15_000 });
+  });
+});
