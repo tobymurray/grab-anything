@@ -15,6 +15,9 @@ entry when it is done; git keeps the history.
 - **Nothing shows that the server does not recognise a list's token.** The list stays editable and
   its edits stay queued, in case the server is running with the wrong database. If the token is
   gone for good, they never sync.
+- **An edit can be lost to some devices if it reached the server both before and after its item was
+  added.** `Database::compact` keeps the first of the two log entries, and a device that reads the
+  log has no item yet to apply it to.
 - **One refused change fails all the changes sent with it.** They leave the queue together. The
   banner offers a retry, but only until the page is reloaded; after that nothing shows that they
   never synced.
@@ -33,7 +36,8 @@ entry when it is done; git keeps the history.
 
 - The CORS allowlist has no test. It is set up in `main.rs`, outside the router the tests use.
 - The `#[wasm_bindgen_test]` tests are compiled in CI but never run.
-- Nothing checks with random edits, delays and duplicates that several devices end up the same.
+- The random tests of syncing (`crates/sync-core/tests/simulation`) replace the browser and
+  `ItemStore` with a model, and do not move lists. What they leave out is marked `EXCLUDED`.
 - The accessibility checks do not cover the join page or the Access panel.
 - Playwright's WebKit is not Safari on a real iPhone.
 

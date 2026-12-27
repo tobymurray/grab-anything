@@ -85,8 +85,8 @@ may have made with it.
 - **Tokens are not rotated.** To replace one, create another and revoke the old one.
 - **Token lookup is not constant-time.** It compares hashes of 128-bit random values, so timing
   gives an attacker nothing practical.
-- **`BOOTSTRAP_AUTH=off` removes all protection.** It exists to rescue a server from before
-  tokens. The backend warns at startup.
+- **`BOOTSTRAP_AUTH=off` removes all protection.** Use it only where nobody
+  else can reach the server. The backend warns at startup.
 
 Out of scope: a compromised server, which sees everything; a compromised or shared device; user
 accounts and end-to-end encryption, either of which would be a different design.
@@ -95,8 +95,7 @@ accounts and end-to-end encryption, either of which would be a different design.
 
 1. Serve it only over HTTPS. Every request carries a token.
 2. Set `CORS_ORIGINS` to the exact origin of the app.
-3. Leave `BOOTSTRAP_AUTH` on. If a public server must run with it off, do so only until every
-   list has a token.
+3. Leave `BOOTSTRAP_AUTH` on.
 4. Behind a reverse proxy set `TRUST_PROXY_HEADERS=on`, or all users share one rate limit. The
    proxy must replace the `X-Forwarded-For` that clients send, not add to it, or a client can
    evade the limits. Caddy does this unless `trusted_proxies` is set. Leave it off without a

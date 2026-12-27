@@ -14,30 +14,19 @@ The last 5 releases and their backups are kept.
 
 ## One-time setup
 
-**Moving from the old install empties every device.** The app gets a new address, and browsers keep
-storage per address: the lists, unsent edits **and access tokens** of the old address stay behind.
-The lists stay on the server, but only a share link opens them again: **nobody can open a list that
-has no working link**. So, in this order:
-
-- **Before step 2**, open the app online on every device and check that its edits reach the others.
-- **After step 2 and before step 3**, make a write link for every list with **Share**, on a device
-  that has the list, and keep the links somewhere safe. Step 3 cuts the old app off from the server.
-  Step 2 turns token checks on, so try another device if one cannot make the link. Check when the
-  links expire: **Share** may limit them to seven days; **Access**, if the old app has it, offers
-  "Never".
-- **After the first deploy**, open each link on every device that should have the list. If a link
-  has the form `/join/<token>`, change it to `/join#<token>` first; the new app only reads that.
+**Nothing moves over from an old `~/grab-anything` install.** Its database has a format that newer
+releases cannot use, so the app starts empty. The setup leaves that directory as it is, and the old
+app keeps running until the first deploy or a reboot stops it. Note down what you still need from
+its lists before that.
 
 1. Create a key: `ssh-keygen -t ed25519 -N '' -C grab-anything-ci -f ci-key`
 2. Copy this directory to the server and run, as root,
    `./setup-server.sh "<contents of ci-key.pub>"`. It creates the users, the service and the daily
-   backup, with token checks on. If there is an old `~/grab-anything` install, it copies that to
-   `/srv/grab-anything`, runs it from there, and leaves the original in place. If it names lists
-   that no device has a token for, open each on a device that has it, then make its link; no
-   device can open them after step 3.
+   backup, with token checks on.
 3. Point the names in `Caddyfile` at the server, install the file as `/etc/caddy/Caddyfile`, and run
    `systemctl reload caddy`; if the file has an error, that fails and Caddy keeps the old
-   configuration. If Caddy serves other sites, add these blocks to the existing file instead.
+   configuration. If Caddy serves other sites, put these blocks in the existing file instead, in
+   place of any older ones for this app.
 4. In the GitHub repository, create an environment `production`, limited to the `master`
    branch, with the secrets `DEPLOY_SSH_KEY` (contents of `ci-key`) and
    `DEPLOY_KNOWN_HOSTS` (output of `ssh-keyscan -t ed25519 <host>`, checked against the
@@ -58,7 +47,7 @@ same public key; for settings, edit `/etc/grab-anything.env`. After either, run
 
 `grab-anything-backup.timer` backs up the database every day at 03:30 server time to
 `/srv/grab-anything/data/backups/daily/<time>.db.gz`, checks its integrity, and keeps the
-last 30. `setup-server.sh` takes the first one. **They are on the same disk as the database,
+last 30. It fails while there is no database yet. **They are on the same disk as the database,
 so they cover mistakes and bad deploys, not a lost server.** Any file there named
 `2*.db.gz` is complete, so copying that directory elsewhere is enough.
 
@@ -80,6 +69,42 @@ backup stop syncing; devices can still edit those lists, and nothing tells them 
 unsent. **Access revoked since the backup works again, so revoke it again.** Items deleted since
 then come back, and so do lists, but a device that had already dropped such a list needs a share
 link to open it.
+
+## A database from before protocol version 3
+
+Releases with `PROTOCOL_VERSION` 3 or higher cannot use the database of an older release, and
+nothing converts it. **The deploy does not notice**: the backend starts, so the job succeeds, and
+then every new list and every change is refused. The log says
+`table mutations has no column named updated_at`. Start with an empty database instead. All lists
+and share links are gone then; browsers discard what they stored as soon as they load the new app.
+
+To see which format a database has, as root (`0` is the old one):
+
+```bash
+sqlite3 -readonly /srv/grab-anything/data/grocery_list.db \
+  "SELECT COUNT(*) FROM pragma_table_info('mutations') WHERE name = 'updated_at'"
+```
+
+To move an old one away, as root and while no deploy is running:
+
+```bash
+curl -s http://127.0.0.1:5000/api/versions        # look at "protocol"
+old=/srv/grab-anything/data/old-$(date -u +%Y%m%dT%H%M%S)
+systemctl stop grab-anything && mkdir -m 700 "$old" &&
+  mv /srv/grab-anything/data/grocery_list.db* "$old"/ && ls -l "$old"
+```
+
+The `*` also takes the `-wal`, `-shm` and `-journal` files, which belong to the database. Then:
+
+- **If `protocol` was 3 or higher**, run `systemctl start grab-anything`. It creates a new database.
+- **If it was lower**, do not start it: the old release would create a database in the old format
+  again, and so would a reboot. Deploy the new release; that starts the backend. If that deploy
+  fails, the old release is running again: before the next attempt, move the database away once
+  more, whatever its format.
+
+No restore or rollback crosses this change. A backup from before it restores without an error, and
+then every change is refused again. An older release cannot read the newer log, and its app does not
+work in a browser that has loaded the newer one.
 
 ## Roll back by hand
 
@@ -104,6 +129,6 @@ That discards every edit made since.
 
 If the newer release raised `DB_VERSION` (`crates/frontend/src/db_service.rs`), the older app cannot
 open the storage of a browser that already loaded the newer one, and does not work there. This also
-applies when a failed deploy restores the previous release, and to going back to the old install.
+applies when a failed deploy restores the previous release.
 
 Logs: `journalctl -u grab-anything`.

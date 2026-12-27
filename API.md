@@ -47,9 +47,10 @@ cryptographic random source with at least 128 bits; `shared::validate_new_token`
 its length and characters. List and token are stored in one transaction, so a list never exists
 without a token.
 
-Repeating the request with the same id and token returns the existing list, so a client that
-lost the response can retry. The same id with any other token gets `LIST_TAKEN`. A deleted list
-cannot be created again.
+Repeating the request with the same id and token returns the existing list, so a client that lost
+the response can retry. The same id with any other token gets `LIST_TAKEN`, except with
+`BOOTSTRAP_AUTH=off`, where it returns the existing list too, without storing the token. A deleted
+list cannot be created again.
 
 Send `is_default` as `false`, as the frontend does. The server holds at most one default list, which
 cannot be deleted, and answers a second one with 200 **without storing it**.
@@ -89,11 +90,12 @@ unparseable JSON or ids (400, 415, 422), a body over the limit (413), an unknown
 
 ## Mutations
 
-Every change is a `Mutation`. Its JSON is an object with one key, the variant's name.
-`ListDelete` holds a bare id; every other variant holds an object:
+Every change is a `Mutation`. Its JSON is an object with one key, the variant's name. `ListDelete`
+holds a bare id; every other variant holds an object. `ItemSet` and `ListSet` change one field
+(`ItemField`, `ListField`):
 
 ```json
-{"ItemUpdateTitle": {"id": "<uuid>", "list_id": "<uuid>", "title": "Oat milk", "updated_at": 1703001700000}}
+{"ItemSet": {"id": "<uuid>", "list_id": "<uuid>", "field": {"Title": "Oat milk"}, "updated_at": 1703001700000}}
 {"ListDelete": "<uuid>"}
 ```
 
@@ -111,8 +113,9 @@ Every change is a `Mutation`. Its JSON is an object with one key, the variant's 
 - **Validation** is `Mutation::validate`. Text has a maximum length and no control characters
   except tab, and in notes newline.
 - **A `device_id`** is at most `shared::MAX_DEVICE_ID_LEN` bytes, wherever it is sent.
-- **A `position` is a string**, an order key from `shared::fractional`: compared byte by byte,
-  with a new key always available between two others. Numbers are rejected.
+- **A `position` is a string**, an order key from `shared::fractional`: compared byte by byte, with
+  a new key always available between two others. Numbers are rejected. Two devices can choose the
+  same one; sort by position and then by id, so that all show the same order.
 
 ## Sync
 
@@ -138,15 +141,17 @@ response covers; send it back as `since`. A number is never reused, but there ca
 | Within the retained history | The `mutations` after `since`, oldest first |
 | Older than the retained history, or ahead of the server's | A `snapshot` with `reset` true |
 
-The frontend handles both kinds of snapshot alike: it merges by last write wins and drops items
-the snapshot lacks, except those it has unsent changes for. A read-only list is replaced whole.
-`since` is ahead of the server's numbering only after the server's database went back in time.
+The frontend handles both kinds of snapshot alike: it merges by last write wins and drops items the
+snapshot lacks, except those whose `ItemAdd` it has not sent yet. A read-only list is replaced
+whole. `since` is ahead of the server's numbering only after the server's database went back in
+time.
 
 With `BOOTSTRAP_AUTH=off` there is no token to name a list: `since` and `cursor` count over all
-lists together, and there are no snapshots. `GET /api/lists` and `GET /api/items` then return
-everything, and `POST /api/items` is refused. A WebSocket gets every change without sending `Auth`,
-and no `AuthAck`. `tokens/authorized`, `/api/tokens/info` and `/api/tokens/revoke` still need a
-valid token.
+lists together, and there is never a `snapshot`: `since` null returns the current state as `ListAdd`
+and `ItemAdd` mutations, followed by every logged change that is not an add. `GET /api/lists` and
+`GET /api/items` then return everything, and `POST /api/items` is refused. A WebSocket gets every
+change without sending `Auth`, and no `AuthAck`. `tokens/authorized`, `/api/tokens/info` and
+`/api/tokens/revoke` still need a valid token.
 
 ### Retained history
 
@@ -190,7 +195,8 @@ closed. `Ping` gets a `Pong`; the frontend does not send it.
 tell each other theirs in `/api/sync` and in `Auth` and `AuthAck`, so either can be deployed
 first:
 
-- **Newer server**: it still serves the old client. That client refreshes its service worker,
+- **Newer server**: it does not refuse the old client, but a mutation in a shape it no longer knows
+  fails to parse (422). That client refreshes its service worker,
   reloads once, and if that did not help shows a banner asking the user to reload.
 - **Newer client**: `/api/sync` answers `PROTOCOL_UNSUPPORTED` and the client keeps its changes
   queued. The WebSocket only logs the difference.

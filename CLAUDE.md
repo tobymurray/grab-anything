@@ -23,6 +23,13 @@ cd e2e && npm ci && npx playwright install
 npx playwright test             # add --project=firefox, webkit or chromium for one browser
 ```
 
+`cargo test` includes a simulation: random edits, delays, lost answers and reloads on several
+devices, against the real backend. After a change to syncing, run more of it than CI does:
+
+```bash
+SYNC_SIM_CASES=5000 SYNC_SIM_SEED=7 cargo test -p sync-core --test simulation   # a seed fixes the cases
+```
+
 A push to `master` also deploys, once CI passes.
 
 ## Where things live
@@ -35,7 +42,9 @@ A push to `master` also deploys, once CI passes.
 | `crates/backend/src/capability.rs` | Tokens: who may do what |
 | `crates/backend/src/handlers.rs` | HTTP handlers and the WebSocket |
 | `crates/backend/src/db.rs` | SQLite: schema, `apply_mutation`, snapshots, compaction |
-| `crates/frontend/src/store.rs` | `ItemStore`: all local state, the queue of unsent changes, when to sync |
+| `crates/sync-core/src/` | `SyncCore`: a device's lists, items, queue and cursors, and what each event does to them. No browser, no I/O |
+| `crates/sync-core/tests/simulation/` | Random devices against the real backend; `found.rs` holds the cases it found |
+| `crates/frontend/src/store.rs` | `ItemStore`: runs `SyncCore` in the browser, and holds what is not syncing: tokens, refused changes, undo, when to sync |
 | `crates/frontend/src/list_tokens.rs` | The tokens a device holds for a list, and which one it uses |
 | `crates/frontend/src/{db,sync,ws}_service.rs` | IndexedDB, HTTP and the WebSocket |
 | `crates/frontend/src/components/` | The UI |
@@ -44,30 +53,41 @@ A push to `master` also deploys, once CI passes.
 
 ## How an edit travels
 
-1. `ItemStore::apply_unified_mutation` applies the mutation to the in-memory state, saves it to
-   IndexedDB and queues it. Nothing waits for the network.
+`SyncCore` decides and `ItemStore` acts: an event goes in (an edit, a WebSocket message, an answer
+to a sync request), and the `Effects` that come back say what to save, send or fetch.
+`ItemStore::perform` carries them out.
+
+1. `ItemStore::apply_unified_mutation` hands the mutation to `SyncCore::edit`, which applies and
+   queues it. The changed rows and the queue go to IndexedDB in one transaction. Nothing waits for
+   the network.
 2. If the WebSocket is subscribed to the list, the mutation is also sent there at once.
 3. The server logs it under the list's next sequence number, applies it, and broadcasts it to all
    subscribers, the sender included. That echo takes it out of the queue.
-4. A periodic round sends whatever is still queued with `POST /api/sync`, one request per list,
-   each with that list's best token and its cursor. A full round, which also fetches other people's
-   changes, runs at startup, on reconnecting, on a gap in the sequence numbers, and now and then
-   while the WebSocket is down.
+4. A periodic round sends whatever is still queued with `POST /api/sync`, one request per list, each
+   with that list's best token and its cursor. A full round, which also fetches other people's
+   changes, runs at startup, on coming online, once the server has acknowledged a WebSocket, on a
+   gap in the sequence numbers, and now and then while the WebSocket is down.
 
 A new list has no token until `ItemStore::ensure_token` registers it, which happens before its
 first sync.
 
 ## Rules that must hold
 
-- **A mutation sets a value; it never depends on the current one.** `ItemSetComplete { completed }`,
+- **A mutation sets a value; it never depends on the current one.** `ItemField::Completed(true)`,
   not a toggle. It may be applied any number of times.
-- **One conflict rule in every place**: strictly newer wins, ties keep what is there. It is written
-  twice, in `Mutation::apply_to_*` with the `merge_*` functions, and in the SQL of
-  `Database::apply_mutation`. Change both, or devices drift apart.
+- **One conflict rule in every place**: strictly newer wins, ties keep what is there. The
+  client's side is `Item::set` for items, and `Mutation::apply_to_lists` with `merge_lists_lww` for
+  lists; the server's is the SQL of `Database::apply_mutation`. Change both sides, or devices drift
+  apart.
 - **Deleting an item is final.** The server skips every later change to it (`deleted_items`), and
-  clients ignore late messages that still carry it (`DeletedItems` in `store.rs`).
+  clients ignore late messages that still carry it (`SyncCore::deleted`).
 - **Stamp edits with `ItemStore::stamp`**, never the bare clock. Otherwise a device with a slow
   clock loses against values it has already seen.
+- **Sync rules belong in `SyncCore`**, where the simulation tests them. `ItemStore` must not change
+  lists, items, queue or cursors any other way.
+- **A cursor is stored only after the rows it covers.** Otherwise a reload in between skips those
+  changes for good. That is why `db_service.rs` updates `localStorage` only once it has seen the
+  transaction committed.
 - **All local changes go through `apply_unified_mutation`**, so that they are validated, saved and
   queued, and refused on read-only lists.
 - **Every handler checks the token and its list**, over HTTP and WebSocket. The list id in a
@@ -76,31 +96,38 @@ first sync.
 - **Bump `PROTOCOL_VERSION` on any change to the messages.** The app is served from a cache, so
   this is how an open tab learns that it is outdated.
 - **Existing SQLite data must survive an upgrade.** Put changes in `Database::migrate`, which runs
-  at every start and must be safe to repeat.
+  at every start and must be safe to repeat. The one exception is
+  [a database from before protocol version 3](./deployment/README.md#a-database-from-before-protocol-version-3).
 - **A `Mutation` is also a storage format**: devices keep unsent ones and the server's log keeps
   old ones. After a change to its shape, stored ones must still be readable.
 - **Every action works by touch, keyboard and screen reader.** Dragging has reorder mode as its
   alternative; both use `calculate_reorder_position`.
 
-### Adding a `Mutation` variant
+### Adding a field or a `Mutation` variant
 
-The compiler does not find every place. Check by hand the `_ =>` arms of `apply_to_lists`,
-`apply_to_items` and `equals_for_dedup`, `changes_a_list` in `Database::apply_mutation_tx`, the list
-of type names in the SQL of `Database::compact`, and `PROTOCOL_VERSION`.
+The compiler finds most places, but not these:
+
+- **A field**: its column in `Database::migrate`, for an item with a `<column>_updated_at` next to
+  it; a default in `StoredItem`; and a name of its own in `mutation_type`, or `equals_for_dedup`
+  drops one of two different edits.
+- **A variant**: the `_ =>` arms of `apply_to_lists` and `apply_to_items`, and `changes_a_list` in
+  `Database::apply_mutation_tx`. If it carries an `updated_at`, `Mutation::updated_at` must return
+  it, because compaction goes by that.
+- `PROTOCOL_VERSION`, for both.
 
 ## Things that surprise
 
 **Browser storage**
 
 - Tabs share IndexedDB and `localStorage`, but each knows only its own edits. Write one record or
-  a change (`change_pending`, `TokenChange`), never a whole collection from memory.
+  a change (`Save`, `QueueChange`, `TokenChange`), never a whole collection from memory.
 - **Raising `DB_VERSION` deletes everything the browser stored: lists, items, unsent edits, tokens
   and `localStorage`.** Without its tokens the device cannot open its lists again. Adding a field
   does not need it: give the field a default in `StoredItem`.
 - The queue is also written to `localStorage`, because a reload can overtake an IndexedDB write. A
   new list's token is kept there too until it is seen in IndexedDB.
-- Nothing syncs until IndexedDB has been read (`storage_ready`). A list whose token is not loaded
-  yet would be registered again.
+- Nothing syncs until IndexedDB has been read (`SyncCore::is_restored`). A list whose token is not
+  loaded yet would be registered again.
 
 **Tokens on a device**
 
