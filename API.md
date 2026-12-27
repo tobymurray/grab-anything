@@ -110,6 +110,7 @@ Every change is a `Mutation`. Its JSON is an object with one key, the variant's 
   `Mutation::sort_by_dependency`.
 - **Validation** is `Mutation::validate`. Text has a maximum length and no control characters
   except tab, and in notes newline.
+- **A `device_id`** is at most `shared::MAX_DEVICE_ID_LEN` bytes, wherever it is sent.
 - **A `position` is a string**, an order key from `shared::fractional`: compared byte by byte,
   with a new key always available between two others. Numbers are rejected.
 

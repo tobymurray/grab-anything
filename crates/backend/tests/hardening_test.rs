@@ -271,6 +271,40 @@ async fn sync_rejects_over_long_title() {
 // ─── auth bypass ────────────────────────────────────────────────────────────
 
 #[tokio::test]
+async fn an_over_long_device_id_is_refused_and_not_stored() {
+    let (app, state) = build_app(true, unauth_limit(0, false)).await;
+    let list_id = Uuid::new_v4();
+    let post = async |uri: &str, token: &str, mut body: serde_json::Value, len: usize| {
+        body["device_id"] = "x".repeat(len).into();
+        let req = bearer(json_req("POST", uri, body), token);
+        app.clone().oneshot(req).await.unwrap().status()
+    };
+    let max = shared::MAX_DEVICE_ID_LEN;
+
+    let list = list_body(list_id);
+    let token = list["token"].as_str().unwrap().to_string();
+    assert_eq!(
+        post("/api/lists", &token, list.clone(), max + 1).await,
+        StatusCode::BAD_REQUEST
+    );
+    assert!(state.db.get_list(list_id).await.unwrap().is_none());
+    assert_eq!(post("/api/lists", &token, list, max).await, StatusCode::OK);
+
+    let sync = sync_body(vec![item_add(list_id, "Milk")]);
+    assert_eq!(
+        post("/api/sync", &token, sync.clone(), max + 1).await,
+        StatusCode::BAD_REQUEST
+    );
+    assert!(state.db.get_items_for_list(list_id).await.unwrap().is_empty());
+    assert_eq!(post("/api/sync", &token, sync, max).await, StatusCode::OK);
+
+    let uri = format!("/api/lists/{list_id}/tokens/authorized");
+    let link = serde_json::json!({ "permission": "read" });
+    assert_eq!(post(&uri, &token, link.clone(), max + 1).await, StatusCode::BAD_REQUEST);
+    assert_eq!(post(&uri, &token, link, max).await, StatusCode::OK);
+}
+
+#[tokio::test]
 async fn bypass_mode_sync_and_reads_work_without_tokens() {
     let (app, state) = build_app(false, RateLimits::disabled()).await;
     let list_a = Uuid::new_v4();

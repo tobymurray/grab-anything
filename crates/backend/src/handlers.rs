@@ -130,6 +130,7 @@ pub async fn create_list(
     shared::validate_text("list name", &req.name).map_err(ApiError::BadRequest)?;
     shared::validate_position("list position", &req.position).map_err(ApiError::BadRequest)?;
     shared::validate_new_token(&req.token).map_err(ApiError::BadRequest)?;
+    validate_device_id(req.device_id.as_deref())?;
 
     let now = chrono::Utc::now().timestamp_millis();
     let list = DbList {
@@ -335,6 +336,7 @@ pub async fn sync_mutations(
         req.since
     );
 
+    validate_device_id(req.device_id.as_deref())?;
     let device_id = req.device_id.as_deref().unwrap_or("unknown");
     // The client may still hold these items with a cursor already past their logged deletion.
     let mut already_deleted = Vec::new();
@@ -688,7 +690,10 @@ async fn handle_websocket(socket: WebSocket, state: AppState) {
 
                                 let list_id = mutation.list_id();
 
-                                if let Err(msg) = mutation.validate() {
+                                if let Err(msg) = mutation
+                                    .validate()
+                                    .and_then(|()| shared::validate_device_id(&device_id))
+                                {
                                     warn!(
                                         mutation_type = mutation.mutation_type(),
                                         error = %msg,
@@ -790,6 +795,7 @@ pub async fn create_list_token_authenticated(
         .parse::<shared::Permission>()
         .map_err(|_| ApiError::BadRequest("Invalid permission".to_string()))?;
     validate_expiry(req.expires_at)?;
+    validate_device_id(req.device_id.as_deref())?;
 
     tracing::info!(
         list_id = %list_id,
@@ -813,6 +819,10 @@ pub async fn create_list_token_authenticated(
         created_at: shared::current_timestamp_ms(),
         expires_at: req.expires_at,
     }))
+}
+
+fn validate_device_id(device_id: Option<&str>) -> Result<(), ApiError> {
+    shared::validate_device_id(device_id.unwrap_or_default()).map_err(ApiError::BadRequest)
 }
 
 /// A token expiry must be absent or in the future.

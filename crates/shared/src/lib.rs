@@ -762,6 +762,17 @@ pub fn validate_new_token(token: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// In bytes. The app's own are UUIDs.
+pub const MAX_DEVICE_ID_LEN: usize = 64;
+
+/// The server stores the id with every change, so its size counts once per change, not per request.
+pub fn validate_device_id(device_id: &str) -> Result<(), String> {
+    if device_id.len() > MAX_DEVICE_ID_LEN {
+        return Err(format!("device_id is longer than {MAX_DEVICE_ID_LEN} bytes"));
+    }
+    Ok(())
+}
+
 /// Turn typed or pasted text into notes that pass [`validate_notes`]: CRLF and lone CR become
 /// newlines, other control characters are dropped, and the result is cut to [`MAX_NOTES_LEN`].
 pub fn sanitize_notes(input: &str) -> String {

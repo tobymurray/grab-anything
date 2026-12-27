@@ -252,6 +252,24 @@ async fn a_read_token_cannot_write_over_the_websocket() {
 }
 
 #[tokio::test]
+async fn a_change_with_an_over_long_device_id_is_ignored() {
+    let f = fixture().await;
+    let (mut socket, _) = connect(&f.app, vec![f.write.clone()]).await;
+    for (len, expected) in [
+        (shared::MAX_DEVICE_ID_LEN + 1, "Milk"),
+        (shared::MAX_DEVICE_ID_LEN, "Oat milk"),
+    ] {
+        let message = WsMessage::Mutate {
+            mutation: rename(&f.item, f.list_id, "Oat milk"),
+            device_id: "x".repeat(len),
+        };
+        send_frame(&mut socket, &message).await;
+        tokio::time::sleep(SETTLE).await;
+        assert_eq!(titles(&f.state, f.list_id).await, [expected]);
+    }
+}
+
+#[tokio::test]
 async fn a_socket_holding_read_and_write_tokens_for_a_list_can_write() {
     let f = fixture().await;
     for tokens in [[&f.read, &f.write], [&f.write, &f.read]] {
