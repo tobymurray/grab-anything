@@ -35,8 +35,9 @@ endpoint lists all lists. [SECURITY.md](./SECURITY.md) describes the model and i
 | `DELETE /api/lists/{list_id}/tokens/{token_id}` | write | Revokes a token, even the one presented |
 | `DELETE /api/tokens/revoke` | write | Revokes the token presented |
 
-The frontend uses `POST /api/lists`, `/api/sync`, `/api/ws` and the token endpoints. The item
-endpoints and the two other `GET`s are for scripts and tests. Changes made through them are
+The frontend uses `POST /api/lists`, `/api/sync`, `/api/ws` and the token endpoints except
+`/api/tokens/revoke`. The item endpoints and `GET /api/lists` are for scripts and tests; a deploy
+waits for its commit in `/api/versions`. Changes made through them are
 logged and broadcast like any other, with `device_id` `"api"`.
 
 ### Creating a list
@@ -50,11 +51,14 @@ Repeating the request with the same id and token returns the existing list, so a
 lost the response can retry. The same id with any other token gets `LIST_TAKEN`. A deleted list
 cannot be created again.
 
+Send `is_default` as `false`, as the frontend does. The server holds at most one default list, which
+cannot be deleted, and answers a second one with 200 **without storing it**.
+
 ### Managing tokens
 
 `tokens/authorized` returns the raw token once; the server keeps only a hash. `expires_at` is
 optional and must be in the future. Listing tokens returns metadata only, with `is_current` on
-the token that made the request. Revoking a token twice succeeds both times. A token id that
+the token that made the request. Revoking a token by its id succeeds even if it already was revoked. A token id that
 belongs to another list is `NOT_FOUND`.
 
 ## Errors
@@ -70,10 +74,10 @@ The handlers answer an error with `{"errcode": "...", "error": "..."}`. Branch o
 | `LIST_DELETED` | 410 | The list is gone for everyone: drop the local copy |
 | `INSUFFICIENT_PERMISSION` | 403 | A read token on a write, or a token of another list on the token endpoints |
 | `FORBIDDEN` | 403 | The item or mutation belongs to another list than the token |
-| `BAD_REQUEST` | 400 | Failed validation, or the change could not be applied |
+| `BAD_REQUEST` | 400 | Failed validation, or the change could not be applied; on `/api/sync` that includes a database error |
 | `PROTOCOL_UNSUPPORTED` | 400 | The client is newer than the server: keep the changes and retry later |
 | `LIST_TAKEN` | 409 | The list id is in use with a different token |
-| `NOT_FOUND` | 404 | No such item, list or token |
+| `NOT_FOUND` | 404 | No such item, list or token. Also the answer to a `ListDelete` sent with `since` null: it was applied, but there is nothing left to take a snapshot of |
 | `DATABASE_ERROR`, `INTERNAL_ERROR` | 500 | Retry |
 
 A deleted list keeps its tokens so that a device that was away can tell "deleted" from "access
@@ -139,7 +143,9 @@ the snapshot lacks, except those it has unsent changes for. A read-only list is 
 
 With `BOOTSTRAP_AUTH=off` there is no token to name a list: `since` and `cursor` count over all
 lists together, and there are no snapshots. `GET /api/lists` and `GET /api/items` then return
-everything, and `POST /api/items` is refused.
+everything, and `POST /api/items` is refused. A WebSocket gets every change without sending `Auth`,
+and no `AuthAck`. `tokens/authorized`, `/api/tokens/info` and
+`/api/tokens/revoke` still need a valid token.
 
 ### Retained history
 

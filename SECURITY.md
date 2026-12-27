@@ -43,7 +43,7 @@ This means no sign-up and no identity data on the server. The price:
   so knowing a list's id is never enough to claim it.
 - **Limits.** Requests and open sockets are capped per client address, bodies and WebSocket
   messages by size, and silent sockets are closed (`rate_limit.rs`, `router.rs`, `state.rs`; the
-  settings are in [.env.example](./.env.example)). `Mutation::validate` bounds text.
+  settings are in [.env.example](./.env.example)). `Mutation::validate` bounds names, titles and notes.
 - **The app** hides editing on lists it may only read, and on those whose tokens were all refused
   as revoked or expired. That is convenience; the server enforces it.
 - **Other websites** cannot act for a user: there is no cookie to abuse, and `CORS_ORIGINS` limits
@@ -68,15 +68,16 @@ none. The token a device creates with a list never expires. Expiry and revocatio
 the server; they do not remove the copy a device already has.
 
 **A device keeps every link it accepts** and falls back to another when one stops working. To
-remove someone, revoke every token they were given.
+remove someone, revoke every token they were given and, if one gave write access, every token they
+may have made with it.
 
 ## Known weaknesses
 
 - **Anyone can create lists.** `POST /api/lists` needs no token. It is limited per client address,
   so an attacker with many addresses can still fill the disk. Put a limiter in front of a public
   server.
-- **A write token can store any amount of data.** Each text and request has a maximum size, but
-  nothing caps the items in a list, and messages on an open WebSocket are not rate limited.
+- **A write token can store any amount of data.** Each request has a maximum size, but
+  nothing caps what is stored in total, and messages on an open WebSocket are not rate limited.
   Deleting does not free everything: the server remembers each deleted id, even one that never
   existed, until the list is deleted.
 - **IPv6 clients can avoid the per-address limits** by changing address.
@@ -102,8 +103,8 @@ accounts and end-to-end encryption, either of which would be a different design.
 5. Keep the backend's logs private. They contain list, item and device ids, and client addresses
    when a limit is hit. At debug level they also contain list contents.
 6. Treat a share link like a password. If one leaks, revoke it in the list's **Access** panel;
-   other people's access is not affected. If it was a write link, first check there for links its
-   holder may have made.
+   other people's access is not affected. If it was a write link, then check there for links its
+   holder made before that, and revoke those too.
 
 ## Reporting a problem
 
