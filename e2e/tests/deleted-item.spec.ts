@@ -209,3 +209,66 @@ test.describe("A deleted item stays deleted", () => {
     await expect(page.locator(".summary-text")).toHaveText(["Kept", "Later"]);
   });
 });
+
+test("a tab does not rewrite the queue all tabs share for a change that is not its own", async ({ page }) => {
+  const listId = uuidv4();
+  const token = await apiCreateListWithToken(listId, "Shared");
+  await page.goto("/");
+  await waitForApp(page);
+  await seedListWithToken(page, listId, "Shared", token);
+  await page.goto(`/list/${listId}`);
+  await page.waitForSelector('.todoapp[data-ws-state="authenticated"]', { timeout: 15_000 });
+
+  // Writing back what it read could undo what another tab wrote in between.
+  await page.evaluate(() => {
+    const setItem = Storage.prototype.setItem;
+    Storage.prototype.setItem = function (key: string, value: string) {
+      const written = document.documentElement.dataset;
+      written.keys = `${written.keys ?? ""} ${key}`;
+      setItem.call(this, key, value);
+    };
+  });
+  const item = { id: uuidv4(), list_id: listId, title: "Theirs", completed: false, position: "a0", updated_at: 1 };
+  const res = await fetch(backendUrl("sync"), {
+    method: "POST",
+    headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+    body: JSON.stringify({ mutations: [{ ItemAdd: item }], since: null, device_id: "peer", protocol: 0 }),
+  });
+  expect(res.ok).toBe(true);
+  await expect(row(page, "Theirs")).toBeVisible();
+
+  // The cursor is stored at the end of the same save.
+  const written = () => page.evaluate(() => document.documentElement.dataset.keys ?? "");
+  await expect.poll(written).toContain("sync_cursors");
+  expect(await written()).not.toContain(QUEUE);
+});
+
+test("an edit does not write back what the storage all tabs share already holds", async ({ page }) => {
+  const listId = uuidv4();
+  const token = await apiCreateListWithToken(listId, "Shared");
+  await page.goto("/");
+  await waitForApp(page);
+  await seedListWithToken(page, listId, "Shared", token);
+  await page.goto(`/list/${listId}`);
+  await page.waitForSelector('.todoapp[data-ws-state="authenticated"]', { timeout: 15_000 });
+  await addItem(page, "First");
+  await expect.poll(() => queue(page)).toBe("[]");
+  await page.waitForTimeout(500);
+
+  await page.evaluate(() => {
+    const setItem = Storage.prototype.setItem;
+    Storage.prototype.setItem = function (key: string, value: string) {
+      const written = document.documentElement.dataset;
+      if (this.getItem(key) === value) written.unchanged = `${written.unchanged ?? ""} ${key}`;
+      else written.keys = `${written.keys ?? ""} ${key}`;
+      setItem.call(this, key, value);
+    };
+  });
+  await addItem(page, "Second");
+  const written = (what: string) => page.evaluate((what) => document.documentElement.dataset[what] ?? "", what);
+  await expect.poll(() => written("keys")).toContain("sync_cursors");
+  await expect.poll(() => queue(page)).toBe("[]");
+  await page.waitForTimeout(500);
+  expect(await written("keys")).toContain(QUEUE);
+  expect(await written("unchanged")).toBe("");
+});

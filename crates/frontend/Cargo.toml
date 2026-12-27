@@ -5,6 +5,7 @@ edition = "2024"
 
 [dependencies]
 shared = { path = "../shared" }
+sync-core = { path = "../sync-core" }
 
 console_error_panic_hook = "0.1"
 futures = { version ="0.3", default-features = false, features = ["async-await"] }

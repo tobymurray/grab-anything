@@ -4,6 +4,7 @@ members = [
     "crates/backend",
     "crates/frontend",
     "crates/shared",
+    "crates/sync-core",
 ]
 
 [profile.release]

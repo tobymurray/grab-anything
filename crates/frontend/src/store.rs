@@ -1,7 +1,7 @@
 use crate::log_debug;
 use crate::{
     config::AppConfig,
-    db_service::{DbService, change_pending},
+    db_service::DbService,
     device_id,
     list_tokens::{HeldToken, ListTokens, TokenChange},
     sync_service::{SyncError, SyncService},
@@ -9,24 +9,22 @@ use crate::{
 };
 use leptos::prelude::*;
 use shared::{Item, ItemField, List, ListField, Mutation, Permission};
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
+use sync_core::{Access, CursorChange, Cursors, Effects, QueueChange, Refusal, Scope, Stored, SyncCore, lower_cursors};
 use uuid::Uuid;
 use wasm_bindgen::JsCast;
 
-/// Centralized store for item management
-/// All mutations go through here - single source of truth
+/// What the UI reads and calls: feeds events to [`SyncCore`], mirrors its state into signals and
+/// carries out the [`Effects`].
 #[derive(Clone, Copy)]
 pub struct ItemStore {
+    core: StoredValue<SyncCore>,
+    /// Copies of the core's state; only [`Self::perform`] writes them.
     pub items: RwSignal<Vec<Item>>,
     pub lists: RwSignal<Vec<List>>,
     db: StoredValue<DbService>,
     sync: SyncService,
     ws: WebSocketService,
-    /// Pending mutations to sync (unified: lists + items)
-    /// Sorted by dependency before syncing (lists first, then items)
-    pending_mutations: RwSignal<Vec<Mutation>>,
-    /// The part of the stored queue that this tab knows about.
-    stored_pending: StoredValue<Vec<Mutation>>,
     /// Mutations that failed permanently (non-retriable errors)
     /// These need user intervention or special handling
     failed_mutations: RwSignal<Vec<(Mutation, SyncError)>>,
@@ -38,54 +36,15 @@ pub struct ItemStore {
     /// No entry means the list was made here and is not registered yet, so it may be edited; an entry
     /// without a usable token means it may be neither edited nor synced.
     tokens: RwSignal<HashMap<Uuid, ListTokens>>,
-    /// Per-list sync cursor (the server's `list_seq`); `None` means the list still needs a snapshot.
-    cursors: StoredValue<HashMap<Uuid, i64>>,
-    /// Bumped when a WebSocket mutation arrives out of sequence, so the HTTP sync catches up.
-    gap_detected: RwSignal<u64>,
-    sync_in_flight: StoredValue<bool>,
     /// First tokens generated for this device's lists, until they are safely in IndexedDB.
     claims: StoredValue<HashMap<Uuid, String>>,
-    /// Highest `updated_at` this device has stamped, so stamps never go backwards.
-    last_stamp: StoredValue<i64>,
     /// The server's protocol version when it is newer than this build's; drives the update banner.
     newer_server_protocol: RwSignal<Option<u32>>,
-    /// Set when a full round was wanted but could not run, or a list failed with a
-    /// retriable error; the next periodic tick then syncs every known list.
-    full_round_owed: StoredValue<bool>,
-    storage_ready: StoredValue<bool>,
     shown_items: Memo<Vec<Item>>,
     /// A deletion the user can still undo. The item stays in `items`, hidden from
     /// `shown_items`, and no `ItemDelete` exists yet.
     deferred_delete: RwSignal<Option<DeferredDelete>>,
     deferred_delete_serial: StoredValue<u64>,
-    deleted_items: StoredValue<DeletedItems>,
-    snapshot_cursors: StoredValue<HashMap<Uuid, i64>>,
-}
-
-/// Items the server has said are deleted, since a message it sent before a deletion can arrive after it and
-/// still carry the item. Our own unsent deletions are not included: the server may refuse them.
-#[derive(Default)]
-struct DeletedItems(HashSet<(Uuid, Uuid)>);
-
-impl DeletedItems {
-    fn apply_from_server(&mut self, mutation: &Mutation, items: &mut Vec<Item>) {
-        match mutation {
-            Mutation::ItemDelete { id, list_id } => {
-                self.0.insert((*list_id, *id));
-            }
-            Mutation::ItemAdd(item) if self.contains(item) => return,
-            _ => {}
-        }
-        mutation.apply_to_items(items);
-    }
-
-    fn contains(&self, item: &Item) -> bool {
-        self.0.contains(&(item.list_id, item.id))
-    }
-
-    fn forget_list(&mut self, list_id: Uuid) {
-        self.0.retain(|(list, _)| *list != list_id);
-    }
 }
 
 /// See [`ItemStore::delete_item_with_undo`].
@@ -106,8 +65,6 @@ impl ItemStore {
     pub fn new(db: DbService, sync: SyncService, config: AppConfig) -> Self {
         let items = RwSignal::new(Vec::new());
         let lists = RwSignal::new(Vec::new());
-        let pending_mutations = RwSignal::new(Vec::new());
-        let stored_pending = StoredValue::new(Vec::new());
         let failed_mutations = RwSignal::new(Vec::new());
         let db_stored = StoredValue::new(db);
 
@@ -123,103 +80,27 @@ impl ItemStore {
         log_debug!("📱 Device ID: {}", device_id_str);
         let device_id = StoredValue::new(device_id_str);
 
-        // Initialize sequence number
-        let cursors = StoredValue::new(cursors_read());
-        let gap_detected = RwSignal::new(0u64);
-        let deleted_items = StoredValue::new(DeletedItems::default());
-        let snapshot_cursors = StoredValue::new(HashMap::<Uuid, i64>::new());
-
+        let core = StoredValue::new(SyncCore::default());
         let tokens = RwSignal::new(HashMap::<Uuid, ListTokens>::new());
-        let storage_ready = StoredValue::new(false);
 
         // Create WebSocket service to handle real-time sync with unified mutations
+        let this = StoredValue::new(None::<Self>);
         let ws = WebSocketService::new(
-            {
-                let db = db_stored;
-                move |mutation: Mutation, seq: i64| {
-                    let list_id = mutation.list_id();
-                    let cursor = cursors.with_value(|c| c.get(&list_id).copied());
-                    match cursor {
-                        Some(current) if seq <= current => {
-                            log_debug!(
-                                "⏭️  WebSocket mutation seq {} already covered by cursor {}",
-                                seq,
-                                current
-                            );
-                        }
-                        Some(current) if seq == current + 1 => {
-                            cursors.update_value(|c| {
-                                c.insert(list_id, seq);
-                            });
-                            cursors_write(&cursors.get_value());
-                        }
-                        Some(current) => {
-                            log_debug!(
-                                "⚠️  WebSocket gap for list {}: cursor {}, got seq {}",
-                                list_id,
-                                current,
-                                seq
-                            );
-                            gap_detected.update(|n| *n += 1);
-                        }
-                        None => {}
+            move |mutation: Mutation, seq: i64| {
+                if let Some(store) = this.get_value() {
+                    if store.ws.is_subscribed(mutation.list_id()) {
+                        store.feed(|core| core.announced(&mutation, seq));
+                    } else {
+                        // A server that does not check tokens subscribes nobody, and its sync answers count
+                        // the changes of every list together, so `seq` says nothing about the cursor.
+                        store.feed(|core| core.announced(&mutation, 0));
+                        store.run_sync("ws-unnumbered", Scope::AllKnownLists);
                     }
-
-                    pending_mutations.update(|pending| {
-                        let original_len = pending.len();
-                        confirm_pending(pending, &mutation);
-                        let removed = original_len - pending.len();
-                        if removed > 0 {
-                            log_debug!(
-                                "✅ Removed {} mutation(s) from pending queue (confirmed by server)",
-                                removed
-                            );
-                            db.with_value(|db| persist_pending(pending, stored_pending, db));
-                        }
-                    });
-
-                    // A snapshot leaves out items deleted before it, so an add from before it could bring one back.
-                    if snapshot_cursors.with_value(|c| c.get(&list_id).is_some_and(|cursor| seq <= *cursor)) {
-                        return;
-                    }
-
-                    lists.update(|lists| {
-                        mutation.apply_to_lists(lists);
-                    });
-                    items.update(|items| {
-                        deleted_items.update_value(|deleted| deleted.apply_from_server(&mutation, items));
-                    });
-
-                    // Persist to IndexedDB based on mutation type
-                    db.with_value(|db| match &mutation {
-                        Mutation::ListAdd(List { id, .. }) | Mutation::ListSet { id, .. } => {
-                            if let Some(list) =
-                                lists.with_untracked(|lists| lists.iter().find(|l| l.id == *id).cloned())
-                            {
-                                db.update_list(list);
-                            }
-                        }
-                        Mutation::ListDelete(id) => {
-                            db.delete_list(*id);
-                        }
-                        Mutation::ItemAdd(Item { id, .. }) | Mutation::ItemSet { id, .. } => {
-                            if let Some(item) =
-                                items.with_untracked(|items| items.iter().find(|i| i.id == *id).cloned())
-                            {
-                                db.update(item);
-                            }
-                        }
-                        Mutation::ItemDelete { id, .. } => {
-                            if !items.with_untracked(|items| items.iter().any(|i| i.id == *id)) {
-                                db.delete(*id);
-                            }
-                        }
-                    });
                 }
             },
             // Before the stored items are loaded, loading them would undo what the socket brings.
             move || {
-                if !storage_ready.get_value() {
+                if !core.with_value(SyncCore::is_restored) {
                     return Vec::new();
                 }
                 tokens.with_untracked(|t| {
@@ -241,33 +122,26 @@ impl ItemStore {
         let current_list_id = RwSignal::new(Self::get_cached_default_list_id());
 
         let store = Self {
+            core,
             items,
             lists,
             db: db_stored,
             sync,
             ws,
-            pending_mutations,
-            stored_pending,
             failed_mutations,
             config,
             network_online,
             current_list_id,
             device_id,
             tokens,
-            cursors,
-            gap_detected,
-            sync_in_flight: StoredValue::new(false),
             claims: StoredValue::new(HashMap::new()),
-            last_stamp: StoredValue::new(0),
             newer_server_protocol: RwSignal::new(None),
-            full_round_owed: StoredValue::new(false),
-            storage_ready,
             shown_items,
             deferred_delete,
             deferred_delete_serial: StoredValue::new(0),
-            deleted_items,
-            snapshot_cursors,
         };
+
+        this.set_value(Some(store));
 
         store.restore_local_state();
 
@@ -287,22 +161,37 @@ impl ItemStore {
         store
     }
 
-    /// Apply a unified mutation - LOCAL-FIRST implementation
-    /// 1. Apply to local state immediately (UI updates instantly)
-    /// 2. Persist to IndexedDB (survives browser reload)
-    /// 3. Send to server via WebSocket (optional - works offline)
-    ///
-    /// This method maintains local-first guarantees:
-    /// - UI never blocks on network
-    /// - Everything works offline
-    /// - IndexedDB is source of truth
-    pub fn apply_unified_mutation(&self, mutation: Mutation) {
-        log_debug!("🔧 Applying unified mutation: {:?}", mutation.mutation_type());
-
-        if let Err(_msg) = mutation.validate() {
-            log_debug!("⛔ Rejected invalid mutation: {}", _msg);
-            return;
+    /// Hand an event to the core and carry out what it asks for.
+    fn feed(&self, event: impl FnOnce(&mut SyncCore) -> Effects) {
+        if let Some(effects) = self.core.try_update_value(event) {
+            self.perform(effects);
         }
+    }
+
+    fn perform(&self, effects: Effects) {
+        if effects.lists_changed {
+            self.lists.set(self.core.with_value(|c| c.lists().to_vec()));
+        }
+        if effects.items_changed {
+            self.items.set(self.core.with_value(|c| c.items().to_vec()));
+        }
+        // Only adds: a change leaves the stored queue together with its outcome being stored.
+        journal_update(|stored| effects.queue.add_to(stored));
+        if !effects.save.is_empty() || !effects.queue.is_empty() {
+            self.db.with_value(|db| db.save(effects.save, effects.queue));
+        }
+        if let Some(list_id) = effects.forgotten {
+            self.drop_access(list_id);
+        }
+        if let Some(mutation) = effects.send {
+            self.send_over_ws_if_subscribed(mutation);
+        }
+        if effects.catch_up {
+            self.run_sync("ws-gap", Scope::AllKnownLists);
+        }
+    }
+
+    pub fn apply_unified_mutation(&self, mutation: Mutation) {
         if self.holds_read_only(mutation.list_id()) {
             log_debug!("⛔ Rejected {} on a read-only list", mutation.mutation_type());
             // The list can become read-only while something typed is not saved yet.
@@ -310,11 +199,7 @@ impl ItemStore {
                 .update(|failed| failed.push((mutation, SyncError::ReadOnly)));
             return;
         }
-
-        self.apply_locally(&mutation);
-        self.persist_entity(&mutation);
-        self.enqueue_pending(&mutation);
-        self.send_over_ws_if_subscribed(mutation);
+        self.feed(|core| core.edit(mutation));
     }
 
     /// Whether this device may only read the list. Tracks, so the UI follows an upgrade.
@@ -332,31 +217,9 @@ impl ItemStore {
         untrack(|| self.is_read_only(list_id))
     }
 
-    fn apply_locally(&self, mutation: &Mutation) {
-        self.lists.update(|lists| mutation.apply_to_lists(lists));
-        self.items.update(|items| mutation.apply_to_items(items));
-    }
-
-    fn persist_pending(&self, pending: &[Mutation]) {
-        self.db
-            .with_value(|db| persist_pending(pending, self.stored_pending, db));
-    }
-
-    fn enqueue_pending(&self, mutation: &Mutation) {
-        self.pending_mutations.update(|pending| {
-            pending.retain(|m: &Mutation| !m.equals_for_dedup(mutation));
-            pending.push(mutation.clone());
-            log_debug!("📝 Queued mutation (pending: {})", pending.len());
-            self.persist_pending(pending);
-        });
-    }
-
     fn send_over_ws_if_subscribed(&self, mutation: Mutation) {
         if !self.ws.is_subscribed(mutation.list_id()) {
-            log_debug!(
-                "⚠️  WebSocket not authenticated for this list - mutation queued for HTTP sync (pending: {})",
-                self.pending_mutations.with_untracked(|p| p.len())
-            );
+            log_debug!("⚠️  WebSocket not authenticated for this list - mutation waits for HTTP sync");
             return;
         }
         self.device_id.with_value(|device_id| {
@@ -383,60 +246,39 @@ impl ItemStore {
         let store = *self;
         let db = self.db.with_value(|db| db.clone());
         let db_for_items = db.clone();
-        db.load_lists(move |mut loaded_lists| {
-            log_debug!("📦 Loaded {} lists from IndexedDB", loaded_lists.len());
-            loaded_lists.sort_by(|a, b| a.position.cmp(&b.position));
-            // The cursor of a list that is no longer stored would hide the list's items.
-            store
-                .cursors
-                .update_value(|c| c.retain(|id, _| loaded_lists.iter().any(|l| l.id == *id)));
-            cursors_write(&store.cursors.get_value());
-            if !loaded_lists.is_empty() {
-                let cached_default = Self::get_cached_default_list_id();
-                if cached_default != Uuid::nil() && loaded_lists.iter().any(|l| l.id == cached_default) {
-                    store.current_list_id.set(cached_default);
-                } else if let Some(first_list) = loaded_lists.first() {
-                    store.current_list_id.set(first_list.id);
-                }
-                store.lists.set(loaded_lists);
-            }
-
-            let db_for_pending = db_for_items.clone();
-            db_for_items.load_all(move |mut loaded| {
-                log_debug!("📦 Loaded {} items from IndexedDB", loaded.len());
-                loaded.sort_by(|a, b| a.position.cmp(&b.position));
-                if !loaded.is_empty() {
-                    store.items.set(loaded);
-                }
-
-                db_for_pending.load_pending_mutations(move |mut mutations| {
-                    for m in read_pending_journal() {
-                        if !mutations.contains(&m) {
-                            mutations.push(m);
+        let cursors_before = cursors_read();
+        db.load_lists(move |lists| {
+            let db_for_queue = db_for_items.clone();
+            db_for_items.load_all(move |items| {
+                db_for_queue.load_pending_mutations(move |mut queue| {
+                    for m in journal_read() {
+                        if !queue.contains(&m) {
+                            queue.push(m);
                         }
                     }
-                    Mutation::sort_by_dependency(&mut mutations);
-                    if !mutations.is_empty() {
-                        log_debug!(
-                            "📦 Restored {} pending mutations from previous session",
-                            mutations.len()
-                        );
-                        for m in &mutations {
-                            store.apply_locally(m);
-                            store.persist_entity(m);
-                        }
-                        store.stored_pending.set_value(mutations.clone());
-                        store.pending_mutations.set(mutations);
-                    } else {
-                        log_debug!("ℹ️  No pending mutations to restore");
-                    }
+                    log_debug!(
+                        "📦 Loaded {} lists, {} items, {} queued changes",
+                        lists.len(),
+                        items.len(),
+                        queue.len()
+                    );
+                    let with_access = store.tokens.with_untracked(|t| t.keys().copied().collect());
+                    store.feed(|core| {
+                        core.restore(Stored {
+                            lists,
+                            items,
+                            queue,
+                            cursors: lower_cursors(&cursors_before, &cursors_read()),
+                            with_access,
+                        })
+                    });
+                    store.pick_current_list();
                     // The last session ended inside an undo window without the page being hidden first.
                     if let Some(id) = deferred_delete_read() {
                         store.delete_item(id);
                         deferred_delete_write(None);
                     }
 
-                    store.storage_ready.set_value(true);
                     if store.tokens.with_untracked(|t| t.values().any(|t| t.best().is_some())) {
                         store.ws.request_reconnect();
                     }
@@ -446,101 +288,15 @@ impl ItemStore {
         });
     }
 
-    fn persist_entity(&self, mutation: &Mutation) {
-        self.db.with_value(|db| match mutation {
-            Mutation::ListAdd(list) => db.add_list(list.clone()),
-            Mutation::ListSet { id, .. } => {
-                if let Some(list) = self
-                    .lists
-                    .with_untracked(|lists| lists.iter().find(|l| l.id == *id).cloned())
-                {
-                    db.update_list(list);
-                }
-            }
-            Mutation::ListDelete(id) => db.delete_list(*id),
-            Mutation::ItemAdd(item) => {
-                log_debug!("💾 Adding to DB: {}", item.title);
-                db.add(item.clone());
-            }
-            Mutation::ItemSet { id, .. } => {
-                if let Some(item) = self
-                    .items
-                    .with_untracked(|items| items.iter().find(|i| i.id == *id).cloned())
-                {
-                    log_debug!("📝 Updating in DB: {}", item.title);
-                    db.update(item);
-                }
-            }
-            Mutation::ItemDelete { id, .. } => {
-                log_debug!("🗑️  Deleting from DB: {:?}", id);
-                db.delete(*id);
-            }
+    fn pick_current_list(&self) {
+        let cached = Self::get_cached_default_list_id();
+        let pick = self.core.with_value(|core| {
+            let lists = core.lists();
+            lists.iter().find(|l| l.id == cached).or(lists.first()).map(|l| l.id)
         });
-    }
-
-    /// Apply mutations from server (don't add to pending)
-    fn apply_server_mutations(&self, mutations: Vec<Mutation>) {
-        if mutations.is_empty() {
-            return;
+        if let Some(id) = pick {
+            self.current_list_id.set(id);
         }
-
-        log_debug!("🔄 Received {} mutations from server", mutations.len());
-
-        // Separate list and item mutations
-        let mut list_mutations = Vec::new();
-        let mut item_mutations = Vec::new();
-
-        for mutation in mutations {
-            match &mutation {
-                Mutation::ListAdd(_) | Mutation::ListSet { .. } | Mutation::ListDelete(_) => {
-                    list_mutations.push(mutation);
-                }
-                Mutation::ItemAdd(_) | Mutation::ItemSet { .. } | Mutation::ItemDelete { .. } => {
-                    item_mutations.push(mutation);
-                }
-            }
-        }
-
-        // Both are applied in log order; stale updates are ignored by `apply_to_*` itself.
-        self.lists.update(|lists| {
-            for mutation in &list_mutations {
-                mutation.apply_to_lists(lists);
-            }
-        });
-        // The merged lists, not the payloads: a replayed ListAdd may carry an older name.
-        let touched: HashSet<Uuid> = list_mutations.iter().map(|m| m.target_id()).collect();
-        self.lists.with_untracked(|lists| {
-            self.db.with_value(|db| {
-                for id in touched {
-                    match lists.iter().find(|l| l.id == id) {
-                        Some(list) => db.update_list(list.clone()),
-                        None => db.delete_list(id),
-                    }
-                }
-            });
-        });
-        if !item_mutations.is_empty() {
-            self.items.update(|items| {
-                self.deleted_items.update_value(|deleted| {
-                    for mutation in &item_mutations {
-                        deleted.apply_from_server(mutation, items);
-                    }
-                });
-            });
-            let touched: HashSet<Uuid> = item_mutations.iter().map(|m| m.target_id()).collect();
-            self.items.with_untracked(|items| {
-                self.db.with_value(|db| {
-                    for id in touched {
-                        match items.iter().find(|i| i.id == id) {
-                            Some(item) => db.update(item.clone()),
-                            None => db.delete(id),
-                        }
-                    }
-                });
-            });
-        }
-
-        log_debug!("✅ Server mutations applied");
     }
 
     /// Set up network online/offline event listeners
@@ -571,7 +327,7 @@ impl ItemStore {
             log_debug!("🌐 Network: ONLINE - triggering immediate sync");
             network_signal.set(true);
             store_for_online.ws.request_reconnect();
-            store_for_online.run_sync("network-online", SyncScope::AllKnownLists);
+            store_for_online.run_sync("network-online", Scope::AllKnownLists);
         });
 
         let _ = window.add_event_listener_with_callback("online", online_callback.as_ref().unchecked_ref());
@@ -588,237 +344,124 @@ impl ItemStore {
         offline_callback.forget(); // Keep alive for lifetime of app
     }
 
-    fn run_sync(&self, label: &'static str, scope: SyncScope) {
+    fn run_sync(&self, label: &'static str, scope: Scope) {
         if !self.config.enable_server_sync.get_untracked() {
             return;
         }
-        if !self.storage_ready.get_value() {
-            log_debug!("⏳ {} sync skipped: IndexedDB not loaded yet", label);
+        let access = self.access();
+        let targets = self.core.try_update_value(|c| c.begin_round(scope, &access));
+        let Some(targets) = targets.flatten() else {
             return;
-        }
-        if self.sync_in_flight.get_value() {
-            log_debug!("⏳ {} sync skipped: a round is already in flight", label);
-            if scope == SyncScope::AllKnownLists {
-                self.full_round_owed.set_value(true);
-            }
-            return;
-        }
-        let scope = if self.full_round_owed.get_value() {
-            SyncScope::AllKnownLists
-        } else {
-            scope
         };
-        if scope == SyncScope::AllKnownLists {
-            self.full_round_owed.set_value(false);
-        }
-        self.sync_in_flight.set_value(true);
         let store = *self;
         leptos::task::spawn_local(async move {
-            store.sync_round(label, scope).await;
-            store.sync_in_flight.set_value(false);
+            store.sync_round(label, targets).await;
+            store.core.update_value(SyncCore::end_round);
         });
     }
 
-    async fn sync_round(&self, _label: &'static str, scope: SyncScope) {
-        let mut pending = self.pending_mutations.get_untracked();
-        Mutation::sort_by_dependency(&mut pending);
-        let mut groups = group_by_list(pending);
-        let mut targets = self.sync_targets(groups.keys().copied(), scope);
-        if targets.is_empty() {
-            return;
-        }
-        log_debug!(
-            "🔄 {} sync: {} list(s), {} pending mutation(s)",
-            _label,
-            targets.len(),
-            groups.values().map(|g| g.len()).sum::<usize>()
-        );
+    fn access(&self) -> Access {
+        let now = shared::current_timestamp_ms();
+        let mut access = Access::default();
+        self.tokens.with_untracked(|tokens| {
+            for (id, held) in tokens {
+                match held.best() {
+                    // The server decides whether a token has expired; asking it moves the list to its next one.
+                    Some(_) if held.looks_expired(now) => access.doubtful.insert(*id),
+                    Some(_) => access.usable.insert(*id),
+                    None => access.lost.insert(*id),
+                };
+            }
+        });
+        access
+    }
 
+    async fn sync_round(&self, _label: &'static str, targets: Vec<Uuid>) {
+        log_debug!("🔄 {} sync: {} list(s)", _label, targets.len());
         let device_id = self.device_id.with_value(|d| d.clone());
 
+        let mut targets = VecDeque::from(targets);
         while let Some(list_id) = targets.pop_front() {
-            let mut group = groups.remove(&list_id).unwrap_or_default();
             let Some(token) = self.ensure_token(list_id).await else {
                 continue;
             };
 
-            if !group.is_empty() && self.holds_read_only(list_id) {
-                // Queued before the list became read-only. Without a cursor the server sends a
-                // snapshot, which undoes the changes locally.
-                self.fail_mutations(&std::mem::take(&mut group), &SyncError::ReadOnly);
-                self.forget_cursor(list_id);
-            }
+            let read_only = self.holds_read_only(list_id);
+            let Some((request, effects)) = self.core.try_update_value(|c| c.request(list_id, read_only)) else {
+                return;
+            };
+            self.report_failed(&effects, &SyncError::ReadOnly);
+            self.perform(effects);
 
-            let since = self.cursors.with_value(|c| c.get(&list_id).copied());
-            let result = self.sync.sync_list(&token, group.clone(), since, &device_id).await;
+            let result = self
+                .sync
+                .sync_list(&token, request.mutations.clone(), request.since, &device_id)
+                .await;
             let token_replaced = self.best_token(list_id).as_ref() != Some(&token);
             if token_replaced {
                 log_debug!("⏭️  {} sync: list {} changed hands mid-round", _label, list_id);
-                self.full_round_owed.set_value(true);
+                self.core.update_value(SyncCore::owe_full_round);
                 continue;
             }
-            match result {
-                Ok(response) => {
-                    self.observe_server_protocol(response.protocol);
-                    if !group.is_empty() {
-                        self.remove_from_pending(&group);
-                        log_debug!(
-                            "✅ {} sync: list {} flushed {} mutation(s)",
-                            _label,
-                            list_id,
-                            group.len()
-                        );
-                    }
-                    if let Some(snapshot) = response.snapshot {
-                        log_debug!(
-                            "📸 {} sync: list {} snapshot with {} item(s) (reset: {})",
-                            _label,
-                            list_id,
-                            snapshot.items.len(),
-                            response.reset
-                        );
-                        if response.reset {
-                            // The server may have been restored from a backup that still has them.
-                            self.deleted_items.update_value(|deleted| deleted.forget_list(list_id));
-                        }
-                        self.snapshot_cursors.update_value(|c| {
-                            c.insert(list_id, response.cursor);
-                        });
-                        self.apply_snapshot(snapshot);
-                    }
-                    if !response.mutations.is_empty() {
-                        log_debug!(
-                            "📥 {} sync: list {} received {} mutation(s)",
-                            _label,
-                            list_id,
-                            response.mutations.len()
-                        );
-                        self.apply_server_mutations(response.mutations);
-                    }
-                    self.cursors.update_value(|c| {
-                        c.insert(list_id, response.cursor);
-                    });
-                    cursors_write(&self.cursors.get_value());
+            if let Err(e) = &result {
+                log_debug!("❌ {} sync failed for list {}: {}", _label, list_id, e);
+                if self.reject_token(list_id, &token, e).await && self.best_token(list_id).is_some() {
+                    targets.push_front(list_id);
+                    continue;
                 }
-                Err(SyncError::ListDeleted) => {
-                    log_debug!(
-                        "🗑️  {} sync: list {} was deleted on the server; dropping it",
-                        _label,
-                        list_id
-                    );
-                    self.forget_list(list_id);
-                }
-                Err(e) => {
-                    log_debug!(
-                        "❌ {} sync failed for list {}: {} (retriable: {})",
-                        _label,
-                        list_id,
-                        e,
-                        e.is_retriable()
-                    );
-                    if self.reject_token(list_id, &token, &e).await && self.best_token(list_id).is_some() {
-                        groups.insert(list_id, group);
-                        targets.push_front(list_id);
-                        continue;
-                    }
-                    if matches!(e, SyncError::ReadOnly) {
-                        self.add_token(list_id, token, Permission::Read, None);
-                        self.forget_cursor(list_id);
-                        if !group.is_empty() {
-                            self.full_round_owed.set_value(true);
-                        }
-                    }
-                    // The server may never recognise a token again, so that must not keep every list syncing.
-                    if e.is_retriable() && !matches!(e, SyncError::TokenNotRecognised { .. }) {
-                        self.full_round_owed.set_value(true);
-                    }
-                    if !e.is_retriable() && !group.is_empty() {
-                        self.fail_mutations(&group, &e);
-                        log_debug!(
-                            "⚠️  {} sync: moved {} mutation(s) for list {} to failed queue",
-                            _label,
-                            group.len(),
-                            list_id
-                        );
-                    }
+                if matches!(e, SyncError::ReadOnly) {
+                    self.add_token(list_id, token, Permission::Read, None);
                 }
             }
+            let read_only = self.holds_read_only(list_id);
+            let error = result.as_ref().err().cloned();
+            if let Ok(response) = &result {
+                self.observe_server_protocol(response.protocol);
+            }
+            let answer = result.map_err(|e| refusal(&e));
+            let Some(effects) = self.core.try_update_value(|c| c.answered(request, answer, read_only)) else {
+                return;
+            };
+            if let Some(error) = error {
+                self.report_failed(&effects, &error);
+            }
+            self.perform(effects);
         }
     }
 
-    /// Move mutations that can never sync out of the pending queue and report them to the user.
-    fn fail_mutations(&self, group: &[Mutation], error: &SyncError) {
-        self.failed_mutations
-            .update(|failed| failed.extend(group.iter().map(|m| (m.clone(), error.clone()))));
-        self.remove_from_pending(group);
+    fn report_failed(&self, effects: &Effects, error: &SyncError) {
+        if !effects.failed.is_empty() {
+            self.failed_mutations
+                .update(|failed| failed.extend(effects.failed.iter().map(|m| (m.clone(), error.clone()))));
+        }
     }
 
-    /// Make the next sync of the list start from a snapshot.
     fn forget_cursor(&self, list_id: Uuid) {
-        self.cursors.update_value(|c| {
-            c.remove(&list_id);
-        });
-        cursors_write(&self.cursors.get_value());
+        self.feed(|core| core.forget_cursor(list_id));
     }
 
-    /// Drop this device's copy of a list: its items, pending mutations, tokens and cursor.
     fn forget_list(&self, list_id: Uuid) {
-        let removed_items: Vec<Uuid> = self
-            .items
-            .with_untracked(|items| items.iter().filter(|i| i.list_id == list_id).map(|i| i.id).collect());
-        self.items.update(|items| items.retain(|i| i.list_id != list_id));
-        self.lists.update(|lists| lists.retain(|l| l.id != list_id));
-        self.pending_mutations.update(|pending| {
-            pending.retain(|m| m.list_id() != list_id);
-            self.persist_pending(pending);
-        });
+        self.feed(|core| core.forget_list(list_id));
+    }
+
+    /// Drop everything this device holds for reaching a list it no longer has.
+    fn drop_access(&self, list_id: Uuid) {
         let held = self.tokens.try_update(|t| t.remove(&list_id)).flatten();
         if held.is_some_and(|t| t.best().is_some()) {
             self.ws.request_reconnect();
         }
-        self.forget_cursor(list_id);
         self.drop_claim(list_id);
         if self.current_list_id.get_untracked() == list_id {
             self.current_list_id.set(Uuid::nil());
         }
-        self.db.with_value(|db| {
-            for id in removed_items {
-                db.delete(id);
-            }
-            db.delete_list(list_id);
-            db.delete_tokens(list_id);
-        });
-    }
-
-    fn sync_targets(&self, lists_with_pending: impl Iterator<Item = Uuid>, scope: SyncScope) -> VecDeque<Uuid> {
-        let every_list = scope == SyncScope::AllKnownLists;
-        let now = shared::current_timestamp_ms();
-        let mut targets: Vec<Uuid> = lists_with_pending.collect();
-        self.tokens.with_untracked(|tokens| {
-            // The server decides whether a token has expired; asking it moves the list to its next one.
-            let due = tokens.iter().filter(|(_, t)| every_list || t.looks_expired(now));
-            targets.extend(due.map(|(id, _)| *id));
-        });
-        if every_list {
-            self.lists.with_untracked(|l| targets.extend(l.iter().map(|l| l.id)));
-        }
-        let mut seen = HashSet::new();
-        targets.retain(|id| seen.insert(*id) && !untrack(|| self.has_lost_access(*id)));
-        targets.into()
-    }
-
-    fn remove_from_pending(&self, group: &[Mutation]) {
-        self.pending_mutations.update(|pending| {
-            pending.retain(|m| !group.contains(m));
-            self.persist_pending(pending);
-        });
+        self.db.with_value(|db| db.delete_tokens(list_id));
     }
 
     async fn ensure_token(&self, list_id: Uuid) -> Option<String> {
         if self.tokens.with_untracked(|t| t.contains_key(&list_id)) {
             return self.best_token(list_id);
         }
-        let list = self.list_from_state_or_pending_add(list_id)?;
+        let list = self.core.with_value(|core| core.list_to_register(list_id))?;
 
         // Saved before the request: if the response is lost, the retry must present the same token.
         let token = claim_read(list_id)
@@ -865,19 +508,6 @@ impl ItemStore {
         if let Some(storage) = local_storage() {
             let _ = storage.remove_item(&claim_key(list_id));
         }
-    }
-
-    fn list_from_state_or_pending_add(&self, list_id: Uuid) -> Option<List> {
-        self.lists
-            .with_untracked(|lists| lists.iter().find(|l| l.id == list_id).cloned())
-            .or_else(|| {
-                self.pending_mutations.with_untracked(|pending| {
-                    pending.iter().find_map(|m| match m {
-                        Mutation::ListAdd(l) if l.id == list_id => Some(l.clone()),
-                        _ => None,
-                    })
-                })
-            })
     }
 
     fn best_token(&self, list_id: Uuid) -> Option<String> {
@@ -983,66 +613,25 @@ impl ItemStore {
             log_debug!("⏸️  Server sync disabled, skipping initial fetch");
             return;
         }
-        self.run_sync("startup", SyncScope::AllKnownLists);
+        self.run_sync("startup", Scope::AllKnownLists);
     }
 
-    /// Merge the server's current state for one list: LWW per item field, and drop local items of
-    /// that list the server no longer has unless a pending mutation still references them.
-    /// A read-only list has no local edits worth keeping, so the snapshot replaces it.
-    fn apply_snapshot(&self, mut snapshot: shared::Snapshot) {
-        let list_id = snapshot.list.id;
-        self.deleted_items
-            .with_value(|deleted| snapshot.items.retain(|item| !deleted.contains(item)));
-        let read_only = self.holds_read_only(list_id);
-        let mut local_lists = self.lists.get_untracked();
-        if read_only {
-            local_lists.retain(|l| l.id != list_id);
-        }
-        let merged_lists = shared::merge_lists_lww(local_lists, vec![snapshot.list]);
-        let merged_list = merged_lists.iter().find(|l| l.id == list_id).cloned();
-        self.lists.set(merged_lists);
-
-        let pending_targets: HashSet<Uuid> = self
-            .pending_mutations
-            .with_untracked(|pending| pending.iter().map(|m| m.target_id()).collect());
-        let server_ids: HashSet<Uuid> = snapshot.items.iter().map(|i| i.id).collect();
-        let (kept, dropped): (Vec<Item>, Vec<Item>) = self.items.with_untracked(|local| {
-            local.iter().cloned().partition(|item| {
-                item.list_id != list_id
-                    || (!read_only && (server_ids.contains(&item.id) || pending_targets.contains(&item.id)))
-            })
-        });
-        let merged_items = shared::merge_items_lww(kept, snapshot.items);
-        self.db.with_value(|db| {
-            for item in dropped.iter().filter(|i| !server_ids.contains(&i.id)) {
-                db.delete(item.id);
-            }
-            for item in merged_items.iter().filter(|i| i.list_id == list_id) {
-                db.update(item.clone());
-            }
-            // Last: a stored list keeps its cursor, which would hide items that were not stored in time.
-            if let Some(list) = merged_list {
-                db.update_list(list);
-            }
-        });
-        self.items.set(merged_items);
-    }
-
-    /// Watch the WebSocket connected signal and fire an HTTP sync whenever it transitions
-    /// from disconnected → connected, to catch mutations missed during the disconnect window.
+    /// Sync every list once the server has acknowledged a connection, which carries only the changes
+    /// after that.
     fn setup_ws_reconnect_sync(&self) {
-        let ws_connected = self.ws.connected_signal();
+        let (connected, subscribed) = (self.ws.connected_signal(), self.ws.subscribed_signal());
         let store = *self;
-        let prev_connected = StoredValue::new(false);
-
         Effect::new(move || {
-            let connected = ws_connected.get();
-            let was_connected = prev_connected.with_value(|b| *b);
-            prev_connected.update_value(|b| *b = connected);
-
-            if connected && !was_connected {
-                log_debug!("🔗 WebSocket reconnected — triggering HTTP sync for missed mutations");
-                store.run_sync("ws-reconnect", SyncScope::AllKnownLists);
+            subscribed.track();
+            if connected.get_untracked() {
+                store.run_sync("ws-reconnect", Scope::AllKnownLists);
+            }
+        });
+        let acknowledged = self.ws.server_protocol_signal();
+        Effect::new(move || {
+            // A server that does not check tokens never acknowledges a connection.
+            if connected.get() && acknowledged.get_untracked().is_none() {
+                store.run_sync("ws-unacknowledged", Scope::AllKnownLists);
             }
         });
     }
@@ -1095,19 +684,13 @@ impl ItemStore {
 
     fn setup_ws_resync_handler(&self) {
         let resync_signal = self.ws.resync_signal();
-        let gap_detected = self.gap_detected;
         let store = *self;
 
         Effect::new(move || {
             let missed = resync_signal.get();
-            let gaps = gap_detected.get();
-            if missed > 0 || gaps > 0 {
-                log_debug!(
-                    "📡 Catching up over HTTP (broadcast overflow: {}, sequence gaps: {})",
-                    missed,
-                    gaps
-                );
-                store.run_sync("ws-catch-up", SyncScope::AllKnownLists);
+            if missed > 0 {
+                log_debug!("📡 Catching up over HTTP (broadcast overflow: {})", missed);
+                store.run_sync("ws-catch-up", Scope::AllKnownLists);
             }
         });
     }
@@ -1124,13 +707,13 @@ impl ItemStore {
                 // list, so not every round: the server limits requests per address.
                 let scope = if store_copy.ws.connected_signal().get_untracked() {
                     rounds_offline = 0;
-                    SyncScope::PendingOnly
+                    Scope::PendingOnly
                 } else {
                     rounds_offline += 1;
                     if rounds_offline % 4 == 1 {
-                        SyncScope::AllKnownLists
+                        Scope::AllKnownLists
                     } else {
-                        SyncScope::PendingOnly
+                        Scope::PendingOnly
                     }
                 };
                 store_copy.run_sync("periodic", scope);
@@ -1175,35 +758,17 @@ impl ItemStore {
 
     /// Retry all failed mutations (move them back to pending queue)
     pub fn retry_failed_mutations(&self) {
-        self.failed_mutations.update(|failed| {
-            self.pending_mutations.update(|pending| {
-                for (mutation, _error) in failed.drain(..) {
-                    pending.push(mutation);
-                }
-            });
-            self.pending_mutations
-                .with_untracked(|pending| self.persist_pending(pending));
-        });
-        log_debug!("♻️  Moved failed mutations back to pending queue for retry");
+        let failed = self.failed_mutations.try_update(std::mem::take).unwrap_or_default();
+        self.feed(|core| core.requeue(failed.into_iter().map(|(mutation, _error)| mutation)));
     }
 
     pub fn trigger_sync(&self) {
-        self.run_sync("manual", SyncScope::AllKnownLists);
+        self.run_sync("manual", Scope::AllKnownLists);
     }
 
-    /// An `updated_at` newer than both the entity's current one and anything this device
-    /// stamped before, even if the wall clock has gone backwards.
-    fn stamp(&self, entity_updated_at: i64) -> i64 {
-        let previous = self.last_stamp.get_value();
-        let next = shared::next_updated_at(entity_updated_at.max(previous));
-        self.last_stamp.set_value(next);
-        next
-    }
-
-    fn item_updated_at(&self, id: Uuid) -> i64 {
-        self.items
-            .with_untracked(|items| items.iter().find(|i| i.id == id).map(|i| i.updated_at))
-            .unwrap_or(0)
+    fn stamp(&self, id: Uuid) -> i64 {
+        let now = shared::current_timestamp_ms();
+        self.core.try_update_value(|c| c.stamp(id, now)).unwrap_or(now)
     }
 
     pub fn add_item(&self, title: String) {
@@ -1214,7 +779,7 @@ impl ItemStore {
         let title = sanitize_text(&title);
         let position = self.items.with(|items| shared::next_item_position(items, list_id));
 
-        let item = Item::new_with_timestamp(list_id, title, position, self.stamp(0));
+        let item = Item::new_with_timestamp(list_id, title, position, self.stamp(Uuid::nil()));
         self.apply_unified_mutation(Mutation::ItemAdd(item));
     }
 
@@ -1234,7 +799,7 @@ impl ItemStore {
             id,
             list_id,
             field,
-            updated_at: self.stamp(self.item_updated_at(id)),
+            updated_at: self.stamp(id),
         });
     }
 
@@ -1369,21 +934,18 @@ impl ItemStore {
         log_debug!("Created list: {} (id: {})", list.name, list.id);
 
         self.apply_unified_mutation(Mutation::ListAdd(list));
-        self.run_sync("create-list", SyncScope::PendingOnly);
+        self.run_sync("create-list", Scope::PendingOnly);
     }
 
     /// Returns false if this device no longer has the list.
     pub fn rename_list(&self, id: Uuid, name: String) -> bool {
-        let Some(updated_at) = self
-            .lists
-            .with_untracked(|lists| lists.iter().find(|l| l.id == id).map(|l| l.updated_at))
-        else {
+        if !self.lists.with_untracked(|lists| lists.iter().any(|l| l.id == id)) {
             return false;
-        };
+        }
         self.apply_unified_mutation(Mutation::ListSet {
             id,
             field: ListField::Name(sanitize_text(&name)),
-            updated_at: self.stamp(updated_at),
+            updated_at: self.stamp(id),
         });
         true
     }
@@ -1419,7 +981,7 @@ impl ItemStore {
                 .await;
             if result.is_ok() && is_current {
                 // The server's refusal makes the list move on to its next token.
-                store.run_sync("revoked-own-token", SyncScope::AllKnownLists);
+                store.run_sync("revoked-own-token", Scope::AllKnownLists);
             }
             callback(result);
         });
@@ -1452,7 +1014,7 @@ impl ItemStore {
     pub fn import_token(&self, list_id: Uuid, token: String, permission: String, expires_at: Option<i64>) {
         let store = *self;
         leptos::task::spawn_local(async move {
-            while !store.storage_ready.get_value() {
+            while !store.core.with_value(SyncCore::is_restored) {
                 gloo_timers::future::TimeoutFuture::new(50).await;
             }
             let stored = store.stored_tokens(list_id).await;
@@ -1460,7 +1022,7 @@ impl ItemStore {
             let permission = permission.parse().unwrap_or(Permission::Read);
             store.add_token(list_id, token, permission, expires_at);
             store.forget_cursor(list_id);
-            store.run_sync("join", SyncScope::AllKnownLists);
+            store.run_sync("join", Scope::AllKnownLists);
         });
     }
 
@@ -1486,46 +1048,6 @@ impl ItemStore {
             return;
         }
 
-        // Snapshot items before mutation so we can identify orphaned pending mutations
-        let items_snapshot = self.items.get_untracked();
-
-        // Clean up ALL pending mutations that reference this deleted list.
-        // This prevents foreign key errors when syncing after offline list deletion.
-        // Must run before apply_unified_mutation so we can clear any existing ListAdd for this id.
-        let original_len = self.pending_mutations.with_untracked(|mutations| mutations.len());
-
-        self.pending_mutations.update(|mutations| {
-            mutations.retain(|mutation| {
-                match mutation {
-                    Mutation::ListAdd(list) => list.id != list_id,
-                    Mutation::ListSet { id, .. } => *id != list_id,
-                    Mutation::ListDelete(id) => *id != list_id,
-
-                    Mutation::ItemAdd(item) => item.list_id != list_id,
-
-                    Mutation::ItemSet { id, .. } => {
-                        items_snapshot
-                            .iter()
-                            .find(|item| item.id == *id)
-                            .map(|item| item.list_id != list_id)
-                            .unwrap_or(true) // Keep mutation if item not found (might be for different list)
-                    }
-
-                    Mutation::ItemDelete { .. } => true,
-                }
-            });
-        });
-
-        let cleaned_count = original_len - self.pending_mutations.with_untracked(|mutations| mutations.len());
-        if cleaned_count > 0 {
-            log_debug!(
-                "🗑️  Cleaned up {} orphaned pending mutations for deleted list",
-                cleaned_count
-            );
-            self.pending_mutations
-                .with_untracked(|mutations| self.persist_pending(mutations));
-        }
-
         if self.current_list_id.get() == list_id
             && let Some(default_list) = self
                 .lists
@@ -1534,15 +1056,7 @@ impl ItemStore {
             self.current_list_id.set(default_list);
         }
 
-        // Cascade: remove items belonging to this list from the in-memory signal.
-        // ListDelete mutation only removes the list itself; items need separate handling.
-        self.items.update(|items| {
-            items.retain(|i| i.list_id != list_id);
-        });
-
-        // Unified pipeline: removes list from signal, persists delete to IndexedDB,
-        // queues ListDelete mutation for sync, and sends via WebSocket if connected.
-        self.apply_unified_mutation(Mutation::ListDelete(list_id));
+        self.feed(|core| core.delete_list(list_id));
 
         log_debug!("Deleted list: {}", list_id);
     }
@@ -1571,10 +1085,15 @@ impl ItemStore {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum SyncScope {
-    PendingOnly,
-    AllKnownLists,
+/// A sync of a list that the same request deleted is answered with [`SyncError::NotFound`].
+fn refusal(e: &SyncError) -> Refusal {
+    match e {
+        SyncError::ListDeleted | SyncError::NotFound => Refusal::ListDeleted,
+        SyncError::ReadOnly => Refusal::ReadOnly,
+        SyncError::TokenNotRecognised { .. } => Refusal::NotRecognised,
+        e if e.is_retriable() => Refusal::Retry,
+        _ => Refusal::Final,
+    }
 }
 
 fn list_already_claimed(e: &SyncError) -> bool {
@@ -1620,16 +1139,24 @@ fn local_storage() -> Option<web_sys::Storage> {
     web_sys::window().and_then(|w| w.local_storage().ok().flatten())
 }
 
-fn cursors_read() -> HashMap<Uuid, i64> {
+fn cursors_read() -> Cursors {
     local_storage()
         .and_then(|s| s.get_item(CURSORS_KEY).ok().flatten())
         .and_then(|json| serde_json::from_str(&json).ok())
         .unwrap_or_default()
 }
 
-fn cursors_write(cursors: &HashMap<Uuid, i64>) {
-    if let Some(storage) = local_storage()
-        && let Ok(json) = serde_json::to_string(cursors)
+/// Like [`journal_change`], leaves storage alone if nothing in it changes: another tab may write to
+/// it between the read and the write.
+pub(crate) fn cursors_change(changes: &[CursorChange]) {
+    let stored = cursors_read();
+    let mut cursors = stored.clone();
+    for change in changes {
+        change.apply_to(&mut cursors);
+    }
+    if cursors != stored
+        && let Some(storage) = local_storage()
+        && let Ok(json) = serde_json::to_string(&cursors)
     {
         let _ = storage.set_item(CURSORS_KEY, &json);
     }
@@ -1688,40 +1215,26 @@ fn claim_write(list_id: Uuid, token: &str) {
 
 const PENDING_JOURNAL_KEY: &str = "pending_mutations_journal:v1";
 
-fn persist_pending(pending: &[Mutation], stored: StoredValue<Vec<Mutation>>, db: &DbService) {
-    let before = stored.get_value();
-    let removed: Vec<Mutation> = before.iter().filter(|m| !pending.contains(m)).cloned().collect();
-    let added: Vec<Mutation> = pending.iter().filter(|m| !before.contains(m)).cloned().collect();
-    stored.set_value(pending.to_vec());
-
-    if let Some(storage) = web_sys::window().and_then(|w| w.local_storage().ok().flatten())
-        && let Ok(json) = serde_json::to_string(&change_pending(read_pending_journal(), &removed, &added))
+fn journal_update(change: impl FnOnce(Vec<Mutation>) -> Vec<Mutation>) {
+    let stored = journal_read();
+    let queue = change(stored.clone());
+    if queue != stored
+        && let Some(storage) = local_storage()
+        && let Ok(json) = serde_json::to_string(&queue)
     {
         let _ = storage.set_item(PENDING_JOURNAL_KEY, &json);
     }
-    db.change_pending_mutations(removed, added);
 }
 
-fn read_pending_journal() -> Vec<Mutation> {
-    web_sys::window()
-        .and_then(|w| w.local_storage().ok().flatten())
+pub(crate) fn journal_change(change: &QueueChange) {
+    journal_update(|stored| change.apply_to(stored));
+}
+
+fn journal_read() -> Vec<Mutation> {
+    local_storage()
         .and_then(|s| s.get_item(PENDING_JOURNAL_KEY).ok().flatten())
         .and_then(|json| serde_json::from_str(&json).ok())
         .unwrap_or_default()
-}
-
-/// Drop the pending mutation the server just confirmed. A newer edit of the same kind to the
-/// same target is still unconfirmed and must stay queued.
-fn confirm_pending(pending: &mut Vec<Mutation>, confirmed: &Mutation) {
-    pending.retain(|m| !confirmed.settles(m));
-}
-
-fn group_by_list(mutations: Vec<Mutation>) -> BTreeMap<Uuid, Vec<Mutation>> {
-    let mut groups: BTreeMap<Uuid, Vec<Mutation>> = BTreeMap::new();
-    for m in mutations {
-        groups.entry(m.list_id()).or_default().push(m);
-    }
-    groups
 }
 
 fn sanitize_text(input: &str) -> String {
@@ -1734,104 +1247,8 @@ fn sanitize_text(input: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use crate::db_service::change_pending;
-    use shared::{Item, ItemField, ListField, Mutation};
+    use shared::{Item, Mutation};
     use uuid::Uuid;
-
-    #[test]
-    fn a_late_echo_neither_undoes_nor_dequeues_a_newer_local_edit() {
-        let list_id = Uuid::now_v7();
-        let id = Uuid::now_v7();
-        let set_complete = |completed, updated_at| Mutation::ItemSet {
-            id,
-            list_id,
-            field: ItemField::Completed(completed),
-            updated_at,
-        };
-        let (earlier, later) = (set_complete(true, 10), set_complete(false, 20));
-        let edited = Item {
-            id,
-            ..Item::new_with_timestamp(list_id, "Milk", "a0", 20)
-        };
-        let mut items = vec![edited.clone()];
-        earlier.apply_to_items(&mut items);
-        assert_eq!(items, vec![edited]);
-        set_complete(true, 30).apply_to_items(&mut items);
-        assert!(items[0].completed);
-
-        let mut pending = vec![later.clone()];
-        super::confirm_pending(&mut pending, &earlier);
-        assert_eq!(pending, vec![later.clone()]);
-        super::confirm_pending(&mut pending, &later);
-        assert!(pending.is_empty());
-    }
-
-    #[test]
-    fn a_late_add_does_not_undo_a_deletion_the_server_confirmed() {
-        let add = |list, title| Mutation::ItemAdd(Item::new(list, title, "a0"));
-        let list_id = Uuid::now_v7();
-        let gone = add(list_id, "gone");
-        let id = gone.target_id();
-        let mut deleted = super::DeletedItems::default();
-        let mut items = vec![];
-        for m in [&gone, &Mutation::ItemDelete { id, list_id }, &gone] {
-            deleted.apply_from_server(m, &mut items);
-        }
-        assert!(items.is_empty());
-
-        let elsewhere = Item {
-            id,
-            ..Item::new(Uuid::now_v7(), "elsewhere", "a0")
-        };
-        deleted.apply_from_server(&Mutation::ItemAdd(elsewhere), &mut items);
-        assert_eq!(items.len(), 1, "the id only counts in its own list");
-
-        items.clear();
-        deleted.forget_list(list_id);
-        deleted.apply_from_server(&gone, &mut items);
-        assert_eq!(items.len(), 1);
-    }
-
-    #[test]
-    fn changing_the_stored_queue_keeps_what_other_tabs_put_there() {
-        let list = Uuid::new_v4();
-        let [ours, theirs, new] = ["ours", "theirs", "new"].map(|t| Mutation::ItemAdd(Item::new(list, t, "a0")));
-        let stored = vec![ours.clone(), theirs.clone()];
-        assert_eq!(
-            change_pending(stored, &[ours], std::slice::from_ref(&new)),
-            [theirs, new]
-        );
-    }
-
-    #[test]
-    fn test_group_by_list_keeps_order_within_a_list() {
-        let list_a = Uuid::now_v7();
-        let list_b = Uuid::now_v7();
-        let a1 = Mutation::ItemAdd(Item::new_with_timestamp(list_a, "a1", "a0", 1));
-        let b1 = Mutation::ItemAdd(Item::new_with_timestamp(list_b, "b1", "a0", 1));
-        let a2 = Mutation::ItemAdd(Item::new_with_timestamp(list_a, "a2", "a1", 2));
-        let groups = super::group_by_list(vec![a1.clone(), b1.clone(), a2.clone()]);
-        assert_eq!(groups.len(), 2);
-        assert_eq!(groups[&list_a], vec![a1, a2]);
-        assert_eq!(groups[&list_b], vec![b1]);
-    }
-
-    #[test]
-    fn test_group_by_list_uses_list_id_for_every_variant() {
-        let list_id = Uuid::now_v7();
-        let item_id = Uuid::now_v7();
-        let groups = super::group_by_list(vec![
-            Mutation::ListSet {
-                id: list_id,
-                field: ListField::Name("n".into()),
-                updated_at: 1,
-            },
-            Mutation::ItemDelete { id: item_id, list_id },
-            Mutation::ListDelete(list_id),
-        ]);
-        assert_eq!(groups.len(), 1, "list and item mutations for one list share a group");
-        assert_eq!(groups[&list_id].len(), 3);
-    }
 
     #[test]
     fn test_sanitize_text_truncates_and_strips_controls() {
@@ -1845,695 +1262,5 @@ mod tests {
                 .validate()
                 .is_ok()
         );
-    }
-
-    #[test]
-    fn test_deduplication_in_pending_queue() {
-        // Simulate the deduplication logic used in apply_unified_mutation
-        let item_id = Uuid::new_v4();
-        let list_id = Uuid::new_v4();
-
-        let mut pending = vec![Mutation::ItemAdd(Item {
-            id: item_id,
-            list_id,
-            title: "Original".to_string(),
-            completed: false,
-            position: "a0".to_string(),
-            notes: String::new(),
-            updated_at: 100,
-            field_times: shared::FieldTimes::all(100),
-        })];
-
-        // New mutation for same item (should replace the old one)
-        let new_mutation = Mutation::ItemAdd(Item {
-            id: item_id,
-            list_id,
-            title: "Updated".to_string(),
-            completed: true,
-            position: "a1".to_string(),
-            notes: String::new(),
-            updated_at: 200,
-            field_times: shared::FieldTimes::all(200),
-        });
-
-        // Simulate deduplication logic
-        pending.retain(|m: &Mutation| !m.equals_for_dedup(&new_mutation));
-        pending.push(new_mutation.clone());
-
-        assert_eq!(pending.len(), 1, "Should only have one mutation after dedup");
-
-        // Verify the new mutation replaced the old one
-        match &pending[0] {
-            Mutation::ItemAdd(item) => {
-                assert_eq!(item.title, "Updated");
-                assert!(item.completed);
-                assert_eq!(item.position, "a1");
-            }
-            _ => panic!("Expected ItemAdd mutation"),
-        }
-    }
-
-    #[test]
-    fn test_deduplication_multiple_updates() {
-        let item_id = Uuid::new_v4();
-        let list_id = Uuid::new_v4();
-
-        let mut pending = vec![
-            Mutation::ItemAdd(Item {
-                id: item_id,
-                list_id,
-                title: "Item".to_string(),
-                completed: false,
-                position: "a0".to_string(),
-                notes: String::new(),
-                updated_at: 100,
-                field_times: shared::FieldTimes::all(100),
-            }),
-            Mutation::ItemSet {
-                id: item_id,
-                list_id,
-                field: ItemField::Title("Title 1".to_string()),
-                updated_at: 101,
-            },
-            Mutation::ItemSet {
-                id: item_id,
-                list_id,
-                field: ItemField::Completed(true),
-                updated_at: 102,
-            },
-        ];
-
-        let new_mutation = Mutation::ItemSet {
-            id: item_id,
-            list_id,
-            field: ItemField::Title("Title 2".to_string()),
-            updated_at: 103,
-        };
-
-        pending.retain(|m: &Mutation| !m.equals_for_dedup(&new_mutation));
-        pending.push(new_mutation.clone());
-
-        assert_eq!(
-            pending.len(),
-            3,
-            "Should have ItemAdd, ItemSetCompleted, and new ItemSetTitle"
-        );
-
-        let title_updates: Vec<_> = pending
-            .iter()
-            .filter(|m| {
-                matches!(
-                    m,
-                    Mutation::ItemSet {
-                        field: ItemField::Title(_),
-                        ..
-                    }
-                )
-            })
-            .collect();
-
-        assert_eq!(title_updates.len(), 1, "Should only have one title update");
-
-        match title_updates[0] {
-            Mutation::ItemSet {
-                field: ItemField::Title(title),
-                ..
-            } => {
-                assert_eq!(title, "Title 2");
-            }
-            _ => panic!("Expected ItemSetTitle"),
-        }
-    }
-
-    #[test]
-    fn test_offline_sync_scenario_simulation() {
-        // Simulate the flow when WebSocket is disconnected:
-        // 1. User adds item
-        // 2. Mutation is queued
-        // 3. User adds another item
-        // 4. Both mutations in queue
-        // 5. Deduplication prevents issues
-
-        let list_id = Uuid::new_v4();
-        let item1_id = Uuid::new_v4();
-        let item2_id = Uuid::new_v4();
-
-        let mut pending: Vec<Mutation> = Vec::new();
-
-        let mutation1 = Mutation::ItemAdd(Item {
-            id: item1_id,
-            list_id,
-            title: "Milk".to_string(),
-            completed: false,
-            position: "a0".to_string(),
-            notes: String::new(),
-            updated_at: 100,
-            field_times: shared::FieldTimes::all(100),
-        });
-
-        pending.retain(|m: &Mutation| !m.equals_for_dedup(&mutation1));
-        pending.push(mutation1.clone());
-
-        assert_eq!(pending.len(), 1, "Should have 1 mutation after first add");
-
-        let mutation2 = Mutation::ItemAdd(Item {
-            id: item2_id,
-            list_id,
-            title: "Bread".to_string(),
-            completed: false,
-            position: "a1".to_string(),
-            notes: String::new(),
-            updated_at: 101,
-            field_times: shared::FieldTimes::all(101),
-        });
-
-        pending.retain(|m: &Mutation| !m.equals_for_dedup(&mutation2));
-        pending.push(mutation2.clone());
-
-        assert_eq!(pending.len(), 2, "Should have 2 mutations after second add");
-
-        let mutation3 = Mutation::ItemSet {
-            id: item1_id,
-            list_id,
-            field: ItemField::Title("Milk (2L)".to_string()),
-            updated_at: 102,
-        };
-
-        pending.retain(|m: &Mutation| !m.equals_for_dedup(&mutation3));
-        pending.push(mutation3.clone());
-
-        assert_eq!(pending.len(), 3, "Should have 3 mutations (2 adds + 1 update)");
-
-        let mutation4 = Mutation::ItemSet {
-            id: item1_id,
-            list_id,
-            field: ItemField::Title("Milk (Organic 2L)".to_string()),
-            updated_at: 103,
-        };
-
-        pending.retain(|m: &Mutation| !m.equals_for_dedup(&mutation4));
-        pending.push(mutation4.clone());
-
-        assert_eq!(
-            pending.len(),
-            3,
-            "Should still have 3 mutations (deduped the previous title update)"
-        );
-
-        // Verify the latest title update is in the queue
-        let title_updates: Vec<_> = pending
-            .iter()
-            .filter_map(|m| match m {
-                Mutation::ItemSet {
-                    id,
-                    field: ItemField::Title(title),
-                    ..
-                } if *id == item1_id => Some(title.clone()),
-                _ => None,
-            })
-            .collect();
-
-        assert_eq!(title_updates.len(), 1);
-        assert_eq!(title_updates[0], "Milk (Organic 2L)");
-
-        Mutation::sort_by_dependency(&mut pending);
-
-        let types: Vec<_> = pending.iter().map(|m| m.mutation_type()).collect();
-        let add_count = types.iter().filter(|t| **t == "ItemAdd").count();
-        let update_count = types.iter().filter(|t| **t == "ItemSetTitle").count();
-
-        assert_eq!(add_count, 2);
-        assert_eq!(update_count, 1);
-
-        let first_update_index = types.iter().position(|t| *t == "ItemSetTitle").unwrap();
-        assert!(
-            first_update_index >= 2,
-            "ItemSetTitle should come after both ItemAdd mutations"
-        );
-    }
-
-    #[test]
-    fn test_list_update_name_dedup() {
-        let list_id = Uuid::new_v4();
-
-        let mut pending = vec![Mutation::ListSet {
-            id: list_id,
-            field: ListField::Name("Old Name".to_string()),
-            updated_at: 100,
-        }];
-
-        let new_mutation = Mutation::ListSet {
-            id: list_id,
-            field: ListField::Name("New Name".to_string()),
-            updated_at: 200,
-        };
-
-        pending.retain(|m: &Mutation| !m.equals_for_dedup(&new_mutation));
-        pending.push(new_mutation);
-
-        assert_eq!(pending.len(), 1, "ListSetName should dedup for same list id");
-        match &pending[0] {
-            Mutation::ListSet {
-                field: ListField::Name(name),
-                ..
-            } => assert_eq!(name, "New Name"),
-            _ => panic!("expected ListSetName"),
-        }
-    }
-
-    #[test]
-    fn test_list_update_position_dedup() {
-        let list_id = Uuid::new_v4();
-
-        let mut pending = vec![Mutation::ListSet {
-            id: list_id,
-            field: ListField::Position("a0".to_string()),
-            updated_at: 100,
-        }];
-
-        let new_mutation = Mutation::ListSet {
-            id: list_id,
-            field: ListField::Position("a4".to_string()),
-            updated_at: 200,
-        };
-
-        pending.retain(|m: &Mutation| !m.equals_for_dedup(&new_mutation));
-        pending.push(new_mutation);
-
-        assert_eq!(pending.len(), 1, "ListSetPosition should dedup for same list id");
-        match &pending[0] {
-            Mutation::ListSet {
-                field: ListField::Position(position),
-                ..
-            } => {
-                assert_eq!(position, "a4")
-            }
-            _ => panic!("expected ListSetPosition"),
-        }
-    }
-
-    #[test]
-    fn test_different_update_types_for_same_item_are_not_deduped() {
-        let item_id = Uuid::new_v4();
-        let list_id = Uuid::new_v4();
-
-        let title_mutation = Mutation::ItemSet {
-            id: item_id,
-            list_id,
-            field: ItemField::Title("Eggs".to_string()),
-            updated_at: 100,
-        };
-        let complete_mutation = Mutation::ItemSet {
-            id: item_id,
-            list_id,
-            field: ItemField::Completed(true),
-            updated_at: 101,
-        };
-
-        assert!(
-            !title_mutation.equals_for_dedup(&complete_mutation),
-            "ItemSetTitle and ItemSetCompleted must not dedup even for the same item id"
-        );
-
-        let mut pending = vec![title_mutation.clone()];
-        pending.retain(|m| !m.equals_for_dedup(&complete_mutation));
-        pending.push(complete_mutation);
-
-        assert_eq!(
-            pending.len(),
-            2,
-            "both mutations should survive since they target different fields"
-        );
-    }
-
-    #[test]
-    fn test_dedup_does_not_affect_different_list_ids() {
-        let list_a = Uuid::new_v4();
-        let list_b = Uuid::new_v4();
-
-        let mut pending = vec![
-            Mutation::ListSet {
-                id: list_a,
-                field: ListField::Name("List A".to_string()),
-                updated_at: 100,
-            },
-            Mutation::ListSet {
-                id: list_b,
-                field: ListField::Name("List B".to_string()),
-                updated_at: 100,
-            },
-        ];
-
-        let new_mutation = Mutation::ListSet {
-            id: list_a,
-            field: ListField::Name("List A Renamed".to_string()),
-            updated_at: 200,
-        };
-        pending.retain(|m| !m.equals_for_dedup(&new_mutation));
-        pending.push(new_mutation);
-
-        assert_eq!(pending.len(), 2, "list_b mutation should remain untouched");
-
-        let list_b_entry = pending
-            .iter()
-            .find(|m| matches!(m, Mutation::ListSet { id, field: ListField::Name(_), .. } if *id == list_b));
-        assert!(list_b_entry.is_some(), "list_b entry must still be present");
-    }
-
-    #[test]
-    fn test_dependency_sort_covers_all_mutation_types() {
-        let list_id = Uuid::new_v4();
-        let item_id = Uuid::new_v4();
-        let now = 100i64;
-
-        let mut mutations = vec![
-            Mutation::ItemDelete { id: item_id, list_id },
-            Mutation::ListDelete(list_id),
-            Mutation::ItemSet {
-                id: item_id,
-                list_id,
-                field: ItemField::Position("a2".to_string()),
-                updated_at: now,
-            },
-            Mutation::ItemSet {
-                id: item_id,
-                list_id,
-                field: ItemField::Completed(true),
-                updated_at: now,
-            },
-            Mutation::ItemSet {
-                id: item_id,
-                list_id,
-                field: ItemField::Title("Updated".to_string()),
-                updated_at: now,
-            },
-            Mutation::ItemAdd(Item {
-                id: item_id,
-                list_id,
-                title: "Item".to_string(),
-                completed: false,
-                position: "a0".to_string(),
-                notes: String::new(),
-                updated_at: now,
-                field_times: shared::FieldTimes::all(now),
-            }),
-            Mutation::ListSet {
-                id: list_id,
-                field: ListField::Position("a1".to_string()),
-                updated_at: now,
-            },
-            Mutation::ListSet {
-                id: list_id,
-                field: ListField::Name("Updated".to_string()),
-                updated_at: now,
-            },
-            Mutation::ListAdd(shared::List {
-                id: list_id,
-                name: "New List".to_string(),
-                created_at: now,
-                updated_at: now,
-                position: "a0".to_string(),
-                is_default: false,
-            }),
-        ];
-
-        Mutation::sort_by_dependency(&mut mutations);
-
-        let types: Vec<_> = mutations.iter().map(|m| m.mutation_type()).collect();
-
-        // ListAdd must be first
-        assert_eq!(types[0], "ListAdd");
-
-        // Both deletes must be last (positions 7 and 8)
-        let delete_positions: Vec<usize> = types
-            .iter()
-            .enumerate()
-            .filter(|(_, t)| **t == "ItemDelete" || **t == "ListDelete")
-            .map(|(i, _)| i)
-            .collect();
-        assert!(
-            delete_positions.iter().all(|&pos| pos >= 7),
-            "deletes should come after all other mutations, positions: {:?}",
-            delete_positions
-        );
-
-        let item_add_pos = types.iter().position(|t| *t == "ItemAdd").unwrap();
-        let first_item_update_pos = types
-            .iter()
-            .position(|t| *t == "ItemSetTitle" || *t == "ItemSetCompleted" || *t == "ItemSetPosition")
-            .unwrap();
-        assert!(item_add_pos < first_item_update_pos, "ItemAdd must precede ItemSet");
-    }
-
-    #[test]
-    fn test_db_request_has_list_crud_variants() {
-        use crate::db_service::DbRequest;
-        use shared::List;
-
-        let list = List::new("Groceries", "a0", false);
-        let list_id = list.id;
-
-        let add_req = DbRequest::AddList(list.clone());
-        let update_req = DbRequest::UpdateList(list);
-        let delete_req = DbRequest::DeleteList(list_id);
-
-        assert!(matches!(add_req, DbRequest::AddList(_)));
-        assert!(matches!(update_req, DbRequest::UpdateList(_)));
-        assert!(matches!(delete_req, DbRequest::DeleteList(_)));
-
-        // Verify the list data is preserved in the variant
-        match add_req {
-            DbRequest::AddList(l) => assert_eq!(l.name, "Groceries"),
-            _ => panic!("expected AddList"),
-        }
-        match delete_req {
-            DbRequest::DeleteList(id) => assert_eq!(id, list_id),
-            _ => panic!("expected DeleteList"),
-        }
-    }
-
-    // Before fix: create_list pushed Mutation::ListAdd directly to pending_mutations
-    // (no dedup), then delete_list pushed Mutation::ListDelete separately. If a list
-    // was created and deleted offline, both mutations would remain in the queue and the
-    // ListAdd would be sent to the server unnecessarily.
-    //
-    // After fix: both methods go through apply_unified_mutation. The cascade cleanup in
-    // delete_list (still present) removes the prior ListAdd, and apply_unified_mutation
-    // then enqueues ListDelete. Net result: only ListDelete remains.
-    //
-    // This test simulates that exact sequence using the pure queue-manipulation logic
-    // and verifies the correct final state.
-    #[test]
-    fn test_offline_create_then_delete_leaves_only_list_delete() {
-        use shared::{Item, List, Mutation};
-        use uuid::Uuid;
-
-        let list_id = Uuid::new_v4();
-        let item_id = Uuid::new_v4();
-        let now = 100i64;
-
-        let list = List {
-            id: list_id,
-            name: "Groceries".to_string(),
-            created_at: now,
-            updated_at: now,
-            position: "a0".to_string(),
-            is_default: false,
-        };
-        let item = Item {
-            id: item_id,
-            list_id,
-            title: "Milk".to_string(),
-            completed: false,
-            position: "a0".to_string(),
-            notes: String::new(),
-            updated_at: now,
-            field_times: shared::FieldTimes::all(now),
-        };
-
-        // --- Simulate old create_list: direct push without dedup ---
-        let mut old_pending: Vec<Mutation> = Vec::new();
-        old_pending.push(Mutation::ListAdd(list.clone()));
-        old_pending.push(Mutation::ItemAdd(item.clone()));
-
-        // --- Simulate old delete_list: cascade cleanup + direct push ---
-        let items_snapshot = [item.clone()];
-        old_pending.retain(|mutation| match mutation {
-            Mutation::ListAdd(l) => l.id != list_id,
-            Mutation::ListSet { id, .. } => *id != list_id,
-            Mutation::ListDelete(id) => *id != list_id,
-            Mutation::ItemAdd(i) => i.list_id != list_id,
-            Mutation::ItemSet { id, .. } => items_snapshot
-                .iter()
-                .find(|i| i.id == *id)
-                .map(|i| i.list_id != list_id)
-                .unwrap_or(true),
-            Mutation::ItemDelete { .. } => true,
-        });
-        // Old code: direct push (no dedup against ListDelete)
-        old_pending.push(Mutation::ListDelete(list_id));
-
-        // --- Simulate new delete_list: cascade cleanup + apply_unified_mutation dedup ---
-        let mut new_pending: Vec<Mutation> = Vec::new();
-        new_pending.push(Mutation::ListAdd(list.clone()));
-        new_pending.push(Mutation::ItemAdd(item.clone()));
-
-        new_pending.retain(|mutation| match mutation {
-            Mutation::ListAdd(l) => l.id != list_id,
-            Mutation::ListSet { id, .. } => *id != list_id,
-            Mutation::ListDelete(id) => *id != list_id,
-            Mutation::ItemAdd(i) => i.list_id != list_id,
-            Mutation::ItemSet { id, .. } => items_snapshot
-                .iter()
-                .find(|i| i.id == *id)
-                .map(|i| i.list_id != list_id)
-                .unwrap_or(true),
-            Mutation::ItemDelete { .. } => true,
-        });
-        // New code: apply_unified_mutation dedup then push
-        let delete_mutation = Mutation::ListDelete(list_id);
-        new_pending.retain(|m| !m.equals_for_dedup(&delete_mutation));
-        new_pending.push(delete_mutation);
-
-        // Both paths leave only ListDelete in the queue after cleanup
-        assert_eq!(old_pending.len(), 1);
-        assert_eq!(new_pending.len(), 1);
-        assert!(matches!(old_pending[0], Mutation::ListDelete(_)));
-        assert!(matches!(new_pending[0], Mutation::ListDelete(_)));
-
-        // Key difference: the old create_list had no dedup at the point of pushing ListAdd.
-        // Simulate old create_list called twice for the same list_id (e.g. a retry):
-        let dup_pending: Vec<Mutation> = vec![
-            Mutation::ListAdd(list.clone()),
-            Mutation::ListAdd(list.clone()), // duplicate, old code allows this
-        ];
-        assert_eq!(dup_pending.len(), 2, "old direct-push allows duplicates");
-
-        // New code (apply_unified_mutation) deduplicates:
-        let add_mutation = Mutation::ListAdd(list.clone());
-        let mut deduped: Vec<Mutation> = Vec::new();
-        deduped.push(Mutation::ListAdd(list.clone()));
-        deduped.retain(|m| !m.equals_for_dedup(&add_mutation));
-        deduped.push(add_mutation);
-        assert_eq!(deduped.len(), 1, "apply_unified_mutation deduplicates ListAdd");
-    }
-}
-
-#[cfg(all(test, target_arch = "wasm32"))]
-mod wasm_tests {
-    use super::*;
-    use wasm_bindgen_test::*;
-
-    wasm_bindgen_test_configure!(run_in_browser);
-
-    // Note: Full integration tests would require mocking DbService and WebSocketService
-    // These tests verify the core logic that doesn't depend on external services
-
-    #[wasm_bindgen_test]
-    fn test_mutations_equal_wasm() {
-        let item_id = Uuid::new_v4();
-        let list_id = Uuid::new_v4();
-
-        let mutation1 = Mutation::ItemAdd(Item {
-            id: item_id,
-            list_id,
-            title: "Item".to_string(),
-            completed: false,
-            position: "a0".to_string(),
-            notes: String::new(),
-            updated_at: 100,
-            field_times: shared::FieldTimes::all(100),
-        });
-
-        let mutation2 = Mutation::ItemAdd(Item {
-            id: item_id,
-            list_id,
-            title: "Item Modified".to_string(),
-            completed: true,
-            position: "a1".to_string(),
-            notes: String::new(),
-            updated_at: 200,
-            field_times: shared::FieldTimes::all(200),
-        });
-
-        assert!(
-            mutation1.equals_for_dedup(&mutation2),
-            "Mutations with same item ID should be equal for deduplication"
-        );
-    }
-
-    #[wasm_bindgen_test]
-    fn test_sort_mutations_by_dependency_wasm() {
-        let list_id = Uuid::new_v4();
-        let item_id = Uuid::new_v4();
-
-        let mut mutations = vec![
-            Mutation::ItemAdd(Item {
-                id: item_id,
-                list_id,
-                title: "Item".to_string(),
-                completed: false,
-                position: "a0".to_string(),
-                notes: String::new(),
-                updated_at: 100,
-                field_times: shared::FieldTimes::all(100),
-            }),
-            Mutation::ListAdd(List {
-                id: list_id,
-                name: "List".to_string(),
-                created_at: 100,
-                updated_at: 100,
-                position: "a0".to_string(),
-                is_default: false,
-            }),
-        ];
-
-        Mutation::sort_by_dependency(&mut mutations);
-
-        assert_eq!(
-            mutations[0].mutation_type(),
-            "ListAdd",
-            "ListAdd must come before ItemAdd"
-        );
-        assert_eq!(
-            mutations[1].mutation_type(),
-            "ItemAdd",
-            "ItemAdd must come after its list"
-        );
-    }
-
-    #[wasm_bindgen_test]
-    fn test_deduplication_logic_wasm() {
-        let item_id = Uuid::new_v4();
-        let list_id = Uuid::new_v4();
-
-        let mut pending = vec![Mutation::ItemSet {
-            id: item_id,
-            list_id,
-            field: ItemField::Title("Old Title".to_string()),
-            updated_at: 1,
-        }];
-
-        let new_mutation = Mutation::ItemSet {
-            id: item_id,
-            list_id,
-            field: ItemField::Title("New Title".to_string()),
-            updated_at: 2,
-        };
-
-        pending.retain(|m: &Mutation| !m.equals_for_dedup(&new_mutation));
-        pending.push(new_mutation);
-
-        assert_eq!(pending.len(), 1, "Should have deduplicated");
-
-        match &pending[0] {
-            Mutation::ItemSet {
-                field: ItemField::Title(title),
-                ..
-            } => {
-                assert_eq!(title, "New Title", "Should have the new title");
-            }
-            _ => panic!("Expected ItemSetTitle"),
-        }
     }
 }

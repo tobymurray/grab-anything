@@ -1,4 +1,4 @@
-import { test, expect, navigateToList, addItem, getState, apiCreateListWithToken, seedListWithToken, waitForApp } from "../fixtures/base";
+import { test, expect, navigateToList, addItem, getState, getTokenForList, apiCreateListWithToken, seedListWithToken, waitForApp } from "../fixtures/base";
 import { v4 as uuidv4 } from "uuid";
 
 test.describe("Offline behavior", () => {
@@ -71,5 +71,27 @@ test.describe("Offline behavior", () => {
     const found = items.some((i) => i.title === "Queued item");
     expect(found, `"Queued item" not found in server items: ${JSON.stringify(items)}`).toBe(true);
     await snap("offline-sync-resolved");
+  });
+});
+
+test.describe("Something in front of the server answers instead of it", () => {
+  // In WebKit, page.route does not see requests from a page a service worker controls.
+  test.use({ serviceWorkers: "block" });
+
+  test("its 404 does not make the device drop a list", async ({ page }) => {
+    const listId = await navigateToList(page, "Kept");
+    await addItem(page, "Milk");
+    await expect.poll(() => getTokenForList(page, listId)).not.toBeNull();
+
+    await page.route("**/api/sync", (route) =>
+      route.fulfill({ status: 404, contentType: "text/html", body: "<h1>404 Not Found</h1>" })
+    );
+    const answered = page.waitForResponse((r) => r.url().endsWith("/api/sync") && r.status() === 404);
+    await page.reload();
+    await answered;
+    // Dropping the list would follow the answer, with nothing on screen to wait for.
+    await page.waitForTimeout(1_000);
+    await expect(page.locator("li.item .summary-text")).toHaveText(["Milk"]);
+    expect(await getTokenForList(page, listId)).not.toBeNull();
   });
 });

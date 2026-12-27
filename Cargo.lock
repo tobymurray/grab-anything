@@ -771,6 +771,7 @@ dependencies = [
  "serde-wasm-bindgen",
  "serde_json",
  "shared",
+ "sync-core",
  "uuid",
  "wasm-bindgen",
  "wasm-bindgen-futures",
@@ -2714,6 +2715,21 @@ dependencies = [
  "proc-macro2",
  "quote",
  "unicode-ident",
+]
+
+[[package]]
+name = "sync-core"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "backend",
+ "proptest",
+ "serde_json",
+ "shared",
+ "sqlx",
+ "tokio",
+ "tower",
+ "uuid",
 ]
 
 [[package]]

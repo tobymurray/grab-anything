@@ -1,4 +1,5 @@
 import { v4 as uuidv4 } from "uuid";
+import type { Page } from "@playwright/test";
 import { test, expect, navigateToList, addItem, apiCreateListWithToken, backendUrl, waitForApp } from "../fixtures/base";
 
 /**
@@ -129,6 +130,7 @@ test("closing the page while a list is being stored does not hide its items afte
     const put = IDBObjectStore.prototype.put;
     IDBObjectStore.prototype.put = function (...args: Parameters<typeof put>) {
       closed ||= this.name === "store";
+      if (closed) document.documentElement.dataset.closed = "";
       if (closed) throw new DOMException("closed", "AbortError");
       return put.apply(this, args);
     };
@@ -137,11 +139,86 @@ test("closing the page while a list is being stored does not hide its items afte
   await page.locator("button.join-accept").click();
   const titles = page.locator("li.item .summary-text");
   await expect(titles).toHaveText(["Milk"], { timeout: 15_000 });
-  const cursor = () => page.evaluate((id) => JSON.parse(localStorage.getItem("sync_cursors:v2") ?? "{}")[id], listId);
-  await expect.poll(cursor).toBeGreaterThan(0);
+  await expect(page.locator("html[data-closed]")).toBeAttached();
 
   await page.evaluate(() => sessionStorage.setItem("reopened", "1"));
   await page.goto(`/list/${listId}`);
   await expect(titles).toHaveText(["Milk"], { timeout: 15_000 });
   await context.close();
+});
+
+test.describe("The disk is full", () => {
+  // In WebKit, page.route does not see requests from a page a service worker controls.
+  test.use({ serviceWorkers: "block" });
+
+  // A browser may only notice that when it commits, after every request has succeeded.
+  test.beforeEach(async ({ page }) => {
+    await page.addInitScript(() => {
+      const put = IDBObjectStore.prototype.put;
+      IDBObjectStore.prototype.put = function (...args: Parameters<typeof put>) {
+        const request = put.apply(this, args);
+        if (this.name !== "store" || !sessionStorage.getItem("full")) return request;
+        const items = this;
+        const undo = () => {
+          items.count().onsuccess = () => {
+            document.documentElement.dataset.full = "";
+            items.transaction.abort();
+          };
+        };
+        // Runs after the app's own handler, which it sets once `put` has returned.
+        queueMicrotask(() => request.addEventListener("success", undo));
+        return request;
+      };
+    });
+  });
+
+  const titles = (page: Page) => page.locator("li.item .summary-text");
+
+  async function fillDisk(page: Page) {
+    // The writes for what is already on screen come first.
+    await page.waitForTimeout(2_000);
+    await page.evaluate(() => sessionStorage.setItem("full", "1"));
+  }
+
+  async function reopen(page: Page) {
+    await expect(page.locator("html[data-full]")).toBeAttached();
+    // What follows a failed write, on the device and from the server, leaves nothing on screen.
+    await page.waitForTimeout(1_000);
+    await page.evaluate(() => sessionStorage.removeItem("full"));
+    await page.reload();
+  }
+
+  test("someone else's item that could not be stored is fetched again", async ({ page }) => {
+    const listId = uuidv4();
+    const token = await apiCreateListWithToken(listId, "Shared");
+    const add = async (title: string, position: string) => {
+      const item = { id: uuidv4(), list_id: listId, title, completed: false, position, updated_at: 1000 };
+      const response = await fetch(backendUrl("sync"), {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+        body: JSON.stringify({ mutations: [{ ItemAdd: item }], since: null, protocol: 3 }),
+      });
+      expect(response.status).toBe(200);
+    };
+    await add("Milk", "a0");
+    await page.goto(`/join#${token}`);
+    await page.locator("button.join-accept").click();
+    await expect(titles(page)).toHaveText(["Milk"], { timeout: 15_000 });
+
+    await fillDisk(page);
+    await add("Bread", "a1");
+    await expect(titles(page)).toHaveText(["Milk", "Bread"]);
+    await reopen(page);
+    await expect(titles(page)).toHaveText(["Milk", "Bread"], { timeout: 10_000 });
+  });
+
+  test("an item that was sent but could not be stored is there when reopened offline", async ({ page }) => {
+    await navigateToList(page, "Mine");
+    await addItem(page, "Milk");
+    await fillDisk(page);
+    await addItem(page, "Bread");
+    await page.route("**/api/**", (route) => route.abort());
+    await reopen(page);
+    await expect(titles(page)).toHaveText(["Milk", "Bread"], { timeout: 10_000 });
+  });
 });

@@ -153,6 +153,13 @@ pub async fn create_list(
         return Ok(Json(list));
     }
 
+    // Without token checks every device gets every list, and may change it.
+    if auth_bypassed(&state)
+        && let Some(existing) = state.db.get_list(req.list_id).await?
+    {
+        return Ok(Json(existing));
+    }
+
     match verify_token(state.db.pool(), &req.token).await {
         Ok(info) if info.list_id == req.list_id => {
             let existing = state.db.get_list(req.list_id).await?.ok_or(ApiError::NotFound)?;
