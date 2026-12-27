@@ -72,12 +72,14 @@ sudo grab-anything-restore /srv/grab-anything/data/backups/daily/<time>.db.gz
 
 A restore saves the current database as `backups/before-restore-<time>.db` first, and puts it
 back if the backend does not start. If the current database cannot be read, its files are kept in
-`before-restore-<time>.db.raw` instead and are not put back. Devices then refetch each list: items added since the
-backup disappear from them, while newer edits to items that are in the backup stay on the
-device that has them. Lists and shares created since the backup stop syncing; devices can still
-edit those lists, and nothing tells them that the edits stay unsent. **Access revoked since the backup works
-again, so revoke it again.** Items deleted since then come back, and so do lists, but a device that
-had already dropped such a list needs a share link to open it.
+`before-restore-<time>.db.raw` instead and are not put back.
+
+Devices then refetch each list: items added since the backup disappear from them, while newer edits
+to items that are in the backup stay on the device that has them. Lists and shares created since the
+backup stop syncing; devices can still edit those lists, and nothing tells them that the edits stay
+unsent. **Access revoked since the backup works again, so revoke it again.** Items deleted since
+then come back, and so do lists, but a device that had already dropped such a list needs a share
+link to open it.
 
 ## Roll back by hand
 

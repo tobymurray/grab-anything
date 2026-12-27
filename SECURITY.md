@@ -43,7 +43,8 @@ This means no sign-up and no identity data on the server. The price:
   so knowing a list's id is never enough to claim it.
 - **Limits.** Requests and open sockets are capped per client address, bodies and WebSocket
   messages by size, and silent sockets are closed (`rate_limit.rs`, `router.rs`, `state.rs`; the
-  settings are in [.env.example](./.env.example)). `Mutation::validate` bounds names, titles and notes.
+  settings are in [.env.example](./.env.example)). `Mutation::validate` bounds names, titles and
+  notes.
 - **The app** hides editing on lists it may only read, and on those whose tokens were all refused
   as revoked or expired. That is convenience; the server enforces it.
 - **Other websites** cannot act for a user: there is no cookie to abuse, and `CORS_ORIGINS` limits

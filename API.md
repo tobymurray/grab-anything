@@ -36,9 +36,9 @@ endpoint lists all lists. [SECURITY.md](./SECURITY.md) describes the model and i
 | `DELETE /api/tokens/revoke` | write | Revokes the token presented |
 
 The frontend uses `POST /api/lists`, `/api/sync`, `/api/ws` and the token endpoints except
-`/api/tokens/revoke`. The item endpoints and `GET /api/lists` are for scripts and tests; a deploy
-waits for its commit in `/api/versions`. Changes made through them are
-logged and broadcast like any other, with `device_id` `"api"`.
+`/api/tokens/revoke`. A deploy waits for its commit in `/api/versions`. The item endpoints and
+`GET /api/lists` are for scripts and tests; changes made through the item endpoints are logged and
+broadcast like any other, with `device_id` `"api"`.
 
 ### Creating a list
 
@@ -58,8 +58,8 @@ cannot be deleted, and answers a second one with 200 **without storing it**.
 
 `tokens/authorized` returns the raw token once; the server keeps only a hash. `expires_at` is
 optional and must be in the future. Listing tokens returns metadata only, with `is_current` on
-the token that made the request. Revoking a token by its id succeeds even if it already was revoked. A token id that
-belongs to another list is `NOT_FOUND`.
+the token that made the request. Revoking a token by its id succeeds even if it already was
+revoked. A token id that belongs to another list is `NOT_FOUND`.
 
 ## Errors
 
@@ -144,8 +144,8 @@ the snapshot lacks, except those it has unsent changes for. A read-only list is 
 With `BOOTSTRAP_AUTH=off` there is no token to name a list: `since` and `cursor` count over all
 lists together, and there are no snapshots. `GET /api/lists` and `GET /api/items` then return
 everything, and `POST /api/items` is refused. A WebSocket gets every change without sending `Auth`,
-and no `AuthAck`. `tokens/authorized`, `/api/tokens/info` and
-`/api/tokens/revoke` still need a valid token.
+and no `AuthAck`. `tokens/authorized`, `/api/tokens/info` and `/api/tokens/revoke` still need a
+valid token.
 
 ### Retained history
 

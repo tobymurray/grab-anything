@@ -120,8 +120,8 @@ of type names in the SQL of `Database::compact`, and `PROTOCOL_VERSION`.
   hiding the page.
 - `calculate_reorder_position` needs exactly the rows on screen, in order. Any other slice puts the
   item in the wrong place.
-- **Never move a row that has the focus in the DOM**: the browser drops the focus, and with it whatever
-  is typed next. Leptos's keyed `<For>` would, so its `rows` keep their old order
+- **Never move a row that has the focus in the DOM**: the browser drops the focus, and with it
+  whatever is typed next. Leptos's keyed `<For>` would, so its `rows` keep their old order
   (`keep_rows_in_place`), and `arrange_rows` moves the other rows around the focused one. Focusing
   again afterwards is not enough: it saves the draft in Chromium and breaks an IME composition.
 
