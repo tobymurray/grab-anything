@@ -242,3 +242,33 @@ test("a tab does not rewrite the queue all tabs share for a change that is not i
   await expect.poll(written).toContain("sync_cursors");
   expect(await written()).not.toContain(QUEUE);
 });
+
+test("an edit does not write back what the storage all tabs share already holds", async ({ page }) => {
+  const listId = uuidv4();
+  const token = await apiCreateListWithToken(listId, "Shared");
+  await page.goto("/");
+  await waitForApp(page);
+  await seedListWithToken(page, listId, "Shared", token);
+  await page.goto(`/list/${listId}`);
+  await page.waitForSelector('.todoapp[data-ws-state="authenticated"]', { timeout: 15_000 });
+  await addItem(page, "First");
+  await expect.poll(() => queue(page)).toBe("[]");
+  await page.waitForTimeout(500);
+
+  await page.evaluate(() => {
+    const setItem = Storage.prototype.setItem;
+    Storage.prototype.setItem = function (key: string, value: string) {
+      const written = document.documentElement.dataset;
+      if (this.getItem(key) === value) written.unchanged = `${written.unchanged ?? ""} ${key}`;
+      else written.keys = `${written.keys ?? ""} ${key}`;
+      setItem.call(this, key, value);
+    };
+  });
+  await addItem(page, "Second");
+  const written = (what: string) => page.evaluate((what) => document.documentElement.dataset[what] ?? "", what);
+  await expect.poll(() => written("keys")).toContain("sync_cursors");
+  await expect.poll(() => queue(page)).toBe("[]");
+  await page.waitForTimeout(500);
+  expect(await written("keys")).toContain(QUEUE);
+  expect(await written("unchanged")).toBe("");
+});

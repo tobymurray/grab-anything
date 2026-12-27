@@ -642,6 +642,11 @@ mod tests {
             removed: vec![ours.clone()],
             added: vec![new.clone()],
         };
-        assert_eq!(change.apply_to(vec![ours, theirs.clone()]), [theirs, new]);
+        assert_eq!(
+            change.apply_to(vec![ours, theirs.clone()]),
+            [theirs.clone(), new.clone()]
+        );
+        let stored = vec![new, theirs];
+        assert_eq!(change.apply_to(stored.clone()), stored, "nothing to change");
     }
 }

@@ -175,10 +175,8 @@ impl ItemStore {
         if effects.items_changed {
             self.items.set(self.core.with_value(|c| c.items().to_vec()));
         }
-        if !effects.queue.is_empty() {
-            // Only adds: a change leaves the stored queue together with its outcome being stored.
-            journal_write(&effects.queue.add_to(journal_read()));
-        }
+        // Only adds: a change leaves the stored queue together with its outcome being stored.
+        journal_update(|stored| effects.queue.add_to(stored));
         if !effects.save.is_empty() || !effects.queue.is_empty() {
             self.db.with_value(|db| db.save(effects.save, effects.queue));
         }
@@ -1148,17 +1146,16 @@ fn cursors_read() -> Cursors {
         .unwrap_or_default()
 }
 
-/// Like [`journal_change`], leaves storage alone if there is nothing to change: another tab may write to
+/// Like [`journal_change`], leaves storage alone if nothing in it changes: another tab may write to
 /// it between the read and the write.
 pub(crate) fn cursors_change(changes: &[CursorChange]) {
-    if changes.is_empty() {
-        return;
-    }
-    let mut cursors = cursors_read();
+    let stored = cursors_read();
+    let mut cursors = stored.clone();
     for change in changes {
         change.apply_to(&mut cursors);
     }
-    if let Some(storage) = local_storage()
+    if cursors != stored
+        && let Some(storage) = local_storage()
         && let Ok(json) = serde_json::to_string(&cursors)
     {
         let _ = storage.set_item(CURSORS_KEY, &json);
@@ -1218,19 +1215,19 @@ fn claim_write(list_id: Uuid, token: &str) {
 
 const PENDING_JOURNAL_KEY: &str = "pending_mutations_journal:v1";
 
-fn journal_write(queue: &[Mutation]) {
-    if let Some(storage) = local_storage()
-        && let Ok(json) = serde_json::to_string(queue)
+fn journal_update(change: impl FnOnce(Vec<Mutation>) -> Vec<Mutation>) {
+    let stored = journal_read();
+    let queue = change(stored.clone());
+    if queue != stored
+        && let Some(storage) = local_storage()
+        && let Ok(json) = serde_json::to_string(&queue)
     {
         let _ = storage.set_item(PENDING_JOURNAL_KEY, &json);
     }
 }
 
 pub(crate) fn journal_change(change: &QueueChange) {
-    if change.is_empty() {
-        return;
-    }
-    journal_write(&change.apply_to(journal_read()));
+    journal_update(|stored| change.apply_to(stored));
 }
 
 fn journal_read() -> Vec<Mutation> {

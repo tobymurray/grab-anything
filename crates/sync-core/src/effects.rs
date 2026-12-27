@@ -69,8 +69,11 @@ impl QueueChange {
     }
 
     pub fn add_to(&self, mut stored: Vec<Mutation>) -> Vec<Mutation> {
-        stored.retain(|m| !self.added.contains(m));
-        stored.extend_from_slice(&self.added);
+        for m in &self.added {
+            if !stored.contains(m) {
+                stored.push(m.clone());
+            }
+        }
         stored
     }
 }
