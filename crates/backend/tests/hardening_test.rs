@@ -196,8 +196,8 @@ async fn sync_accepts_a_body_larger_than_the_default_limit() {
         "id": item_id, "list_id": list_id, "title": "Milk", "completed": false, "position": "a0", "updated_at": 1
     }})];
     for i in 0..400 {
-        mutations.push(serde_json::json!({ "ItemSetComplete": {
-            "id": item_id, "list_id": list_id, "completed": i % 2 == 0, "updated_at": 2 + i
+        mutations.push(serde_json::json!({ "ItemSet": {
+            "id": item_id, "list_id": list_id, "field": { "Completed": i % 2 == 0 }, "updated_at": 2 + i
         }}));
     }
     let body = serde_json::json!({ "mutations": mutations, "since": null, "device_id": "d" });

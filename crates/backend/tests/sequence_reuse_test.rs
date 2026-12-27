@@ -11,7 +11,7 @@ use backend::{
     state::AppState,
 };
 use serde_json::{Value, json};
-use shared::{Item, List, Mutation, Permission, fractional};
+use shared::{Item, ItemField, List, Mutation, Permission, fractional};
 use tower::ServiceExt;
 use uuid::Uuid;
 
@@ -130,10 +130,10 @@ async fn edits_after_compaction_drops_the_newest_row_reach_a_current_device() {
     let (app, state) = server(db);
     let t = token(&state, id).await;
     let gone = add(id, "gone");
-    let late = Mutation::ItemSetComplete {
+    let late = Mutation::ItemSet {
         id: gone.target_id(),
         list_id: id,
-        completed: true,
+        field: ItemField::Completed(true),
         updated_at: 9,
     };
     let delete = Mutation::ItemDelete {
@@ -169,10 +169,10 @@ async fn edits_after_compaction_drops_a_losing_newest_row_reach_a_current_device
     let list_id = Uuid::new_v4();
     let milk = Item::new_with_timestamp(list_id, "Milk", "a0", 100);
     let id = milk.id;
-    let title = |title: &str, updated_at| Mutation::ItemUpdateTitle {
+    let title = |title: &str, updated_at| Mutation::ItemSet {
         id,
         list_id,
-        title: title.into(),
+        field: ItemField::Title(title.into()),
         updated_at,
     };
     for m in [
@@ -186,10 +186,10 @@ async fn edits_after_compaction_drops_a_losing_newest_row_reach_a_current_device
     let cursor = db.list_cursor(list_id).await.unwrap();
     db.compact(COMPACT_AFTER_MS + 2, COMPACT_AFTER_MS, 0).await.unwrap();
 
-    let tick = Mutation::ItemSetComplete {
+    let tick = Mutation::ItemSet {
         id,
         list_id,
-        completed: true,
+        field: ItemField::Completed(true),
         updated_at: 400,
     };
     db.apply_mutation(&tick, COMPACT_AFTER_MS + 3, "peer", 0).await.unwrap();
