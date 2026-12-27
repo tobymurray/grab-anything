@@ -383,7 +383,8 @@ pub async fn sync_mutations(
             let items = state.db.get_all_items().await?;
             mutations.extend(lists.iter().map(|l| Mutation::ListAdd(l.to_list())));
             mutations.extend(items.iter().map(|i| Mutation::ItemAdd(i.to_item())));
-            log.retain(|m| matches!(m, Mutation::ListDelete(_) | Mutation::ItemDelete { .. }));
+            // The rest of the log stays: an add does nothing to a list or item the device still holds.
+            log.retain(|m| !matches!(m, Mutation::ListAdd(_) | Mutation::ItemAdd(_)));
         }
         mutations.extend(log);
         mutations.extend(already_deleted);

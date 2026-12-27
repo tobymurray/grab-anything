@@ -207,6 +207,20 @@ async fn compaction_keeps_one_update_per_field_and_everything_else() {
     assert_eq!(log.last(), Some(&kept_whatever_happens));
 }
 
+/// What a device without a cursor is sent.
+async fn first_sync(state: AppState) -> Vec<Mutation> {
+    let body = serde_json::json!({ "mutations": [], "since": null, "protocol": shared::PROTOCOL_VERSION });
+    let request = Request::post("/api/sync")
+        .header("content-type", "application/json")
+        .body(Body::from(body.to_string()))
+        .unwrap();
+    let app = build_router(state, RouterOptions::default());
+    let response = app.oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    serde_json::from_slice::<SyncResponse>(&body).unwrap().mutations
+}
+
 #[tokio::test]
 async fn without_token_checks_a_new_device_gets_what_the_log_no_longer_holds() {
     let mut state = AppState::new(Database::new(":memory:").await.unwrap());
@@ -225,19 +239,41 @@ async fn without_token_checks_a_new_device_gets_what_the_log_no_longer_holds() {
     db.apply_mutation(&rename, COMPACT_AFTER_MS, "d", 0).await.unwrap();
     assert_eq!(db.mutations_after_any_list(0).await.unwrap().len(), 1);
 
-    let body = serde_json::json!({ "mutations": [], "since": null, "protocol": shared::PROTOCOL_VERSION });
-    let request = Request::post("/api/sync")
-        .header("content-type", "application/json")
-        .body(Body::from(body.to_string()))
-        .unwrap();
-    let app = build_router(state, RouterOptions::default());
-    let response = app.oneshot(request).await.unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
-    let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
-    let response: SyncResponse = serde_json::from_slice(&body).unwrap();
-
     let mut device = State::default();
-    for mutation in &response.mutations {
+    for mutation in &first_sync(state).await {
+        device.apply(mutation);
+    }
+    assert_eq!(device.sorted(), on_server(&db).await);
+}
+
+#[tokio::test]
+async fn without_token_checks_a_device_that_lost_its_cursor_gets_changes_to_what_it_still_holds() {
+    let mut state = AppState::new(Database::new(":memory:").await.unwrap());
+    state.auth_required = false;
+    let db = state.db.clone();
+    let mut device = State::default();
+    for m in setup() {
+        db.apply_mutation(&m, 0, "d", 0).await.unwrap();
+        device.apply(&m);
+    }
+    let missed = [
+        Mutation::ItemSet {
+            id: ITEMS[0],
+            list_id: LISTS[0],
+            field: ItemField::Title("renamed".into()),
+            updated_at: 200,
+        },
+        Mutation::ListSet {
+            id: LISTS[0],
+            field: ListField::Name("renamed".into()),
+            updated_at: 200,
+        },
+    ];
+    for m in &missed {
+        db.apply_mutation(m, 0, "d", 0).await.unwrap();
+    }
+
+    for mutation in &first_sync(state).await {
         device.apply(mutation);
     }
     assert_eq!(device.sorted(), on_server(&db).await);
