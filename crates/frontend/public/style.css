@@ -1060,6 +1060,10 @@ textarea:focus-visible,
     transform: translateY(1px);
 }
 
+.share-panel {
+    cursor: auto;
+}
+
 /* Join / share-link accept page */
 .join-view {
     min-height: 100vh;
@@ -1247,6 +1251,20 @@ textarea:focus-visible,
     font-size: 14px;
     background: white;
     color: #1f2937;
+}
+
+.access-share-help {
+    flex-basis: 100%;
+    font-size: 13px;
+    color: #4b5563;
+    line-height: 1.4;
+}
+
+.access-share-help.full-control {
+    padding: 8px 10px;
+    border-radius: 6px;
+    background: #fef2f2;
+    color: #991b1b;
 }
 
 .access-create {

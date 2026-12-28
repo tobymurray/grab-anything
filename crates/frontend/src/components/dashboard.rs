@@ -2,9 +2,8 @@ use leptos::prelude::*;
 use leptos_router::hooks::use_navigate;
 use shared::List;
 use uuid::Uuid;
-use wasm_bindgen_futures;
 
-use crate::store::ItemStore;
+use crate::{components::share_form::ShareForm, store::ItemStore};
 
 #[component]
 pub fn Dashboard(store: ItemStore) -> impl IntoView {
@@ -73,18 +72,6 @@ pub fn Dashboard(store: ItemStore) -> impl IntoView {
     }
 }
 
-/// The dashboard's one-click share link is a write link that expires after a week; the
-/// list's Access panel offers other permissions and lifetimes.
-const QUICK_SHARE_TTL_MS: i64 = 7 * 24 * 60 * 60 * 1_000;
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ShareState {
-    Idle,
-    Working,
-    Copied,
-    Error,
-}
-
 #[component]
 fn ListCard(list: List, store: ItemStore, #[prop(into)] is_current: Signal<bool>) -> impl IntoView {
     let list_id = list.id;
@@ -119,7 +106,9 @@ fn ListCard(list: List, store: ItemStore, #[prop(into)] is_current: Signal<bool>
             .with(|items| items.iter().filter(|item| item.list_id == list_id).count())
     };
 
-    let share_state = RwSignal::new(ShareState::Idle);
+    let sharing = RwSignal::new(false);
+    let share_button = NodeRef::<leptos::html::Button>::new();
+    let share_panel_id = StoredValue::new(format!("share-{list_id}"));
     let delete_confirmation = RwSignal::new(false);
     let navigate = use_navigate();
     let open_list = move || {
@@ -176,50 +165,38 @@ fn ListCard(list: List, store: ItemStore, #[prop(into)] is_current: Signal<bool>
                     <button
                         type="button"
                         class="share-button"
+                        node_ref=share_button
                         aria-label=share_label
+                        aria-expanded=move || sharing.get().to_string()
+                        aria-controls=share_panel_id.get_value()
                         on:click=move |ev| {
                             ev.stop_propagation();
-                            if share_state.get() == ShareState::Working { return; }
-                            share_state.set(ShareState::Working);
-                            store.mint_share_token(list_id, "write", Some(QUICK_SHARE_TTL_MS), move |result| {
-                                match result {
-                                    Ok(token) => {
-                                        let origin = web_sys::window()
-                                            .and_then(|w| w.location().origin().ok())
-                                            .unwrap_or_default();
-                                        let join_url = crate::components::join_view::join_url(&origin, &token);
-                                        if let Some(window) = web_sys::window() {
-                                            let clipboard = window.navigator().clipboard();
-                                            let promise = clipboard.write_text(&join_url);
-                                            leptos::task::spawn_local(async move {
-                                                let _ = wasm_bindgen_futures::JsFuture::from(promise).await;
-                                                share_state.set(ShareState::Copied);
-                                                gloo_timers::future::TimeoutFuture::new(2_000).await;
-                                                share_state.set(ShareState::Idle);
-                                            });
-                                        } else {
-                                            share_state.set(ShareState::Copied);
-                                        }
-                                    }
-                                    Err(_) => {
-                                        share_state.set(ShareState::Error);
-                                        leptos::task::spawn_local(async move {
-                                            gloo_timers::future::TimeoutFuture::new(2_000).await;
-                                            share_state.set(ShareState::Idle);
-                                        });
-                                    }
-                                }
-                            });
+                            sharing.update(|open| *open = !*open);
                         }
                     >
-                        {move || match share_state.get() {
-                            ShareState::Working => "Sharing...",
-                            ShareState::Copied => "Copied!",
-                            ShareState::Error => "Error",
-                            ShareState::Idle => "Share",
-                        }}
+                        "Share"
                     </button>
                 </Show>
+                <div
+                    id=share_panel_id.get_value()
+                    class="share-panel"
+                    class:hidden=move || !sharing.get() || read_only.get()
+                    role="group"
+                    aria-label=share_label
+                    on:click=move |ev| ev.stop_propagation()
+                    on:keydown=move |ev| {
+                        if ev.key() == "Escape" {
+                            sharing.set(false);
+                            if let Some(button) = share_button.get() {
+                                let _ = button.focus();
+                            }
+                        }
+                    }
+                >
+                    <Show when=move || sharing.get() && !read_only.get()>
+                        <ShareForm store=store list_id=Signal::stored(list_id) />
+                    </Show>
+                </div>
             </div>
 
             <Show when=move || read_only.get() || !is_default>

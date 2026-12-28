@@ -205,7 +205,7 @@ test.describe("List bootstrap under enforced auth", () => {
     const sharedRow = page.locator(".access-row", { hasText: "shared link" });
     await sharedRow.locator("button.access-revoke").click();
     await expect(sharedRow).toHaveClass(/revoked/, { timeout: 15_000 });
-    await expect(page.locator(".reorder-live")).toContainText("Revoked read access for shared link");
+    await expect(page.locator(".reorder-live")).toContainText("Revoked read-only access for shared link");
 
     const afterwards = await fetch(backendUrl("items"), { headers: { Authorization: `Bearer ${sharedToken}` } });
     expect(afterwards.status).toBe(403);

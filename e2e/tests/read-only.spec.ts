@@ -1,4 +1,4 @@
-import type { Browser, Page } from "@playwright/test";
+import type { Browser, Locator, Page } from "@playwright/test";
 import { v4 as uuidv4 } from "uuid";
 import {
   test,
@@ -113,6 +113,131 @@ async function expectWritable(page: Page): Promise<void> {
   await expect(page.locator("button.access-toggle")).toBeVisible();
   await expect(page.locator(readOnlyBadge)).toHaveCount(0);
 }
+
+test.describe("Sharing from the dashboard", () => {
+  /** Creates a list with one item, "Milk", and returns its card on the dashboard. */
+  async function ownCard(page: Page, name: string): Promise<{ card: Locator; listId: string }> {
+    const listId = await navigateToList(page, name);
+    await addItem(page, "Milk");
+    await page.locator("button", { hasText: "Back" }).click();
+    await waitForApp(page);
+    return { card: page.locator(".list-card", { hasText: name }), listId };
+  }
+
+  async function createdLink(card: Locator): Promise<string> {
+    const link = card.locator(".access-link-text");
+    await expect(link).toContainText("/join#", { timeout: 15_000 });
+    return (await link.textContent())!;
+  }
+
+  async function permissionOf(link: string): Promise<string> {
+    const headers = { Authorization: `Bearer ${link.split("/join#")[1]}` };
+    return ((await (await fetch(backendUrl("tokens/info"), { headers })).json()) as { permission: string }).permission;
+  }
+
+  test("the default link opens the list read-only", async ({ page, browser }) => {
+    const { card, listId } = await ownCard(page, `Default-${Date.now()}`);
+    await card.locator("button.share-button").click();
+    await expect(card.locator(".access-share-help")).toHaveText(
+      "Whoever has the link can see the list, but not change it."
+    );
+    await card.locator("button.access-create").click();
+    const link = await createdLink(card);
+    await expect(card.getByRole("status")).toContainText("Read-only link");
+    expect(page.url()).not.toContain("/list/");
+
+    const sharee = await newDevice(browser);
+    await sharee.goto(link);
+    await expect(sharee.locator(".join-prompt")).toContainText("with read-only access", { timeout: 15_000 });
+    await acceptLink(sharee, link);
+    await expect(item(sharee, "Milk")).toBeVisible({ timeout: 15_000 });
+    await expect(sharee.locator(readOnlyBadge)).toHaveText("Read only");
+    await expect(sharee.locator(addInput)).toBeHidden();
+    await expect(sharee.locator("input.toggle")).toBeDisabled();
+    await sharee.locator(addInput).evaluate((i: HTMLInputElement) => {
+      i.value = "Smuggled";
+      i.form!.requestSubmit();
+    });
+    await expect(item(sharee, "Smuggled")).toHaveCount(0);
+    await sharee.context().close();
+
+    // Past the app: the server refuses the link's token too.
+    const token = link.split("/join#")[1];
+    expect((await post("items", token, { title: "Smuggled" })).status).toBe(403);
+    expect((await post("sync", token, { mutations: [{ ListDelete: listId }], since: 0 })).status).toBe(403);
+    expect(await serverTitles(token)).toEqual(["Milk"]);
+  });
+
+  test("full control has to be chosen, says what it allows, and can edit", async ({ page, browser }) => {
+    const name = `Full-${Date.now()}`;
+    const { card } = await ownCard(page, name);
+    await card.locator("button.share-button").click();
+    await card.locator("button.access-create").click();
+    expect(await permissionOf(await createdLink(card))).toBe("read");
+
+    await card.locator("select.access-permission").selectOption("write");
+    await expect(card.locator(".access-link-text")).toHaveCount(0);
+    await expect(card.locator(".access-share-help")).toHaveText(
+      "Whoever has the link can edit the list, delete it for everyone, create more links, and revoke anyone's access, including yours."
+    );
+    await card.locator("button.access-create").click();
+    const link = await createdLink(card);
+    await expect(card.getByRole("status")).toContainText("Full-control link");
+
+    const sharee = await newDevice(browser);
+    await sharee.goto(link);
+    await expect(sharee.locator(".join-prompt")).toContainText("with full control", { timeout: 15_000 });
+    await acceptLink(sharee, link);
+    await expect(item(sharee, "Milk")).toBeVisible({ timeout: 15_000 });
+    await expectWritable(sharee);
+    await addItem(sharee, "Bread");
+    await card.locator("h3 a").click();
+    await expect(item(page, "Bread")).toBeVisible({ timeout: 15_000 });
+    await sharee.context().close();
+  });
+
+  test("works by keyboard, and Escape closes it and returns the focus", async ({ page }) => {
+    const { card } = await ownCard(page, `Keys-${Date.now()}`);
+    const share = card.locator("button.share-button");
+    await share.focus();
+    await page.keyboard.press("Enter");
+    await expect(share).toHaveAttribute("aria-expanded", "true");
+    await card.locator("select.access-permission").focus();
+    await expect(card.locator("select.access-permission")).toHaveAccessibleDescription(/not change it/);
+    await card.locator("button.access-create").focus();
+    await page.keyboard.press("Enter");
+    expect(await permissionOf(await createdLink(card))).toBe("read");
+    await expect(card.locator("button.access-create")).toBeFocused();
+
+    await page.keyboard.press("Escape");
+    await expect(share).toBeFocused();
+    await expect(share).toHaveAttribute("aria-expanded", "false");
+    await expect(card.locator(".access-share-form")).toHaveCount(0);
+    expect(page.url()).not.toContain("/list/");
+  });
+
+  test("a list made offline says why it cannot be shared, and can be once online", async ({ page }) => {
+    await page.goto("/");
+    await waitForApp(page);
+    // Firefox's offline mode still lets requests to localhost through.
+    await page.route("**/api/**", (route) => route.abort());
+    await page.context().setOffline(true);
+    await page.waitForFunction(() => !navigator.onLine);
+    const name = `Offline-${Date.now()}`;
+    await page.locator('input[aria-label="New list name"]').fill(name);
+    await page.locator('input[aria-label="New list name"]').press("Enter");
+    const card = page.locator(".list-card", { hasText: name });
+    await card.locator("button.share-button").click();
+    await card.locator("button.access-create").click();
+    await expect(card.getByRole("status")).toHaveText("You are offline. Creating a link needs a connection.");
+    await expect(card.locator(".access-link-text")).toHaveCount(0);
+
+    await page.unroute("**/api/**");
+    await page.context().setOffline(false);
+    await card.locator("button.access-create").click();
+    expect(await permissionOf(await createdLink(card))).toBe("read");
+  });
+});
 
 test.describe("Read-only share links", () => {
   test("a fresh device loads the list from the owner's link and keeps it across a reload", async ({

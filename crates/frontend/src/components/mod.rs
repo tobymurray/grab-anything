@@ -5,6 +5,7 @@ pub mod error_banner;
 pub mod item_list_view;
 mod item_view;
 pub mod join_view;
+pub mod share_form;
 pub mod title_editor;
 pub mod undo_toast;
 pub mod update_banner;
