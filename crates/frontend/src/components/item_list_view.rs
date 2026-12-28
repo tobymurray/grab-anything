@@ -57,6 +57,14 @@ fn focused_within(list: &web_sys::Element, selector: &str) -> Option<web_sys::El
     list.contains(Some(&found)).then_some(found)
 }
 
+/// The row SortableJS holds, from the press on its handle until it is let go. For a touch,
+/// SortableJS also adds a floating copy, which is not the row.
+fn held_row(list: &web_sys::Element) -> Option<web_sys::Element> {
+    list.query_selector(":scope > .sortable-chosen:not(.sortable-fallback)")
+        .ok()
+        .flatten()
+}
+
 /// Put the rows of `list` in the order of `ids` by moving the others around the focused one,
 /// since a browser takes the focus from any element that is moved.
 fn arrange_rows(list: &web_sys::Element, ids: &[Uuid]) {
@@ -67,7 +75,7 @@ fn arrange_rows(list: &web_sys::Element, ids: &[Uuid]) {
     };
     let focused = focused_within(list, "[data-id]");
     // Mid-drag, this row is where SortableJS put it.
-    let dragged = list.query_selector(":scope > .sortable-ghost").ok().flatten();
+    let dragged = held_row(list);
     let after = |row: &web_sys::Element| {
         let mut next = row.next_element_sibling();
         if next.is_some() && next == dragged {
@@ -235,8 +243,10 @@ pub fn ItemListView(store: ItemStore) -> impl IntoView {
     // Where the edited field was before the changes that are not arranged yet, if on screen:
     // the page must not follow a field the user has scrolled away from.
     let field_top = StoredValue::new(None::<f64>);
+    let released = Trigger::new();
     Effect::new(move || {
         let ids = visible_ids.get();
+        released.track();
         let Some(list) = todo_list_ref.get() else {
             return;
         };
@@ -246,11 +256,18 @@ pub fn ItemListView(store: ItemStore) -> impl IntoView {
         latest_change.update_value(|n| *n = n.wrapping_add(1));
         let this_change = latest_change.get_value();
         let items = store.items().get_untracked();
-        let wanted: Vec<Item> = ids
+        let mut wanted: Vec<Item> = ids
             .iter()
             .filter_map(|id| items.iter().find(|i| i.id == *id).cloned())
             .collect();
-        rows.update(|rows| *rows = keep_rows_in_place(rows, &wanted));
+        let held = held_row(&list).and_then(|row| Uuid::parse_str(&row.get_attribute("data-id")?).ok());
+        rows.update(|rows| {
+            // A held row stays until it is let go, even if its item is gone: SortableJS would
+            // put it back, and Leptos would not know it any more.
+            let gone = |row: &&Item| Some(row.id) == held && !ids.contains(&row.id);
+            wanted.extend(rows.iter().find(gone).cloned());
+            *rows = keep_rows_in_place(rows, &wanted);
+        });
         leptos::task::spawn_local(async move {
             // Until `<For>` has rendered, but before the browser paints.
             leptos::task::tick().await;
@@ -405,6 +422,11 @@ pub fn ItemListView(store: ItemStore) -> impl IntoView {
             set("onEnd", on_end.as_ref().clone());
 
             on_end.forget();
+
+            // Not `onEnd`, which does not follow a press that never became a drag.
+            let on_unchoose = Closure::<dyn Fn()>::new(move || released.notify());
+            set("onUnchoose", on_unchoose.as_ref().clone());
+            on_unchoose.forget();
 
             if let Err(_err) = Sortable::new(&list_element, &options) {
                 crate::log_debug!("⚠️ Sortable initialisation failed: {:?}", _err);
