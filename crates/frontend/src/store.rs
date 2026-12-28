@@ -815,9 +815,17 @@ impl ItemStore {
         self.set_item_field(id, ItemField::Completed(completed));
     }
 
-    /// Public method to update an item's position
-    pub fn update_position(&self, item_id: Uuid, position: String) {
-        self.set_item_field(item_id, ItemField::Position(position));
+    /// Move the row at `old_idx` of `rows`, the items on screen in order, to `new_idx`. Returns
+    /// whether it moved.
+    pub fn move_row(&self, rows: &[Item], old_idx: usize, new_idx: usize) -> bool {
+        let positions = self
+            .items
+            .with_untracked(|items| shared::calculate_reorder_positions(items, rows, old_idx, new_idx));
+        let moved = !positions.is_empty();
+        for (id, position) in positions {
+            self.set_item_field(id, ItemField::Position(position));
+        }
+        moved
     }
 
     pub fn delete_item(&self, id: Uuid) {

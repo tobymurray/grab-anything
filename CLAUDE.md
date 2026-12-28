@@ -101,7 +101,7 @@ first sync.
 - **A `Mutation` is also a storage format**: devices keep unsent ones and the server's log keeps
   old ones. After a change to its shape, stored ones must still be readable.
 - **Every action works by touch, keyboard and screen reader.** Dragging has reorder mode as its
-  alternative; both use `calculate_reorder_position`.
+  alternative; both use `ItemStore::move_row`.
 
 ### Adding a field or a `Mutation` variant
 
@@ -145,8 +145,10 @@ The compiler finds most places, but not these:
 - An expanded item stays visible whatever the filter says, so that a change from another device
   never removes an editor in use. Unsaved text is saved on blur, collapse, leaving the view and
   hiding the page.
-- `calculate_reorder_position` needs exactly the rows on screen, in order. Any other slice puts the
-  item in the wrong place.
+- `ItemStore::move_row` needs exactly the rows on screen, in order. Any other slice puts the item in
+  the wrong place.
+- Items can share a position, when two devices add or move them at once. `SyncCore` orders those by
+  id. No key fits between them, so `calculate_reorder_positions` then moves some of them too.
 - **Never move a row that has the focus in the DOM**: the browser drops the focus, and with it
   whatever is typed next. Leptos's keyed `<For>` would, so its `rows` keep their old order
   (`keep_rows_in_place`), and `arrange_rows` moves the other rows around the focused one. Focusing
