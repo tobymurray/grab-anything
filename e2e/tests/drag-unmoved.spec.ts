@@ -38,8 +38,8 @@ async function savedPositions(): Promise<Record<string, string>> {
 const titles = (page: Page) => page.locator("li.item .summary-text");
 const expectOrder = (page: Page, order: string[]) => expect(titles(page)).toHaveText(order, { timeout: 10_000 });
 /** The change has reached the page, wherever it shows the held item. */
-const expectOthers = (page: Page, order: string[]) =>
-  expect(page.locator("li.item:not(.sortable-ghost) .summary-text")).toHaveText(order.filter((t) => t !== "Bread"), { timeout: 10_000 });
+const expectOthers = (page: Page, order: string[], held = "Bread") =>
+  expect(page.locator("li.item:not(.sortable-ghost) .summary-text")).toHaveText(order.filter((t) => t !== held), { timeout: 10_000 });
 
 /** SortableJS ignores rows that it is still animating. */
 const settled = (page: Page) =>
@@ -172,6 +172,20 @@ test("a held item can still be moved after someone else changed the list", async
   await letGo(page);
   await expect.poll(async () => (await savedPositions())["Bread"]).toBe("a4");
   await expectOrder(page, ["Figs", "Eggs", "Cheese", "Dill", "Bread"]);
+});
+
+test("a held item can still be moved when it was sliding to its place as the list changed", async ({ page }) => {
+  await pickUp(page, "Dill");
+  await holdOver(page, "Bread", ["Apples", "Dill", "Bread", "Cheese"]);
+  // SortableJS slides a row like this, but for too short a time to change the list in.
+  const held = page.locator("li.item.sortable-ghost");
+  await held.evaluate((row: HTMLElement) => (row.style.transform = `translateY(${row.offsetHeight}px)`));
+  await peer(tick("Apples"));
+  await expectOthers(page, ["Bread", "Cheese"], "Dill");
+  await held.evaluate((row: HTMLElement) => (row.style.transform = ""));
+  await holdOver(page, "Cheese", ["Bread", "Cheese", "Dill"]);
+  await letGo(page);
+  await expectOrder(page, ["Bread", "Cheese", "Dill"]);
 });
 
 test("scrolling still moves a held item after someone else changed the list", async ({ page }) => {

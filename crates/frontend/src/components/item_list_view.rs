@@ -62,7 +62,7 @@ fn focused_within(list: &web_sys::Element, selector: &str) -> Option<web_sys::El
 struct Drag {
     /// The user has put the row somewhere else than the list has it.
     moved: bool,
-    /// The top and bottom, on the page, of the place the row was in when the list changed.
+    /// The top and bottom, in the list, of the place the row was in when the list changed.
     /// None once the pointer has left it.
     held_at: Option<(f64, f64)>,
 }
@@ -80,13 +80,12 @@ fn dragged_row(list: &web_sys::Element) -> Option<web_sys::Element> {
     list.query_selector(":scope > .sortable-chosen").ok().flatten()
 }
 
-fn scrolled_by() -> f64 {
-    window().scroll_y().unwrap_or_default()
-}
-
-fn top_and_bottom(row: &web_sys::Element) -> (f64, f64) {
-    let rect = row.get_bounding_client_rect();
-    (rect.top() + scrolled_by(), rect.bottom() + scrolled_by())
+/// The top and bottom of the dragged row in the list. Not where it is on screen, because
+/// SortableJS may still be sliding it there.
+fn dragged_row_extent(list: &web_sys::HtmlElement) -> Option<(f64, f64)> {
+    let row = dragged_row(list)?.dyn_into::<web_sys::HtmlElement>().ok()?;
+    let top = row.offset_top() - list.offset_top();
+    Some((top.into(), (top + row.offset_height()).into()))
 }
 
 fn is_out_of_place(row: &web_sys::Element, ids: &[Uuid]) -> bool {
@@ -281,7 +280,7 @@ pub fn ItemListView(store: ItemStore) -> impl IntoView {
             field_top.set_value(edited_field_top(&list).filter(|top| on_screen(*top)));
         }
         drag.update_value(|drag| {
-            drag.held_at = drag.held_at.or_else(|| dragged_row(&list).as_ref().map(top_and_bottom));
+            drag.held_at = drag.held_at.or_else(|| dragged_row_extent(&list));
         });
         latest_change.update_value(|n| *n = n.wrapping_add(1));
         let this_change = latest_change.get_value();
@@ -424,8 +423,8 @@ pub fn ItemListView(store: ItemStore) -> impl IntoView {
                     .ok()
                     .and_then(|y| y.as_f64())
                     .unwrap_or_default();
-                drag.try_update_value(|drag| drag.follows_pointer(y + scrolled_by()))
-                    .unwrap_or(true)
+                let y = y - list.get_bounding_client_rect().top();
+                drag.try_update_value(|drag| drag.follows_pointer(y)).unwrap_or(true)
             });
             set("onMove", on_move.as_ref().clone());
             on_move.forget();
