@@ -57,17 +57,53 @@ fn focused_within(list: &web_sys::Element, selector: &str) -> Option<web_sys::El
     list.contains(Some(&found)).then_some(found)
 }
 
+/// The drag in progress, or the last one.
+#[derive(Clone, Copy, Default)]
+struct Drag {
+    /// The user has put the row somewhere else than the list has it.
+    moved: bool,
+    /// The top and bottom, on the page, of the place the row was in when the list changed.
+    /// None once the pointer has left it.
+    held_at: Option<(f64, f64)>,
+}
+
+impl Drag {
+    /// Whether SortableJS may move the row to the pointer at `y`. It would also do so when it is
+    /// the rows that moved, under a pointer held still, and that is not a move by the user.
+    fn follows_pointer(&mut self, y: f64) -> bool {
+        self.held_at = self.held_at.filter(|(top, bottom)| (*top..=*bottom).contains(&y));
+        self.held_at.is_none()
+    }
+}
+
+fn dragged_row(list: &web_sys::Element) -> Option<web_sys::Element> {
+    list.query_selector(":scope > .sortable-chosen").ok().flatten()
+}
+
+fn scrolled_by() -> f64 {
+    window().scroll_y().unwrap_or_default()
+}
+
+fn top_and_bottom(row: &web_sys::Element) -> (f64, f64) {
+    let rect = row.get_bounding_client_rect();
+    (rect.top() + scrolled_by(), rect.bottom() + scrolled_by())
+}
+
+fn is_out_of_place(row: &web_sys::Element, ids: &[Uuid]) -> bool {
+    let above = std::iter::successors(row.previous_element_sibling(), |r| r.previous_element_sibling()).count();
+    ids.get(above).map(Uuid::to_string) != row.get_attribute("data-id")
+}
+
 /// Put the rows of `list` in the order of `ids` by moving the others around the focused one,
-/// since a browser takes the focus from any element that is moved.
-fn arrange_rows(list: &web_sys::Element, ids: &[Uuid]) {
+/// since a browser takes the focus from any element that is moved. The `dragged` row stays
+/// where the user has moved it.
+fn arrange_rows(list: &web_sys::Element, ids: &[Uuid], dragged: Option<web_sys::Element>) {
     let row = |id: &Uuid| {
         list.query_selector(&format!(":scope > [data-id='{id}']"))
             .ok()
             .flatten()
     };
     let focused = focused_within(list, "[data-id]");
-    // Mid-drag, this row is where SortableJS put it.
-    let dragged = list.query_selector(":scope > .sortable-ghost").ok().flatten();
     let after = |row: &web_sys::Element| {
         let mut next = row.next_element_sibling();
         if next.is_some() && next == dragged {
@@ -235,6 +271,7 @@ pub fn ItemListView(store: ItemStore) -> impl IntoView {
     // Where the edited field was before the changes that are not arranged yet, if on screen:
     // the page must not follow a field the user has scrolled away from.
     let field_top = StoredValue::new(None::<f64>);
+    let drag = StoredValue::new(Drag::default());
     Effect::new(move || {
         let ids = visible_ids.get();
         let Some(list) = todo_list_ref.get() else {
@@ -243,6 +280,9 @@ pub fn ItemListView(store: ItemStore) -> impl IntoView {
         if field_top.get_value().is_none() {
             field_top.set_value(edited_field_top(&list).filter(|top| on_screen(*top)));
         }
+        drag.update_value(|drag| {
+            drag.held_at = drag.held_at.or_else(|| dragged_row(&list).as_ref().map(top_and_bottom));
+        });
         latest_change.update_value(|n| *n = n.wrapping_add(1));
         let this_change = latest_change.get_value();
         let items = store.items().get_untracked();
@@ -258,7 +298,7 @@ pub fn ItemListView(store: ItemStore) -> impl IntoView {
             if latest_change.try_get_value() != Some(this_change) {
                 return;
             }
-            arrange_rows(&list, &ids);
+            arrange_rows(&list, &ids, dragged_row(&list).filter(|_| drag.get_value().moved));
             let before = field_top.get_value();
             field_top.set_value(None);
             if let (Some(before), Some(now)) = (before, edited_field_top(&list))
@@ -369,6 +409,34 @@ pub fn ItemListView(store: ItemStore) -> impl IntoView {
             set("scroll", true.into());
             set("scrollSensitivity", 60.into());
             set("scrollSpeed", 12.into());
+
+            let on_choose = Closure::<dyn Fn()>::new(move || drag.set_value(Drag::default()));
+            set("onChoose", on_choose.as_ref().clone());
+            on_choose.forget();
+
+            let list = list_element.clone();
+            let on_move = Closure::<dyn Fn(JsValue, JsValue) -> bool>::new(move |_, pointer: JsValue| {
+                // SortableJS fails when told not to move a row that someone else has taken off the list.
+                if dragged_row(&list).is_none() {
+                    return true;
+                }
+                let y = js_sys::Reflect::get(&pointer, &"clientY".into())
+                    .ok()
+                    .and_then(|y| y.as_f64())
+                    .unwrap_or_default();
+                drag.try_update_value(|drag| drag.follows_pointer(y + scrolled_by()))
+                    .unwrap_or(true)
+            });
+            set("onMove", on_move.as_ref().clone());
+            on_move.forget();
+
+            let list = list_element.clone();
+            let on_change = Closure::<dyn Fn()>::new(move || {
+                let moved = dragged_row(&list).is_some_and(|row| is_out_of_place(&row, &visible_ids.get_untracked()));
+                drag.update_value(|drag| drag.moved = moved);
+            });
+            set("onChange", on_change.as_ref().clone());
+            on_change.forget();
 
             let store_clone = store;
             // Both list_id and mode are Copy (all their captures are Leptos
