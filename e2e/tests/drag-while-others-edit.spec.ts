@@ -1,4 +1,4 @@
-// A drag ends as if what someone else did during it had come in just after it.
+// A drag ends as if what someone else did during it had come in just after it, but an item that is now hidden is not moved.
 import {
   test, expect, waitForApp, seedListWithToken, apiCreateListWithToken, backendUrl, addItem,
 } from "../fixtures/base";
@@ -17,7 +17,7 @@ async function peer(...mutations: any[]) {
   expect(res.status).toBe(200);
   return seen + mutations.length;
 }
-/** As `peer`, and wait until the page has it. The list may not show it yet. */
+/** Also waits until the page has received them, though the list may not show them yet. */
 async function peerArrived(page: Page, ...mutations: any[]) {
   const count = await peer(...mutations);
   await expect.poll(() => received.length, { timeout: 10_000 }).toBeGreaterThanOrEqual(count);

@@ -234,8 +234,8 @@ pub fn ItemListView(store: ItemStore) -> impl IntoView {
     // Where the edited field was before the changes that are not arranged yet, if on screen:
     // the page must not follow a field the user has scrolled away from.
     let field_top = StoredValue::new(None::<f64>);
-    // While a row is held, changes to the list wait, as if they came in after it was let go:
-    // SortableJS takes rows that shift under the pointer for a move, and puts back a removed one.
+    // While a row is held, changes to the list wait: SortableJS takes rows that shift under the
+    // pointer for a move, and puts back a removed one.
     let holding = RwSignal::new(false);
     let picked_up_from = StoredValue::new(Vec::<Item>::new());
     Effect::new(move || {
@@ -423,7 +423,7 @@ pub fn ItemListView(store: ItemStore) -> impl IntoView {
                     .and_then(|v| v.as_f64())
                     .map(|f| f as usize);
 
-                // None once the view is gone.
+                // SortableJS can end a drag after the view is gone.
                 if let (Some(dragged), Some(new_idx), Some(rows)) = (dragged, new_index, picked_up_from.try_get_value())
                     && let Some(old_idx) = rows.iter().position(|i| i.id == dragged)
                     && visible_ids.try_with_untracked(|ids| ids.contains(&dragged)) == Some(true)
