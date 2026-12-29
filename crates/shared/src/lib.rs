@@ -514,51 +514,56 @@ pub fn calculate_reorder_positions(
     let Some(moved) = rows.get(old_idx).filter(|_| old_idx != new_idx) else {
         return Vec::new();
     };
-    let others: Vec<&Item> = items
-        .iter()
-        .filter(|i| i.list_id == moved.list_id && i.id != moved.id)
-        .collect();
-    let index_of = |row: &Item| others.iter().position(|i| i.id == row.id);
     let mut other_rows = rows.iter().filter(|r| r.id != moved.id);
-    let at = match other_rows.clone().nth(new_idx) {
-        Some(next) => index_of(next),
-        None => other_rows.next_back().and_then(index_of).map(|i| i + 1),
-    }
-    .unwrap_or(others.len());
+    let above = other_rows.clone().take(new_idx).last().map(|r| r.position.as_str());
+    let next = other_rows.nth(new_idx);
+    let below = next.map(|r| r.position.as_str());
 
-    let (above, below) = others.split_at(at);
-    let ties = |i: &Item, across: Option<&&Item>| across.is_some_and(|a| a.position == i.position);
-    let tied_above = above.iter().rev().take_while(|i| ties(i, below.first())).count();
-    let tied_below = below.iter().take_while(|i| ties(i, above.last())).count();
-    let (start, end) = if tied_above < tied_below {
-        (at - tied_above, at)
+    // No key fits between two rows at the same position, so the items there above or below the gap,
+    // whichever are fewer, make room.
+    let list = || items.iter().filter(|i| i.list_id == moved.list_id);
+    let tied: Vec<Uuid> = list()
+        .filter(|i| i.id != moved.id && above == below && below == Some(&i.position))
+        .map(|i| i.id)
+        .collect();
+    let gap = tied.iter().take_while(|id| next.is_some_and(|n| n.id != **id)).count();
+    let (tied_above, tied_below) = tied.split_at(gap);
+    let upwards = if tied.is_empty() {
+        next.is_some()
     } else {
-        (at, at + tied_below)
+        tied_above.len() < tied_below.len()
     };
 
-    let mut lower = others[..start].last().map(|i| i.position.as_str());
-    let mut upper = others[end..].first().map(|i| i.position.as_str());
-    // Two devices that each drop an item here must give the tied ones the same positions, or one
-    // drop can undo the other. So the item's old place counts, as it does on the other device.
-    let old = moved.position.as_str();
-    if lower < Some(old) && upper.is_none_or(|upper| old < upper) {
-        if end > at {
-            upper = Some(old);
-        } else {
-            lower = Some(old);
-        }
-    }
-    let Ok(positions) = fractional::keys_between(lower, upper, end - start + 1) else {
+    // `key` is what a device that sees the same list without this move gives an item it puts here, so
+    // the moved item's old position counts.
+    let mut positions = list().map(|i| i.position.as_str());
+    let (lower, upper) = if upwards {
+        (positions.rfind(|p| Some(*p) < below), below)
+    } else {
+        (above, positions.find(|p| Some(*p) > above))
+    };
+    let Ok(key) = fractional::key_between(lower, upper) else {
         return Vec::new();
     };
-    let changed = others[start..at].iter().chain([&moved]).chain(&others[at..end]);
-    let mut changes: Vec<_> = changed.map(|i| i.id).zip(positions).collect();
+    if tied.is_empty() {
+        return vec![(moved.id, key)];
+    }
+
+    // The tied ones stay nearer to their old position than `key`, or such an item would end up among
+    // them; one key nearer still, in case the other device puts a second item here.
     // The moved item last, so that no other item passes another on a device that has only some of
     // the changes yet.
-    if end > at {
-        changes.reverse();
+    if upwards {
+        let keys = fractional::key_between(Some(&key), upper)
+            .and_then(|limit| fractional::keys_between(Some(&limit), upper, tied_above.len() + 1))
+            .unwrap_or_default();
+        [tied_above, &[moved.id]].concat().into_iter().zip(keys).collect()
+    } else {
+        let keys = fractional::key_between(lower, Some(&key))
+            .and_then(|limit| fractional::keys_between(lower, Some(&limit), tied_below.len() + 1))
+            .unwrap_or_default();
+        [&[moved.id], tied_below].concat().into_iter().zip(keys).rev().collect()
     }
-    changes
 }
 
 /// Wire protocol message for WebSocket communication between frontend and backend.
@@ -1691,6 +1696,93 @@ mod tests {
             assert_eq!(changes.len(), 1);
             assert!(items.iter().all(|i| i.position != changes[0].1), "{old} -> {new}");
         }
+    }
+
+    #[test]
+    fn a_move_lands_directly_above_the_next_row_whatever_other_lists_hold() {
+        let mut items = lettered(&[("A", "a0"), ("B", "a1"), ("-", "a1V"), ("C", "a2"), ("D", "a3")]);
+        items[2].list_id = Uuid::from_u128(1);
+        let rows = [items[0].clone(), items[3].clone(), items[4].clone()];
+        assert_eq!(
+            calculate_reorder_positions(&items, &rows, 2, 1),
+            [(items[4].id, "a1V".to_string())]
+        );
+    }
+
+    #[test]
+    fn a_move_beside_a_hidden_item_at_the_same_position_changes_only_the_moved_item() {
+        let items = lettered(&[
+            ("A", "a0"),
+            ("B", "a0"),
+            ("C", "a1"),
+            ("D", "a2"),
+            ("E", "a2"),
+            ("F", "a2"),
+            ("G", "a3"),
+        ]);
+        let rows: Vec<Item> = items.iter().filter(|i| "BCE".contains(&i.title)).cloned().collect();
+        for (old, new, result) in [
+            (0, 1, "ACBDEFG"),
+            (0, 2, "ACDEFBG"),
+            (1, 0, "CABDEFG"),
+            (1, 2, "ABDEFCG"),
+            (2, 0, "EABCDFG"),
+            (2, 1, "ABECDFG"),
+        ] {
+            let changes = calculate_reorder_positions(&items, &rows, old, new);
+            assert_eq!(changes.len(), 1, "{old} -> {new}: {changes:?}");
+            let mut after = items.clone();
+            move_to_position(&mut after, &changes[0], 1);
+            assert_eq!(order(&after), result, "{old} -> {new}");
+        }
+    }
+
+    #[test]
+    fn what_another_device_puts_beside_equal_positions_stays_there() {
+        let items = lettered(&[
+            ("A", "a0"),
+            ("B", "a1"),
+            ("C", "a2"),
+            ("D", "a2"),
+            ("E", "a2"),
+            ("F", "a3"),
+        ]);
+        let changes = |moves: &[(usize, usize)]| {
+            let mut seen = items.clone();
+            let mut changes = Vec::new();
+            for &(old, new) in moves {
+                for change in calculate_reorder_positions(&seen, &seen, old, new) {
+                    move_to_position(&mut seen, &change, 1);
+                    changes.push(change);
+                }
+                seen.sort_by_key(|i| (i.position.clone(), i.id));
+            }
+            changes
+        };
+        for (here, there, result) in [
+            ((5, 4), &[(0, 4)][..], "BCDFEA"),     // F between D and E, which moves E; A below E
+            ((5, 4), &[(0, 4), (0, 3)], "CDFEBA"), // and B between E and A
+            ((1, 2), &[(5, 2)], "AFCBDE"),         // B between C and D, which moves C; F above C
+            ((1, 2), &[(5, 2), (0, 2)], "FACBDE"), // and A between F and C
+        ] {
+            let mut after = items.clone();
+            for change in changes(&[here]).iter().chain(&changes(there)) {
+                move_to_position(&mut after, change, 1);
+            }
+            assert_eq!(order(&after), result, "{here:?}, {there:?}");
+        }
+    }
+
+    #[test]
+    fn an_item_added_beside_equal_positions_stays_last() {
+        let items = lettered(&[("A", "a0"), ("B", "a1"), ("C", "a1")]);
+        let mut after = items.clone();
+        for change in calculate_reorder_positions(&items, &items, 0, 1) {
+            move_to_position(&mut after, &change, 1);
+        }
+        let position = next_item_position(&items, Uuid::nil());
+        after.push(Item::new_with_timestamp(Uuid::nil(), "+", position, 1));
+        assert_eq!(order(&after), "BAC+");
     }
 
     #[test]
