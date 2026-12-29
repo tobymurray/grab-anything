@@ -815,8 +815,7 @@ impl ItemStore {
         self.set_item_field(id, ItemField::Completed(completed));
     }
 
-    /// Move the row at `old_idx` of `rows`, the items on screen in order, to `new_idx`. Returns
-    /// whether it moved.
+    /// `rows` are the items on screen, in order; false if there is nothing to change.
     pub fn move_row(&self, rows: &[Item], old_idx: usize, new_idx: usize) -> bool {
         let positions = self
             .items

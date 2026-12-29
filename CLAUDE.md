@@ -147,8 +147,8 @@ The compiler finds most places, but not these:
   hiding the page.
 - `ItemStore::move_row` needs exactly the rows on screen, in order. Any other slice puts the item in
   the wrong place.
-- Items can share a position, when two devices add or move them at once. `SyncCore` orders those by
-  id. No key fits between them, so `calculate_reorder_positions` then moves some of them too.
+- Two items can have [the same position](./API.md#mutations). No key fits between them, so a move
+  there changes other items' positions too (`calculate_reorder_positions`).
 - **Never move a row that has the focus in the DOM**: the browser drops the focus, and with it
   whatever is typed next. Leptos's keyed `<For>` would, so its `rows` keep their old order
   (`keep_rows_in_place`), and `arrange_rows` moves the other rows around the focused one. Focusing

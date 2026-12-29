@@ -1,4 +1,3 @@
-// Two devices that add an item at the same moment give both the same position.
 import {
   test, expect, waitForApp, seedListWithToken, apiCreateListWithToken, backendUrl,
 } from "../fixtures/base";
@@ -9,7 +8,7 @@ type Row = { id: string; title: string; position: string };
 let listId: string, token: string, name: string;
 
 async function addAsPeer(...items: [title: string, position: string][]) {
-  // Items at the same position are shown in the order of their ids.
+  // Sorted, so that items at one position are shown in the order given.
   const ids = items.map(() => uuidv4()).sort();
   const mutations = items.map(([title, position], i) => ({
     ItemAdd: { id: ids[i], list_id: listId, title, completed: false, position, updated_at: Date.now() },
@@ -41,7 +40,6 @@ const row = (page: Page, title: string) => page.locator("li.item", { hasText: ti
 const expectOrder = (page: Page, titles: string[]) =>
   expect(page.locator("li.item .summary-text")).toHaveText(titles, { timeout: 10_000 });
 
-/** Drag an item onto the row next to it, so that the two change places. */
 async function dragOver(page: Page, title: string, neighbour: string, result: string[]) {
   const middle = async (title: string) => {
     const box = (await row(page, title).locator("span.drag-handle").boundingBox())!;

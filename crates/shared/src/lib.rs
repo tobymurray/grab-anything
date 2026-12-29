@@ -495,16 +495,8 @@ pub fn next_item_position(items: &[Item], list_id: Uuid) -> String {
     fractional::key_between(last, None).unwrap_or_else(|_| fractional::first_key())
 }
 
-/// The positions to save, in this order, to move the row at `old_idx` of `rows` to `new_idx`;
-/// none if nothing moves.
-///
-/// `rows` must be exactly the items on screen, in order: the indices are those of the DOM, as
-/// SortableJS reports them. `items` also holds those the filter hides, in the same order; the ones
-/// of other lists are ignored.
-///
-/// Normally only the moved item gets a new position. But items can share one, when two devices added
-/// or moved them at the same moment, and no key fits between equal ones: then those above or below
-/// the gap, whichever are fewer, make room.
+/// The positions to save, in this order, to move the row at `old_idx` of `rows`, exactly the items on
+/// screen, to `new_idx`; `items` holds the hidden ones too, and both are sorted by position and then id.
 pub fn calculate_reorder_positions(
     items: &[Item],
     rows: &[Item],
@@ -1383,8 +1375,6 @@ mod tests {
         assert!(pos > key(7.5), "{pos}");
     }
 
-    // ── calculate_reorder_positions ───────────────────────────────────────────
-
     fn make_item(id: Uuid, list_id: Uuid, position: f64) -> Item {
         let position_key = key(position);
         Item {
@@ -1399,10 +1389,12 @@ mod tests {
         }
     }
 
-    /// A move in a list where every position is different, and nothing is hidden.
     fn move_one(items: &[Item], old_idx: usize, new_idx: usize) -> Option<(Uuid, String)> {
         let mut changes = calculate_reorder_positions(items, items, old_idx, new_idx);
-        assert!(changes.len() <= 1, "only the moved item changes: {changes:?}");
+        assert!(
+            changes.len() <= 1,
+            "all positions differ, so only the moved item changes: {changes:?}"
+        );
         changes.pop()
     }
 
@@ -1443,7 +1435,7 @@ mod tests {
         let items = vec![
             make_item(Uuid::now_v7(), list_id, 1.0),
             make_item(Uuid::now_v7(), list_id, 2.0),
-            make_item(id0, list_id, 3.0), // this item moves to position 0
+            make_item(id0, list_id, 3.0),
         ];
         let (moved_id, pos) = move_one(&items, 2, 0).expect("Should return a result");
         assert_eq!(moved_id, id0, "Should identify the dragged item");
@@ -1469,17 +1461,13 @@ mod tests {
         let list_id = Uuid::now_v7();
         let id_first = Uuid::now_v7();
         let items = vec![
-            make_item(id_first, list_id, 1.0), // dragged item
+            make_item(id_first, list_id, 1.0),
             make_item(Uuid::now_v7(), list_id, 3.0),
             make_item(Uuid::now_v7(), list_id, 5.0),
         ];
-        // Move item at index 0 to between index 1 and index 2 (new_idx = 2)
-        // new_idx=2 is the last position (len-1 = 2), so it goes to end
-        // Instead test: move last item (idx=2) to between first two (new_idx=1)
         let id_last = items[2].id;
         let (moved_id, pos) = move_one(&items, 2, 1).expect("Should return a result");
         assert_eq!(moved_id, id_last, "Should identify the dragged item");
-        // Midpoint of items[0].position=1.0 and items[1].position=3.0 = 2.0
         assert!(pos > key(1.0) && pos < key(3.0), "{pos}");
     }
 
@@ -1562,8 +1550,6 @@ mod tests {
 
         let (moved_id, _) = move_one(&all_items, 0, 1).expect("Should return a result");
 
-        // BUG: this returns a1_id (from list A) instead of b1_id (from list B).
-        // The test asserts the *observed buggy behaviour* to document the problem.
         assert_eq!(
             moved_id, a1_id,
             "Bug: unfiltered all_items causes item from wrong list to be moved"
@@ -1574,8 +1560,6 @@ mod tests {
         );
     }
 
-    /// Validates the fix: filtering items to the current list before calling
-    /// calculate_reorder_positions returns the correct item.
     #[test]
     fn test_reorder_filtered_items_returns_item_from_current_list() {
         let list_a_id = Uuid::now_v7();
@@ -1594,15 +1578,12 @@ mod tests {
             make_item(b2_id, list_b_id, 2.0),
         ];
 
-        // Fix: filter to current list before passing to calculate_reorder_positions.
         let mut list_b_items: Vec<Item> = all_items.into_iter().filter(|i| i.list_id == list_b_id).collect();
         list_b_items.sort_by(|a, b| a.position.cmp(&b.position));
 
         let (moved_id, pos) = move_one(&list_b_items, 0, 1).expect("Should return a result");
 
-        // Fix: returns the correct item from list B.
         assert_eq!(moved_id, b1_id, "Should move b1 (the item the user dragged)");
-        // b1 moved to after b2 (the only other item), so pos > b2.position = 2.0
         assert!(pos > key(2.0), "{pos}");
     }
 
@@ -1620,7 +1601,7 @@ mod tests {
         item.set(ItemField::Position(position.clone()), at);
     }
 
-    /// The titles in the order every device shows them.
+    /// The titles, sorted as `SyncCore` sorts items.
     fn order(items: &[Item]) -> String {
         let mut items: Vec<&Item> = items.iter().collect();
         items.sort_by_key(|i| (&i.position, i.id));
