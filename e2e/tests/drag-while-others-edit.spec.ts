@@ -261,6 +261,20 @@ test("leaving the list in the middle of a drag, and dragging again after coming 
   await dragStillWorks(page, "Bread", "Cheese", ["Apples", "Cheese", "Bread", "Dill"]);
 });
 
+test("the list changes again after a release that the page never hears of", async ({ page }) => {
+  await page.evaluate(() => {
+    for (const up of ["pointerup", "mouseup"]) window.addEventListener(up, (e) => e.stopImmediatePropagation(), { capture: true, once: true });
+  });
+  const at = await handle(page, "Bread");
+  await page.mouse.move(at.x, at.y);
+  await page.mouse.down();
+  await page.mouse.up();
+  await peerArrived(page, tick("Apples"));
+  await expectOrder(page, ["Apples", "Bread", "Cheese", "Dill"]);
+  await page.mouse.move(at.x, at.y + 5);
+  await expectOrder(page, ["Bread", "Cheese", "Dill"]);
+});
+
 async function finger(page: Page, type: string, { x, y }: At) {
   await page.evaluate(({ type, x, y }) => {
     const target = document.elementFromPoint(x, y) ?? document.body;
@@ -285,3 +299,15 @@ for (const end of ["pointerup", "pointercancel"]) {
     await expect(titles(page)).toHaveCount(2, { timeout: 10_000 });
   });
 }
+
+test("leaving the list right after touching a handle", async ({ page, browserName }) => {
+  test.skip(browserName === "webkit", "SortableJS does not use pointer events in desktop Safari.");
+  await page.evaluate((id) => {
+    document.querySelector(`li.item[data-id="${id}"] .drag-handle`)!
+      .dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, cancelable: true, pointerType: "touch", isPrimary: true }));
+    document.querySelector<HTMLElement>('button[aria-label="Back to lists"]')!.click();
+  }, ids["Bread"]);
+  await expect(page.locator("ul.todo-list")).toHaveCount(0);
+  // SortableJS counts a touch as a hold after 150 ms.
+  await page.waitForTimeout(300);
+});

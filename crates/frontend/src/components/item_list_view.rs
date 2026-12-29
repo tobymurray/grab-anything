@@ -57,11 +57,13 @@ fn focused_within(list: &web_sys::Element, selector: &str) -> Option<web_sys::El
     list.contains(Some(&found)).then_some(found)
 }
 
-/// SortableJS misses a cancelled touch in some browsers, and would go on holding the row.
-fn release_cancelled_touch(ev: web_sys::PointerEvent) {
-    if ev.pointer_type() == "touch"
-        && let Ok(up) = web_sys::PointerEvent::new("pointerup")
-    {
+/// For when SortableJS misses the end of a press, and would go on holding the row.
+fn release_held_row() {
+    if let Ok(up) = web_sys::PointerEvent::new("pointerup") {
+        let _ = document().dispatch_event(&up);
+    }
+    // SortableJS listens to this one instead in desktop Safari.
+    if let Ok(up) = web_sys::MouseEvent::new("mouseup") {
         let _ = document().dispatch_event(&up);
     }
 }
@@ -335,8 +337,20 @@ pub fn ItemListView(store: ItemStore) -> impl IntoView {
         }
     });
 
-    let on_cancel = window_event_listener(leptos::ev::pointercancel, release_cancelled_touch);
+    // SortableJS misses a cancelled touch in some browsers.
+    let on_cancel = window_event_listener(leptos::ev::pointercancel, |ev| {
+        if ev.pointer_type() == "touch" {
+            release_held_row();
+        }
+    });
     on_cleanup(move || on_cancel.remove());
+    // The page may not hear the end of a press, such as one in a menu or another tab.
+    let on_pointer_move = window_event_listener(leptos::ev::pointermove, move |ev| {
+        if holding.get_untracked() && ev.pointer_type() != "touch" && ev.buttons() == 0 {
+            release_held_row();
+        }
+    });
+    on_cleanup(move || on_pointer_move.remove());
 
     Effect::new(move || {
         if let Some(list_element) = todo_list_ref.get() {
@@ -378,6 +392,10 @@ pub fn ItemListView(store: ItemStore) -> impl IntoView {
 
             let on_choose =
                 Closure::<dyn Fn()>::new(move || {
+                    // The view can go in the `delay` before a touch counts as a hold.
+                    if holding.is_disposed() {
+                        return;
+                    }
                     let items = store.items().get_untracked();
                     picked_up_from.set_value(open.with_untracked(|open| {
                         visible_sorted_items(&items, untrack(list_id), mode.get_untracked(), open)
