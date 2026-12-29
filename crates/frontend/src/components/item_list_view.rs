@@ -11,7 +11,7 @@ use crate::{
 };
 use leptos::prelude::*;
 use leptos_router::hooks::{use_navigate, use_params_map};
-use shared::{Item, calculate_reorder_position};
+use shared::Item;
 use std::collections::HashSet;
 use uuid::Uuid;
 use wasm_bindgen::JsCast;
@@ -320,8 +320,7 @@ pub fn ItemListView(store: ItemStore) -> impl IntoView {
         let Some(new_idx) = step_index(slice.len(), idx, direction) else {
             return;
         };
-        if let Some((target_id, new_position)) = calculate_reorder_position(&slice, idx, new_idx) {
-            store.update_position(target_id, new_position);
+        if store.move_row(&slice, idx, new_idx) {
             announcement.set(format!(
                 "{} moved to position {} of {}",
                 slice[idx].title,
@@ -395,9 +394,8 @@ pub fn ItemListView(store: ItemStore) -> impl IntoView {
 
                     if let Some(old_idx) = list_items.iter().position(|i| i.id == dragged)
                         && old_idx != new_idx
-                        && let Some((item_id, new_position)) = calculate_reorder_position(&list_items, old_idx, new_idx)
                     {
-                        store_clone.update_position(item_id, new_position);
+                        store_clone.move_row(&list_items, old_idx, new_idx);
                     }
                 }
             });
