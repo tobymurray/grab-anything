@@ -107,6 +107,7 @@ fn ListCard(list: List, store: ItemStore, #[prop(into)] is_current: Signal<bool>
     };
 
     let sharing = RwSignal::new(false);
+    let share_open = Memo::new(move |_| sharing.get() && !read_only.get());
     let share_button = NodeRef::<leptos::html::Button>::new();
     let share_panel_id = StoredValue::new(format!("share-{list_id}"));
     let delete_confirmation = RwSignal::new(false);
@@ -130,7 +131,12 @@ fn ListCard(list: List, store: ItemStore, #[prop(into)] is_current: Signal<bool>
     view! {
         <div
             class=card_class
-            on:click=move |_| open_list()
+            on:click=move |_| {
+                // A drag that starts in the form and ends outside it is a click on the card.
+                if !share_open.get_untracked() {
+                    open_list();
+                }
+            }
         >
             <div class="list-card-content">
                 <h3>
@@ -167,7 +173,7 @@ fn ListCard(list: List, store: ItemStore, #[prop(into)] is_current: Signal<bool>
                         class="share-button"
                         node_ref=share_button
                         aria-label=share_label
-                        aria-expanded=move || sharing.get().to_string()
+                        aria-expanded=move || share_open.get().to_string()
                         aria-controls=share_panel_id.get_value()
                         on:click=move |ev| {
                             ev.stop_propagation();
@@ -180,10 +186,9 @@ fn ListCard(list: List, store: ItemStore, #[prop(into)] is_current: Signal<bool>
                 <div
                     id=share_panel_id.get_value()
                     class="share-panel"
-                    class:hidden=move || !sharing.get() || read_only.get()
+                    class:hidden=move || !share_open.get()
                     role="group"
                     aria-label=share_label
-                    on:click=move |ev| ev.stop_propagation()
                     on:keydown=move |ev| {
                         if ev.key() == "Escape" {
                             sharing.set(false);
@@ -193,7 +198,7 @@ fn ListCard(list: List, store: ItemStore, #[prop(into)] is_current: Signal<bool>
                         }
                     }
                 >
-                    <Show when=move || sharing.get() && !read_only.get()>
+                    <Show when=move || share_open.get()>
                         <ShareForm store=store list_id=Signal::stored(list_id) />
                     </Show>
                 </div>

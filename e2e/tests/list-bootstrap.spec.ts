@@ -224,8 +224,8 @@ test.describe("List bootstrap under enforced auth", () => {
     const before = Date.now();
     await page.locator("button.access-create").click();
     const linkText = page.locator(".access-link-text");
-    await expect(linkText).toContainText("/join#", { timeout: 15_000 });
-    const token = (await linkText.textContent())!.split("/join#")[1];
+    await expect(linkText).toHaveValue(/\/join#/, { timeout: 15_000 });
+    const token = (await linkText.inputValue()).split("/join#")[1];
 
     const info = await fetch(backendUrl("tokens/info"), { headers: { Authorization: `Bearer ${token}` } });
     expect(info.status).toBe(200);

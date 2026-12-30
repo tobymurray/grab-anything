@@ -115,6 +115,9 @@ async function expectWritable(page: Page): Promise<void> {
 }
 
 test.describe("Sharing from the dashboard", () => {
+  // The service worker fetches API calls itself, out of reach of page.route.
+  test.use({ serviceWorkers: "block" });
+
   /** Creates a list with one item, "Milk", and returns its card on the dashboard. */
   async function ownCard(page: Page, name: string): Promise<{ card: Locator; listId: string }> {
     const listId = await navigateToList(page, name);
@@ -126,8 +129,32 @@ test.describe("Sharing from the dashboard", () => {
 
   async function createdLink(card: Locator): Promise<string> {
     const link = card.locator(".access-link-text");
-    await expect(link).toContainText("/join#", { timeout: 15_000 });
-    return (await link.textContent())!;
+    await expect(link).toHaveValue(/\/join#/, { timeout: 15_000 });
+    return link.inputValue();
+  }
+
+  /** Replaces the clipboard, which tests cannot read in every browser. Returns what was copied. */
+  async function fakeClipboard(page: Page, works = true): Promise<() => Promise<string[]>> {
+    await page.addInitScript((works) => {
+      const copied: string[] = [];
+      Object.assign(window, { copied });
+      navigator.clipboard.writeText = async (text) => {
+        if (!works) throw new DOMException("refused", "NotAllowedError");
+        copied.push(text);
+      };
+    }, works);
+    return () => page.evaluate(() => (window as unknown as { copied: string[] }).copied);
+  }
+
+  /** Holds back requests for a link until the returned function is called. */
+  async function holdLinks(page: Page): Promise<() => void> {
+    let release!: () => void;
+    const released = new Promise<void>((resolve) => (release = resolve));
+    await page.route("**/tokens/authorized", async (route) => {
+      await released;
+      await route.continue();
+    });
+    return release;
   }
 
   async function permissionOf(link: string): Promise<string> {
@@ -136,6 +163,7 @@ test.describe("Sharing from the dashboard", () => {
   }
 
   test("the default link opens the list read-only", async ({ page, browser }) => {
+    const copied = await fakeClipboard(page);
     const { card, listId } = await ownCard(page, `Default-${Date.now()}`);
     await card.locator("button.share-button").click();
     await expect(card.locator(".access-share-help")).toHaveText(
@@ -143,7 +171,8 @@ test.describe("Sharing from the dashboard", () => {
     );
     await card.locator("button.access-create").click();
     const link = await createdLink(card);
-    await expect(card.getByRole("status")).toContainText("Read-only link");
+    await expect(card.getByRole("status")).toHaveText("Read-only link copied to the clipboard.");
+    expect(await copied()).toEqual([link]);
     expect(page.url()).not.toContain("/list/");
 
     const sharee = await newDevice(browser);
@@ -161,7 +190,6 @@ test.describe("Sharing from the dashboard", () => {
     await expect(item(sharee, "Smuggled")).toHaveCount(0);
     await sharee.context().close();
 
-    // Past the app: the server refuses the link's token too.
     const token = link.split("/join#")[1];
     expect((await post("items", token, { title: "Smuggled" })).status).toBe(403);
     expect((await post("sync", token, { mutations: [{ ListDelete: listId }], since: 0 })).status).toBe(403);
@@ -216,6 +244,78 @@ test.describe("Sharing from the dashboard", () => {
     expect(page.url()).not.toContain("/list/");
   });
 
+  test("the choices cannot change while a link is being created, and changing one drops the link", async ({ page }) => {
+    const { card } = await ownCard(page, `Choices-${Date.now()}`);
+    const release = await holdLinks(page);
+    await card.locator("button.share-button").click();
+    await card.locator("select.access-permission").selectOption("write");
+    await card.locator("button.access-create").click();
+    await expect(card.locator("select.access-permission")).toBeDisabled();
+    await expect(card.locator("select.access-lifetime")).toBeDisabled();
+    release();
+    expect(await permissionOf(await createdLink(card))).toBe("write");
+
+    await card.locator("select.access-lifetime").selectOption("3600000");
+    await expect(card.locator(".access-link-text")).toHaveCount(0);
+  });
+
+  test("closing the form while a link is being created leaves the clipboard alone", async ({ page }) => {
+    const copied = await fakeClipboard(page);
+    const { card } = await ownCard(page, `Closed-${Date.now()}`);
+    const release = await holdLinks(page);
+    const share = card.locator("button.share-button");
+    await share.click();
+    await card.locator("select.access-permission").selectOption("write");
+    await card.locator("button.access-create").click();
+    await page.keyboard.press("Escape");
+    await share.click();
+    const answered = page.waitForResponse("**/tokens/authorized");
+    release();
+    await (await answered).finished();
+
+    await card.locator("button.access-create").click();
+    const link = await createdLink(card);
+    expect(await permissionOf(link)).toBe("read");
+    expect(await copied()).toEqual([link]);
+  });
+
+  test("a link the browser did not copy can be selected by keyboard and by click", async ({ page }) => {
+    await fakeClipboard(page, false);
+    const { card } = await ownCard(page, `Refused-${Date.now()}`);
+    await card.locator("button.share-button").click();
+    const status = card.getByRole("status");
+    await expect(status).toHaveCount(1);
+    await expect(status).toBeEmpty();
+    await card.locator("button.access-create").click();
+    const link = await createdLink(card);
+    await expect(status).toHaveText("Read-only link created. Copy it from here:");
+
+    const field = card.getByRole("textbox", { name: "Share link" });
+    const selected = () =>
+      field.evaluate((e: HTMLInputElement) => e.value.slice(e.selectionStart!, e.selectionEnd!));
+    await card.locator("button.access-create").focus();
+    await page.keyboard.press("Tab");
+    await expect(field).toBeFocused();
+    expect(await selected()).toBe(link);
+    await field.evaluate((e: HTMLInputElement) => e.setSelectionRange(0, 0));
+    await field.click();
+    expect(await selected()).toBe(link);
+  });
+
+  test("a drag that starts in the form and ends on the card does not open the list", async ({ page }) => {
+    const { card } = await ownCard(page, `Drag-${Date.now()}`);
+    await card.locator("button.share-button").click();
+    const from = (await card.locator(".access-share-help").boundingBox())!;
+    const to = (await card.locator(".item-count").boundingBox())!;
+    await page.mouse.move(from.x + 40, from.y + from.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(to.x + 5, to.y + 5, { steps: 5 });
+    await page.mouse.up();
+    await card.locator("button.access-create").click({ timeout: 5_000 });
+    await createdLink(card);
+    expect(page.url()).not.toContain("/list/");
+  });
+
   test("a list made offline says why it cannot be shared, and can be once online", async ({ page }) => {
     await page.goto("/");
     await waitForApp(page);
@@ -251,10 +351,10 @@ test.describe("Read-only share links", () => {
     await page.locator("select.access-permission").selectOption("read");
     await page.locator("button.access-create").click();
     const link = page.locator(".access-link-text");
-    await expect(link).toContainText("/join#", { timeout: 15_000 });
+    await expect(link).toHaveValue(/\/join#/, { timeout: 15_000 });
 
     const sharee = await newDevice(browser);
-    await acceptLink(sharee, (await link.textContent())!);
+    await acceptLink(sharee, await link.inputValue());
     await expect(item(sharee, "Milk")).toBeVisible({ timeout: 15_000 });
     await expect(sharee.locator(".header h1")).toHaveText(name);
 
@@ -568,7 +668,7 @@ test.describe("Several links for one list", () => {
     await page.locator("button.access-toggle").click();
     await expect(page.locator(".access-row", { hasText: "this device" })).toBeVisible({ timeout: 10_000 });
     await page.locator("button.access-create").click();
-    await expect(page.locator(".access-link-text")).toContainText("/join#", { timeout: 10_000 });
+    await expect(page.locator(".access-link-text")).toHaveValue(/\/join#/, { timeout: 10_000 });
   });
 
   test("a list whose links have all stopped working stays as a copy until a new link arrives", async ({ page }) => {
