@@ -686,6 +686,20 @@ impl World {
             if let Some(item) = tab.core.items().iter().find(told) {
                 return Err(format!("device {d} tab {t}: a deleted item is back: {item:?}"));
             }
+            let deleting = |id: Uuid, list_id: Uuid| {
+                tab.core.queue().iter().any(|m| match m {
+                    Mutation::ItemDelete { id: item, .. } => *item == id,
+                    Mutation::ListDelete(list) => *list == list_id,
+                    _ => false,
+                })
+            };
+            let back = |i: &&Item| deleting(i.id, i.list_id);
+            if let Some(item) = tab.core.items().iter().find(back) {
+                return Err(format!("device {d} tab {t}: shows an item it is deleting: {item:?}"));
+            }
+            if let Some(list) = tab.core.lists().iter().find(|l| deleting(l.id, l.id)) {
+                return Err(format!("device {d} tab {t}: shows a list it is deleting: {list:?}"));
+            }
             for (id, cursor) in tab.core.cursors() {
                 self.check_seen(d, *id, *cursor, &tab.core)
                     .map_err(|e| format!("device {d} tab {t}: {e}"))?;

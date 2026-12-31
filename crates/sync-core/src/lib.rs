@@ -261,6 +261,7 @@ impl SyncCore {
         }
         let mut touched = Touched::new();
         self.apply_from_server(mutation, &mut touched);
+        self.apply_queued_deletions(&mut touched);
         Effects {
             catch_up: cursor.is_some_and(|c| seq > c + 1),
             ..self.effects(touched)
@@ -363,6 +364,7 @@ impl SyncCore {
                 for m in &response.mutations {
                     self.apply_from_server(m, &mut touched);
                 }
+                self.apply_queued_deletions(&mut touched);
                 self.cursors.insert(list_id, response.cursor);
                 let mut effects = self.effects(touched);
                 effects.save.whole_list = whole_list;
@@ -408,6 +410,21 @@ impl SyncCore {
         Effects {
             failed: mutations,
             ..self.effects(Touched::new())
+        }
+    }
+
+    /// What the server sends can hold something that this device has deleted, but the server not yet.
+    fn apply_queued_deletions(&mut self, touched: &mut Touched) {
+        let undone = |m: &&Mutation| match m {
+            Mutation::ItemDelete { id, list_id } => self.items.iter().any(|i| i.id == *id && i.list_id == *list_id),
+            Mutation::ListDelete(id) => {
+                self.lists.iter().any(|l| l.id == *id) || self.items.iter().any(|i| i.list_id == *id)
+            }
+            _ => false,
+        };
+        let deletions: Vec<Mutation> = self.queue.iter().filter(undone).cloned().collect();
+        for m in &deletions {
+            self.apply(m, touched);
         }
     }
 
@@ -697,6 +714,36 @@ mod tests {
         let effects = core.answered(request, too_large(), false);
         assert_eq!(effects, Effects::default(), "asked again only in the next round");
         assert_eq!(core.queue().len(), 2);
+    }
+
+    #[test]
+    fn an_answer_does_not_bring_back_an_item_whose_deletion_is_still_queued() {
+        let list = List::new("Groceries", "a0", false);
+        let gone = Item::new_with_timestamp(list.id, "gone", "a0", 1);
+        let mut core = holding(&gone);
+        let add = Mutation::ItemAdd(Item::new_with_timestamp(list.id, "new", "a1", 1));
+        let _ = core.edit(add.clone());
+        let _ = core.edit(Mutation::ItemDelete {
+            id: gone.id,
+            list_id: list.id,
+        });
+        let (request, _) = core.request(list.id, false);
+        assert!(core.answered(request, Err(Refusal::Invalid), false).again);
+        let (request, _) = core.request(list.id, false);
+        assert_eq!(request.mutations, [add]);
+        let answer = SyncResponse {
+            mutations: vec![Mutation::ItemAdd(gone.clone())],
+            cursor: 1,
+            snapshot: Some(Snapshot {
+                list,
+                items: vec![gone.clone()],
+            }),
+            reset: false,
+            protocol: shared::PROTOCOL_VERSION,
+        };
+        let effects = core.answered(request, Ok(answer), false);
+        assert!(!core.items().iter().any(|i| i.id == gone.id));
+        assert!(effects.save.gone.contains(&gone.id));
     }
 
     #[test]
