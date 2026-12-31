@@ -61,15 +61,35 @@ pub struct Request {
 /// Why a [`Request`] got no response, as far as the sync rules care.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Refusal {
-    /// No answer, or one that says to try again.
+    /// No answer, a fault of the server, or an answer that is not the server's: try again.
     Retry,
     ListDeleted,
     /// The server does not know the token, and may never: ask again only when everything is synced.
     NotRecognised,
     /// The token only grants read access.
     ReadOnly,
-    /// Sending the same again can never work.
-    Final,
+    /// The token will never open the list again, or never did.
+    NoAccess,
+    /// One of the changes can never be applied; those before it were.
+    Invalid,
+    /// All of it at once is too much.
+    TooLarge,
+}
+
+impl Refusal {
+    /// What an HTTP error says; without an `errcode` nobody has judged the changes (`API.md`, Errors).
+    pub fn from_http(status: u16, errcode: Option<&str>) -> Self {
+        match errcode {
+            // A sync of a list that the same request deleted is answered with `NOT_FOUND`.
+            Some("LIST_DELETED" | "NOT_FOUND") => Self::ListDeleted,
+            Some("TOKEN_UNKNOWN") => Self::NotRecognised,
+            Some("TOKEN_REVOKED" | "TOKEN_EXPIRED" | "LIST_TAKEN") => Self::NoAccess,
+            Some("INSUFFICIENT_PERMISSION") => Self::ReadOnly,
+            Some("BAD_REQUEST" | "FORBIDDEN") => Self::Invalid,
+            _ if status == 413 => Self::TooLarge,
+            _ => Self::Retry,
+        }
+    }
 }
 
 /// The entities an event may have changed, each with its list.
@@ -99,6 +119,8 @@ pub struct SyncCore {
     /// Set when a full round was wanted but could not run, or a list failed with a
     /// retriable error; the next round then syncs every known list.
     full_round_owed: bool,
+    /// How many of a list's changes to send at once, while looking for the one that got a request refused.
+    batch: BTreeMap<Uuid, usize>,
 }
 
 impl SyncCore {
@@ -195,6 +217,7 @@ impl SyncCore {
         self.apply(&Mutation::ListDelete(list_id), &mut touched);
         self.queue.retain(|m| m.list_id() != list_id);
         self.cursors.remove(&list_id);
+        self.batch.remove(&list_id);
         Effects {
             forgotten: Some(list_id),
             ..self.effects(touched)
@@ -238,6 +261,7 @@ impl SyncCore {
         }
         let mut touched = Touched::new();
         self.apply_from_server(mutation, &mut touched);
+        self.apply_queued_deletions(&mut touched);
         Effects {
             catch_up: cursor.is_some_and(|c| seq > c + 1),
             ..self.effects(touched)
@@ -304,6 +328,9 @@ impl SyncCore {
             self.cursors.remove(&list_id);
             effects = self.fail(std::mem::take(&mut mutations));
         }
+        if let Some(batch) = self.batch.get(&list_id) {
+            mutations.truncate(*batch);
+        }
         let since = self.cursors.get(&list_id).copied();
         let request = Request {
             list_id,
@@ -337,14 +364,23 @@ impl SyncCore {
                 for m in &response.mutations {
                     self.apply_from_server(m, &mut touched);
                 }
-                self.cursors.insert(list_id, response.cursor);
+                self.apply_queued_deletions(&mut touched);
+                let unsent_add = |m: &Mutation| m.list_id() == list_id && matches!(m, Mutation::ItemAdd(_));
+                if whole_list.is_some() && self.queue.iter().any(unsent_add) {
+                    // The snapshot may lack that item because another tab has sent and deleted it, and a cursor
+                    // stored now would hide the deletion after a reload.
+                    self.cursors.remove(&list_id);
+                    self.full_round_owed = true;
+                } else {
+                    self.cursors.insert(list_id, response.cursor);
+                }
                 let mut effects = self.effects(touched);
                 effects.save.whole_list = whole_list;
+                effects.again = self.batch.contains_key(&list_id) && self.queue.iter().any(|m| m.list_id() == list_id);
+                if !effects.again {
+                    self.batch.remove(&list_id);
+                }
                 effects
-            }
-            Err(Refusal::Retry) => {
-                self.full_round_owed = true;
-                Effects::default()
             }
             Err(Refusal::NotRecognised) => Effects::default(),
             Err(Refusal::ListDeleted) => self.forget_list(list_id),
@@ -353,7 +389,26 @@ impl SyncCore {
                 self.cursors.remove(&list_id);
                 self.fail(mutations)
             }
-            Err(Refusal::Final) => self.fail(mutations),
+            Err(Refusal::NoAccess) => self.fail(mutations),
+            // Halving the request finds the change at fault, so that the others are not lost with it.
+            Err(Refusal::Invalid | Refusal::TooLarge) if mutations.len() > 1 => {
+                self.batch.insert(list_id, mutations.len() / 2);
+                Effects {
+                    again: true,
+                    ..Effects::default()
+                }
+            }
+            Err(Refusal::Invalid) if !mutations.is_empty() => {
+                self.batch.remove(&list_id);
+                Effects {
+                    again: true,
+                    ..self.fail(mutations)
+                }
+            }
+            Err(Refusal::Retry | Refusal::Invalid | Refusal::TooLarge) => {
+                self.full_round_owed = true;
+                Effects::default()
+            }
         }
     }
 
@@ -363,6 +418,21 @@ impl SyncCore {
         Effects {
             failed: mutations,
             ..self.effects(Touched::new())
+        }
+    }
+
+    /// What the server sends can hold something that this device has deleted, but the server not yet.
+    fn apply_queued_deletions(&mut self, touched: &mut Touched) {
+        let undone = |m: &&Mutation| match m {
+            Mutation::ItemDelete { id, list_id } => self.items.iter().any(|i| i.id == *id && i.list_id == *list_id),
+            Mutation::ListDelete(id) => {
+                self.lists.iter().any(|l| l.id == *id) || self.items.iter().any(|i| i.list_id == *id)
+            }
+            _ => false,
+        };
+        let deletions: Vec<Mutation> = self.queue.iter().filter(undone).cloned().collect();
+        for m in &deletions {
+            self.apply(m, touched);
         }
     }
 
@@ -596,6 +666,133 @@ mod tests {
         core.cursors.insert(list_id, 5);
         let _ = core.forget_list(list_id);
         assert_eq!(core.request(list_id, false).0.since, None);
+    }
+
+    #[test]
+    fn only_the_change_at_fault_is_given_up() {
+        let list_id = Uuid::now_v7();
+        let mut core = SyncCore::default();
+        let adds: Vec<Mutation> = (0..9)
+            .map(|n| Mutation::ItemAdd(Item::new_with_timestamp(list_id, n.to_string(), "a0", 1)))
+            .collect();
+        let bad = [&adds[2], &adds[7]];
+        for m in &adds {
+            let _ = core.edit(m.clone());
+        }
+        let (mut applied, mut failed, mut requests) = (Vec::new(), Vec::new(), 0);
+        loop {
+            let (request, _) = core.request(list_id, false);
+            requests += 1;
+            let first_bad = request.mutations.iter().position(|m| bad.contains(&m));
+            let answer = match first_bad {
+                Some(_) => Err(Refusal::from_http(400, Some("BAD_REQUEST"))),
+                None => Ok(SyncResponse {
+                    mutations: request.mutations.clone(),
+                    cursor: 1,
+                    snapshot: None,
+                    reset: false,
+                    protocol: shared::PROTOCOL_VERSION,
+                }),
+            };
+            applied.extend(request.mutations[..first_bad.unwrap_or(request.mutations.len())].to_vec());
+            let effects = core.answered(request, answer, false);
+            failed.extend(effects.failed);
+            if !effects.again {
+                break;
+            }
+        }
+        assert_eq!(failed.iter().collect::<Vec<_>>(), bad);
+        assert!(core.queue().is_empty());
+        assert!(adds.iter().all(|m| applied.contains(m) != bad.contains(&m)));
+        assert!(requests < 20, "{requests} requests");
+    }
+
+    #[test]
+    fn a_request_that_is_too_large_is_split_and_nothing_given_up() {
+        let list_id = Uuid::now_v7();
+        let mut core = SyncCore::default();
+        for title in ["a", "b"] {
+            let _ = core.edit(Mutation::ItemAdd(Item::new_with_timestamp(list_id, title, "a0", 1)));
+        }
+        let too_large = || Err(Refusal::from_http(413, None));
+        let (request, _) = core.request(list_id, false);
+        assert!(core.answered(request, too_large(), false).again);
+        let (request, _) = core.request(list_id, false);
+        assert_eq!(request.mutations.len(), 1);
+        let effects = core.answered(request, too_large(), false);
+        assert_eq!(effects, Effects::default(), "asked again only in the next round");
+        assert_eq!(core.queue().len(), 2);
+    }
+
+    #[test]
+    fn an_answer_does_not_bring_back_an_item_whose_deletion_is_still_queued() {
+        let list = List::new("Groceries", "a0", false);
+        let gone = Item::new_with_timestamp(list.id, "gone", "a0", 1);
+        let mut core = holding(&gone);
+        let add = Mutation::ItemAdd(Item::new_with_timestamp(list.id, "new", "a1", 1));
+        let _ = core.edit(add.clone());
+        let _ = core.edit(Mutation::ItemDelete {
+            id: gone.id,
+            list_id: list.id,
+        });
+        let (request, _) = core.request(list.id, false);
+        assert!(core.answered(request, Err(Refusal::Invalid), false).again);
+        let (request, _) = core.request(list.id, false);
+        assert_eq!(request.mutations, [add]);
+        let answer = SyncResponse {
+            mutations: vec![Mutation::ItemAdd(gone.clone())],
+            cursor: 1,
+            snapshot: Some(Snapshot {
+                list,
+                items: vec![gone.clone()],
+            }),
+            reset: false,
+            protocol: shared::PROTOCOL_VERSION,
+        };
+        let effects = core.answered(request, Ok(answer), false);
+        assert!(!core.items().iter().any(|i| i.id == gone.id));
+        assert!(effects.save.gone.contains(&gone.id));
+    }
+
+    #[test]
+    fn a_reset_while_looking_for_a_refused_change_replaces_the_cursor() {
+        let list = List::new("Groceries", "a0", false);
+        let items = ["Milk", "Bread"].map(|t| Item::new_with_timestamp(list.id, t, "a0", 1));
+        let mut core = holding(&items[0]);
+        core.cursors.insert(list.id, 50);
+        for item in &items {
+            let _ = core.edit(set_complete(item, true, 5));
+        }
+        let (request, _) = core.request(list.id, false);
+        assert!(core.answered(request, Err(Refusal::Invalid), false).again);
+        let (request, _) = core.request(list.id, false);
+        let answer = SyncResponse {
+            mutations: Vec::new(),
+            cursor: 47,
+            snapshot: Some(Snapshot {
+                list: list.clone(),
+                items: items.to_vec(),
+            }),
+            reset: true,
+            protocol: shared::PROTOCOL_VERSION,
+        };
+        assert!(core.answered(request, Ok(answer), false).again);
+        assert_eq!(core.request(list.id, false).0.since, Some(47));
+    }
+
+    #[test]
+    fn only_the_servers_own_verdict_ends_an_edit() {
+        for status in [301, 400, 403, 404, 409, 410, 422, 429, 500, 502] {
+            assert_eq!(Refusal::from_http(status, None), Refusal::Retry, "{status}");
+        }
+        for errcode in [
+            "DATABASE_ERROR",
+            "INTERNAL_ERROR",
+            "PROTOCOL_UNSUPPORTED",
+            "SOMETHING_NEW",
+        ] {
+            assert_eq!(Refusal::from_http(400, Some(errcode)), Refusal::Retry, "{errcode}");
+        }
     }
 
     #[test]

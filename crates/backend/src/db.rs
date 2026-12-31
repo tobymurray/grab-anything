@@ -14,6 +14,18 @@ use crate::models::DbItem;
 const LIST_HEAD: &str = "SELECT MAX(COALESCE((SELECT MAX(list_seq) FROM mutations WHERE list_id = ?1), 0), \
                                 COALESCE((SELECT compaction_floor FROM lists WHERE id = ?1), 0))";
 
+/// Why a change can never be applied, in words for its author; any other error is a fault that may pass.
+#[derive(Debug)]
+pub struct Refused(pub String);
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Refused {}
+
 #[derive(Clone)]
 pub struct Database {
     pool: SqlitePool,
@@ -527,7 +539,8 @@ impl Database {
     }
 
     /// Applies `mutation` and appends it to the log; returns its per-list sequence number, or `None` if it
-    /// was refused, unlogged, because its item was already deleted from the list.
+    /// was skipped, unlogged, because its item was already deleted from the list. Fails with [`Refused`] if the
+    /// change itself is at fault.
     /// Updates only take effect when their `updated_at` is newer than the last write to the
     /// same item field, or to the list (last write wins, ties keep the row). This matches
     /// `Mutation::apply_to_items` / `apply_to_lists`, so a late-arriving stale update can never
@@ -624,7 +637,7 @@ impl Database {
                 .fetch_one(&mut **tx)
                 .await?;
         if item_is_in_another_list && !changes_a_list {
-            return Err(anyhow::anyhow!("The item is not in list {}", mutation.list_id()));
+            return Err(Refused(format!("The item is not in list {}", mutation.list_id())).into());
         }
 
         match mutation {
@@ -670,7 +683,7 @@ impl Database {
                         .await?;
 
                 if is_default.is_some() {
-                    return Err(anyhow::anyhow!("Cannot delete default list"));
+                    return Err(Refused("Cannot delete default list".to_string()).into());
                 }
 
                 // Check if already deleted (idempotency via tombstone)
@@ -714,7 +727,7 @@ impl Database {
                         .await?;
 
                 if is_deleted.is_some() {
-                    return Err(anyhow::anyhow!("Cannot add item to deleted list {}", item.list_id));
+                    return Err(Refused(format!("Cannot add item to deleted list {}", item.list_id)).into());
                 }
 
                 // Verify list exists
@@ -724,7 +737,7 @@ impl Database {
                     .await?;
 
                 if list_exists.is_none() {
-                    return Err(anyhow::anyhow!("List {} does not exist", item.list_id));
+                    return Err(Refused(format!("List {} does not exist", item.list_id)).into());
                 }
 
                 insert_item(tx, item, shared::current_timestamp_ms()).await?;
@@ -941,6 +954,10 @@ impl Database {
         let mut tx = self.pool.begin().await?;
         let compact_before = now_ms - compact_after_ms;
 
+        // An edit that came before its item's first add did nothing, however new it is, so it beats nothing after that.
+        // Nor does one up to the floor: a device past it never gets that one, and it outlasts the add if the clock was
+        // set back.
+        // The unary plus keeps SQLite off the index on `list_seq`, or it would read the whole list for every row.
         let superseded = sqlx::query(
             r#"
             DELETE FROM mutations
@@ -953,6 +970,13 @@ impl Database {
                     AND winner.list_id = mutations.list_id
                     AND winner.mutation_type = mutations.mutation_type
                     AND (winner.updated_at, -winner.id) > (mutations.updated_at, -mutations.id)
+                    AND COALESCE((
+                        SELECT MIN(added.id) FROM mutations added
+                        WHERE added.target_id = mutations.target_id
+                          AND added.list_id = mutations.list_id
+                          AND added.mutation_type = 'ItemAdd'
+                    ), 0) NOT BETWEEN winner.id AND mutations.id
+                    AND +winner.list_seq > COALESCE((SELECT compaction_floor FROM lists WHERE id = mutations.list_id), 0)
               )
             "#,
         )

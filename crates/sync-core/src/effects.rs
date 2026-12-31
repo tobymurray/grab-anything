@@ -14,6 +14,8 @@ pub struct Effects {
     pub send: Option<Mutation>,
     /// Changes were missed: start a round over every list.
     pub catch_up: bool,
+    /// Not everything queued for the list was sent: make its next request now.
+    pub again: bool,
     /// Changes the server will never accept, no longer queued.
     pub failed: Vec<Mutation>,
     /// This device no longer has the list: drop its tokens.

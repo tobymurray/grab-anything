@@ -15,12 +15,8 @@ entry when it is done; git keeps the history.
 - **Nothing shows that the server does not recognise a list's token.** The list stays editable and
   its edits stay queued, in case the server is running with the wrong database. If the token is
   gone for good, they never sync.
-- **An edit can be lost to some devices if it reached the server both before and after its item was
-  added.** `Database::compact` keeps the first of the two log entries, and a device that reads the
-  log has no item yet to apply it to.
-- **One refused change fails all the changes sent with it.** They leave the queue together. The
-  banner offers a retry, but only until the page is reloaded; after that nothing shows that they
-  never synced.
+- **A refused change is only shown until the page is reloaded.** The banner offers a retry; after a
+  reload nothing shows that the change never synced.
 - **Local save errors are silent.** `db_service.rs` ignores failed writes, for example when
   storage is full, and stops working if the database cannot be opened.
 

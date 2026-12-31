@@ -131,6 +131,25 @@ async fn test_ws_closes_after_auth_timeout() {
     assert!(closed);
 }
 
+/// Leaving the list out of the acknowledgement would say that its token is no good.
+#[tokio::test]
+async fn a_token_that_cannot_be_checked_closes_the_connection_unanswered() {
+    let state = build_test_state().await;
+    let ws_url = start_ws_server(state.clone()).await;
+    state.db.pool().close().await;
+
+    let (mut ws, _) = tokio_tungstenite::connect_async(&ws_url).await.expect("connect");
+    let auth = WsMessage::Auth {
+        tokens: vec!["some token".into()],
+        protocol: shared::PROTOCOL_VERSION,
+    };
+    let auth = serde_json::to_string(&auth).unwrap();
+    ws.send(TMsg::Text(auth.into())).await.expect("send Auth");
+    let answer = tokio::time::timeout(Duration::from_millis(600), ws.next()).await;
+    let answer = answer.expect("closed at once");
+    assert!(matches!(answer, None | Some(Ok(TMsg::Close(_)) | Err(_))), "{answer:?}");
+}
+
 /// A valid Auth message must produce an AuthAck listing the authorized list_ids.
 #[tokio::test]
 async fn test_ws_valid_auth_gets_authack_with_list() {

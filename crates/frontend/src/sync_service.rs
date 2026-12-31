@@ -2,167 +2,72 @@ use crate::app_config::FrontendConfig;
 use crate::log_debug;
 use serde::Deserialize;
 use shared::{CreateListRequest, List, Mutation, SyncRequest, SyncResponse};
+use sync_core::Refusal;
 use uuid::Uuid;
 use web_sys::console;
 
-/// Categorized sync errors for proper handling and retry logic
+/// Why a request failed.
 #[derive(Debug, Clone)]
 pub enum SyncError {
-    /// Network-level errors (no connection, timeout, DNS failure)
-    /// These are temporary and should be retried with backoff
+    /// No answer.
     Network(String),
-
-    /// HTTP 4xx errors indicating client mistakes
-    /// These are often permanent and need different handling
-    ClientError {
+    /// A success, but not with the body our server sends.
+    Unreadable(String),
+    /// An error status; [`Refusal::from_http`] says what it means.
+    Http {
         status: u16,
+        errcode: Option<String>,
         message: String,
-        /// Whether this error is retriable (e.g., 429 rate limit vs 400 bad request)
-        retriable: bool,
     },
-
-    /// HTTP 5xx errors indicating server problems
-    /// These are temporary and should be retried
-    ServerError { status: u16, message: String },
-
-    /// JSON serialization/deserialization errors
-    /// Usually indicates version mismatch or corruption
-    SerializationError(String),
-
-    /// Foreign key constraint violations
-    /// Special case of ClientError that needs auto-fix logic
-    ForeignKeyViolation {
-        message: String,
-        missing_list_id: Option<Uuid>,
-    },
-
-    /// The token was revoked or has expired, so it will never work again.
-    TokenAuthenticationFailed { message: String },
-
-    /// The token may still be good: the server may be running with the wrong database, or
-    /// something in front of it may have answered.
-    TokenNotRecognised { message: String },
-
-    /// The token is valid but only grants read access, so the changes sent with it were refused.
+    /// The change was not sent, because the list is read-only here.
     ReadOnly,
-
-    /// The list was deleted on the server; the local copy should be discarded.
-    ListDeleted,
-
-    /// The server itself has no such thing, which a 404 from something in front of it does not say.
-    NotFound,
-
-    /// The server speaks an older protocol than this client; retry once it has been updated.
-    ServerOutdated,
 }
 
 impl SyncError {
-    /// Returns true if this error should be retried
-    pub fn is_retriable(&self) -> bool {
+    pub fn refusal(&self) -> Refusal {
         match self {
-            SyncError::Network(_) => true,
-            SyncError::ClientError { retriable, .. } => *retriable,
-            SyncError::ServerError { .. } => true,
-            SyncError::SerializationError(_) => false,
-            // Foreign key violations are NOT retriable until we implement auto-fix (Step 6)
-            // They need manual intervention or the auto-fix logic to inject missing list mutations
-            SyncError::ForeignKeyViolation { .. } => false,
-            // Token auth failures are NOT retriable - user needs new token
-            SyncError::TokenAuthenticationFailed { .. } => false,
-            SyncError::TokenNotRecognised { .. } => true,
-            SyncError::ReadOnly => false,
-            SyncError::ListDeleted | SyncError::NotFound => false,
-            SyncError::ServerOutdated => true,
+            SyncError::Network(_) | SyncError::Unreadable(_) => Refusal::Retry,
+            SyncError::Http { status, errcode, .. } => Refusal::from_http(*status, errcode.as_deref()),
+            SyncError::ReadOnly => Refusal::ReadOnly,
         }
     }
 
     /// Returns a user-friendly error message
     pub fn user_message(&self) -> String {
-        match self {
-            SyncError::Network(msg) => format!("Network error: {}", msg),
-            SyncError::ClientError { message, .. } => format!("Sync error: {}", message),
-            SyncError::ServerError { status, .. } => {
-                format!("Server error ({}). Please try again later.", status)
-            }
-            SyncError::SerializationError(msg) => {
-                format!("Data format error: {}. App may need updating.", msg)
-            }
-            SyncError::ForeignKeyViolation { message, .. } => {
-                format!("Sync conflict: {}", message)
-            }
-            SyncError::TokenAuthenticationFailed { message } => {
-                format!(
-                    "Access to this list was removed ({}). Your copy stays on this device but no longer syncs; ask for a new share link.",
-                    message
-                )
-            }
-            SyncError::TokenNotRecognised { message } => {
-                format!("The server did not accept this device's access: {message}")
-            }
-            SyncError::ReadOnly => {
+        let (status, errcode, message) = match self {
+            SyncError::Network(msg) => return format!("Network error: {msg}"),
+            SyncError::Unreadable(msg) => return format!("Data format error: {msg}. App may need updating."),
+            SyncError::Http {
+                status,
+                errcode,
+                message,
+            } => (*status, errcode.as_deref(), message.as_str()),
+            SyncError::ReadOnly => (403, None, ""),
+        };
+        match self.refusal() {
+            Refusal::ReadOnly => {
                 "This list is shared with you as read only, so your changes to it were not saved.".to_string()
             }
-            SyncError::ListDeleted => "This list was deleted on another device.".to_string(),
-            SyncError::NotFound => "The server could not find this.".to_string(),
-            SyncError::ServerOutdated => "The server is being updated; changes will sync shortly.".to_string(),
+            Refusal::ListDeleted if errcode == Some("NOT_FOUND") => "The server could not find this.".to_string(),
+            Refusal::ListDeleted => "This list was deleted on another device.".to_string(),
+            Refusal::NoAccess => format!(
+                "Access to this list was removed ({message}). Your copy stays on this device but no longer syncs; ask for a new share link."
+            ),
+            Refusal::NotRecognised => format!("The server did not accept this device's access: {message}"),
+            Refusal::Invalid => format!("Sync error: {message}"),
+            Refusal::Retry if errcode == Some("PROTOCOL_UNSUPPORTED") => {
+                "The server is being updated; changes will sync shortly.".to_string()
+            }
+            Refusal::Retry | Refusal::TooLarge => format!("Server error ({status}). Please try again later."),
         }
     }
 
-    /// Parse HTTP status and body into appropriate error type
     fn from_http_error(status: u16, body: String) -> Self {
         let (errcode, message) = parse_error_body(&body);
-        if errcode.as_deref() == Some("LIST_DELETED") {
-            return SyncError::ListDeleted;
-        }
-        if errcode.as_deref() == Some("NOT_FOUND") {
-            return SyncError::NotFound;
-        }
-        if errcode.as_deref() == Some("PROTOCOL_UNSUPPORTED") {
-            return SyncError::ServerOutdated;
-        }
-        if errcode.as_deref() == Some("INSUFFICIENT_PERMISSION") {
-            return SyncError::ReadOnly;
-        }
-        if status == 403 {
-            match errcode.as_deref() {
-                Some("TOKEN_REVOKED" | "TOKEN_EXPIRED") => return SyncError::TokenAuthenticationFailed { message },
-                Some("TOKEN_UNKNOWN") | None => return SyncError::TokenNotRecognised { message },
-                Some(_) => {}
-            }
-        }
-        let body = message;
-
-        // Check for foreign key violation (list doesn't exist)
-        if status == 400 && body.contains("list") && body.contains("does not exist") {
-            // Try to extract list ID from error message
-            let missing_list_id = body
-                .split("list ")
-                .nth(1)
-                .and_then(|s| s.split_whitespace().next())
-                .and_then(|id_str| Uuid::parse_str(id_str).ok());
-
-            return SyncError::ForeignKeyViolation {
-                message: body,
-                missing_list_id,
-            };
-        }
-
-        match status {
-            400..=499 => {
-                // Most 4xx errors are not retriable
-                let retriable = matches!(status, 408 | 429); // Request Timeout, Too Many Requests
-                SyncError::ClientError {
-                    status,
-                    message: body,
-                    retriable,
-                }
-            }
-            500..=599 => SyncError::ServerError { status, message: body },
-            _ => SyncError::ClientError {
-                status,
-                message: body,
-                retriable: false,
-            },
+        SyncError::Http {
+            status,
+            errcode,
+            message,
         }
     }
 
@@ -192,6 +97,11 @@ impl std::fmt::Display for SyncError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{}", self.user_message())
     }
+}
+
+#[derive(Debug, Deserialize)]
+struct RegisteredList {
+    id: Uuid,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -248,12 +158,12 @@ impl SyncService {
         let request = gloo_net::http::Request::post(&url)
             .header("Authorization", &format!("Bearer {token}"))
             .json(&payload)
-            .map_err(|e| SyncError::SerializationError(format!("JSON serialize error: {:?}", e)))?;
+            .map_err(|e| SyncError::Unreadable(format!("JSON serialize error: {:?}", e)))?;
         let response = ok_or_error(request.send().await, "Failed to sync").await?;
         response
             .json()
             .await
-            .map_err(|e| SyncError::SerializationError(format!("JSON parse error: {:?}", e)))
+            .map_err(|e| SyncError::Unreadable(format!("JSON parse error: {:?}", e)))
     }
 
     /// Safe to repeat with the same token.
@@ -269,9 +179,13 @@ impl SyncService {
         };
         let request = gloo_net::http::Request::post(&url)
             .json(&payload)
-            .map_err(|e| SyncError::SerializationError(format!("JSON serialize error: {:?}", e)))?;
-        ok_or_error(request.send().await, "Failed to register list").await?;
-        Ok(())
+            .map_err(|e| SyncError::Unreadable(format!("JSON serialize error: {:?}", e)))?;
+        let response = ok_or_error(request.send().await, "Failed to register list").await?;
+        // A page from something in front of the server can be a success too.
+        match response.json::<RegisteredList>().await {
+            Ok(registered) if registered.id == list.id => Ok(()),
+            other => Err(SyncError::Unreadable(format!("not the registered list: {other:?}"))),
+        }
     }
 
     pub async fn mint_share_token(
@@ -294,12 +208,12 @@ impl SyncService {
         let request = gloo_net::http::Request::post(&url)
             .header("Authorization", &format!("Bearer {token}"))
             .json(&payload)
-            .map_err(|e| SyncError::SerializationError(format!("JSON serialize error: {:?}", e)))?;
+            .map_err(|e| SyncError::Unreadable(format!("JSON serialize error: {:?}", e)))?;
         let response = ok_or_error(request.send().await, "Failed to mint share token").await?;
         response
             .json()
             .await
-            .map_err(|e| SyncError::SerializationError(format!("JSON parse error: {:?}", e)))
+            .map_err(|e| SyncError::Unreadable(format!("JSON parse error: {:?}", e)))
     }
 
     pub async fn token_info(&self, token: &str) -> Result<TokenInfo, SyncError> {
@@ -309,7 +223,7 @@ impl SyncService {
         response
             .json()
             .await
-            .map_err(|e| SyncError::SerializationError(format!("JSON parse error: {:?}", e)))
+            .map_err(|e| SyncError::Unreadable(format!("JSON parse error: {:?}", e)))
     }
 
     /// Returns every token minted for the list, oldest last.
@@ -326,7 +240,7 @@ impl SyncService {
         response
             .json()
             .await
-            .map_err(|e| SyncError::SerializationError(format!("JSON parse error: {:?}", e)))
+            .map_err(|e| SyncError::Unreadable(format!("JSON parse error: {:?}", e)))
     }
 
     pub async fn revoke_token_by_id(&self, list_id: Uuid, token_id: i64, token: &str) -> Result<(), SyncError> {
@@ -367,166 +281,49 @@ mod tests {
     use super::*;
     use shared::Item;
 
-    // --- SyncError::is_retriable ---
-
-    #[test]
-    fn test_network_error_is_retriable() {
-        let err = SyncError::Network("connection refused".to_string());
-        assert!(err.is_retriable());
+    fn ours(status: u16, errcode: &str) -> SyncError {
+        SyncError::from_http_error(status, format!(r#"{{"errcode":"{errcode}","error":"the reason"}}"#))
     }
 
     #[test]
-    fn test_server_error_is_retriable() {
-        let err = SyncError::ServerError {
-            status: 503,
-            message: "service unavailable".to_string(),
-        };
-        assert!(err.is_retriable());
-    }
-
-    #[test]
-    fn test_serialization_error_not_retriable() {
-        let err = SyncError::SerializationError("unexpected token".to_string());
-        assert!(!err.is_retriable());
-    }
-
-    #[test]
-    fn test_fk_violation_not_retriable() {
-        let err = SyncError::ForeignKeyViolation {
-            message: "list X does not exist".to_string(),
-            missing_list_id: None,
-        };
-        assert!(!err.is_retriable());
-    }
-
-    #[test]
-    fn test_token_auth_failed_not_retriable() {
-        let err = SyncError::TokenAuthenticationFailed {
-            message: "revoked".to_string(),
-        };
-        assert!(!err.is_retriable());
-    }
-
-    #[test]
-    fn test_client_error_respects_retriable_flag() {
-        let retriable = SyncError::ClientError {
-            status: 429,
-            message: "rate limited".to_string(),
-            retriable: true,
-        };
-        let permanent = SyncError::ClientError {
-            status: 400,
-            message: "bad request".to_string(),
-            retriable: false,
-        };
-        assert!(retriable.is_retriable());
-        assert!(!permanent.is_retriable());
-    }
-
-    // --- SyncError::from_http_error ---
-
-    #[test]
-    fn test_from_http_error_tells_refusals_apart() {
-        let body = |errcode: &str| format!(r#"{{"errcode":"{errcode}","error":"no"}}"#);
-        let read_only = SyncError::from_http_error(403, body("INSUFFICIENT_PERMISSION"));
-        assert!(matches!(read_only, SyncError::ReadOnly));
-        assert!(!read_only.is_retriable());
-        for errcode in ["TOKEN_REVOKED", "TOKEN_EXPIRED"] {
-            let err = SyncError::from_http_error(403, body(errcode));
-            assert!(matches!(err, SyncError::TokenAuthenticationFailed { .. }), "{errcode}");
+    fn the_servers_errors_are_told_apart() {
+        for (status, errcode, refusal, message) in [
+            (400, "BAD_REQUEST", Refusal::Invalid, "Sync error: the reason"),
+            (403, "FORBIDDEN", Refusal::Invalid, "Sync error: the reason"),
+            (403, "INSUFFICIENT_PERMISSION", Refusal::ReadOnly, "read only"),
+            (403, "TOKEN_REVOKED", Refusal::NoAccess, "removed (the reason)"),
+            (403, "TOKEN_EXPIRED", Refusal::NoAccess, "removed (the reason)"),
+            (403, "TOKEN_UNKNOWN", Refusal::NotRecognised, "did not accept"),
+            (409, "LIST_TAKEN", Refusal::NoAccess, "removed"),
+            (410, "LIST_DELETED", Refusal::ListDeleted, "deleted on another device"),
+            (404, "NOT_FOUND", Refusal::ListDeleted, "could not find"),
+            (400, "PROTOCOL_UNSUPPORTED", Refusal::Retry, "being updated"),
+            (500, "DATABASE_ERROR", Refusal::Retry, "Server error (500)"),
+        ] {
+            let error = ours(status, errcode);
+            assert_eq!(error.refusal(), refusal, "{errcode}");
+            assert!(error.user_message().contains(message), "{error}");
         }
-        for body in [body("TOKEN_UNKNOWN"), String::new(), "<h1>Forbidden</h1>".to_string()] {
-            let err = SyncError::from_http_error(403, body.clone());
-            assert!(matches!(err, SyncError::TokenNotRecognised { .. }), "{body}");
-            assert!(err.is_retriable(), "{body}");
-        }
-        let forbidden = SyncError::from_http_error(403, body("FORBIDDEN"));
-        assert!(matches!(forbidden, SyncError::ClientError { retriable: false, .. }));
     }
 
     #[test]
-    fn only_the_server_itself_can_say_that_something_is_gone() {
-        let ours = r#"{"errcode":"NOT_FOUND","error":"Not found"}"#;
-        assert!(matches!(
-            SyncError::from_http_error(404, ours.to_string()),
-            SyncError::NotFound
-        ));
-        let proxys = SyncError::from_http_error(404, "<h1>404 Not Found</h1>".to_string());
-        assert!(matches!(proxys, SyncError::ClientError { status: 404, .. }));
-        let proxys = SyncError::from_http_error(410, "<h1>410 Gone</h1>".to_string());
-        assert!(matches!(proxys, SyncError::ClientError { status: 410, .. }));
-    }
-
-    #[test]
-    fn test_from_http_error_400_fk_violation_detected() {
-        let body = "list 018f4e6b-0000-7000-8000-000000000001 does not exist".to_string();
-        let err = SyncError::from_http_error(400, body);
-        assert!(
-            matches!(err, SyncError::ForeignKeyViolation { .. }),
-            "400 with FK language should produce ForeignKeyViolation"
-        );
-    }
-
-    #[test]
-    fn test_from_http_error_400_fk_violation_extracts_uuid() {
-        let list_id = uuid::Uuid::parse_str("018f4e6b-0000-7000-8000-000000000001").unwrap();
-        let body = format!("list {} does not exist", list_id);
-        let err = SyncError::from_http_error(400, body);
-        match err {
-            SyncError::ForeignKeyViolation { missing_list_id, .. } => {
-                assert_eq!(missing_list_id, Some(list_id));
+    fn an_answer_from_something_else_is_no_verdict_and_not_shown() {
+        for body in [
+            "",
+            "list 1 does not exist",
+            "<h1>Forbidden</h1>",
+            r#"{"error":"blocked"}"#,
+            "[]",
+        ] {
+            for status in [400, 403, 404, 409, 410, 422, 429, 502] {
+                let error = SyncError::from_http_error(status, body.to_string());
+                assert_eq!(error.refusal(), Refusal::Retry, "{status} {body}");
+                let shown = format!("Server error ({status}). Please try again later.");
+                assert_eq!(error.to_string(), shown, "{body}");
             }
-            _ => panic!("expected ForeignKeyViolation"),
         }
-    }
-
-    #[test]
-    fn test_from_http_error_408_is_retriable() {
-        let err = SyncError::from_http_error(408, "request timeout".to_string());
-        assert!(err.is_retriable(), "408 Request Timeout should be retriable");
-    }
-
-    #[test]
-    fn test_from_http_error_429_is_retriable() {
-        let err = SyncError::from_http_error(429, "too many requests".to_string());
-        assert!(err.is_retriable(), "429 Too Many Requests should be retriable");
-    }
-
-    #[test]
-    fn test_from_http_error_400_not_retriable() {
-        let err = SyncError::from_http_error(400, "bad request".to_string());
-        assert!(!err.is_retriable(), "plain 400 should not be retriable");
-    }
-
-    #[test]
-    fn test_from_http_error_500_is_server_error_and_retriable() {
-        let err = SyncError::from_http_error(500, "internal server error".to_string());
-        assert!(matches!(err, SyncError::ServerError { status: 500, .. }));
-        assert!(err.is_retriable());
-    }
-
-    // --- SyncError::user_message and Display ---
-
-    #[test]
-    fn test_network_error_user_message_contains_detail() {
-        let err = SyncError::Network("DNS failure".to_string());
-        assert!(err.user_message().contains("DNS failure"));
-    }
-
-    #[test]
-    fn test_server_error_user_message_contains_status() {
-        let err = SyncError::ServerError {
-            status: 502,
-            message: "bad gateway".to_string(),
-        };
-        assert!(err.user_message().contains("502"));
-    }
-
-    #[test]
-    fn test_display_delegates_to_user_message() {
-        let err = SyncError::Network("timeout".to_string());
-        let display = format!("{}", err);
-        assert_eq!(display, err.user_message());
+        assert_eq!(SyncError::Unreadable("a page".into()).refusal(), Refusal::Retry);
+        assert_eq!(SyncError::Network("no route".into()).refusal(), Refusal::Retry);
     }
 
     // Before fix: sync_mutations always set device_id: None in SyncRequestPayload,
@@ -608,24 +405,5 @@ mod tests {
         assert!(!item.completed);
         assert_eq!(item.position, "a0");
         assert_eq!(item.updated_at, 1700000001000);
-    }
-
-    #[test]
-    fn test_from_http_error_reads_errcode_bodies() {
-        let deleted = SyncError::from_http_error(410, r#"{"errcode":"LIST_DELETED","error":"gone"}"#.into());
-        assert!(matches!(deleted, SyncError::ListDeleted));
-        assert!(!deleted.is_retriable());
-
-        let revoked = SyncError::from_http_error(403, r#"{"errcode":"TOKEN_REVOKED","error":"revoked"}"#.into());
-        match revoked {
-            SyncError::TokenAuthenticationFailed { message } => assert_eq!(message, "revoked"),
-            other => panic!("unexpected {other:?}"),
-        }
-
-        let bad = SyncError::from_http_error(400, r#"{"errcode":"BAD_REQUEST","error":"nope"}"#.into());
-        match bad {
-            SyncError::ClientError { message, .. } => assert_eq!(message, "nope"),
-            other => panic!("unexpected {other:?}"),
-        }
     }
 }

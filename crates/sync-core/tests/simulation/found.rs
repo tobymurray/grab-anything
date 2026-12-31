@@ -2,6 +2,7 @@
 
 use crate::{
     run,
+    server::Trouble,
     world::{Edit, Field, Step, Wait},
 };
 
@@ -353,7 +354,6 @@ fn an_edit_refused_with_a_revoked_token_goes_out_with_the_next_one() {
     ]);
 }
 
-/// Passes only because `Server::drop_early_repeats` works around the server.
 #[test]
 fn an_edit_logged_before_and_after_its_items_add_survives_compaction() {
     passes_on_shared_list(&[
@@ -367,5 +367,86 @@ fn an_edit_logged_before_and_after_its_items_add_survives_compaction() {
         edit(1, Edit::AddItem(0)),
         catch_up(1, 0),
         Step::Compact { days: 1 },
+    ]);
+}
+
+#[test]
+fn edits_outlast_an_error_that_is_no_verdict_on_them() {
+    for trouble in [
+        Trouble::Database,
+        Trouble::Proxy(400),
+        Trouble::Proxy(403),
+        Trouble::Proxy(410),
+        Trouble::Proxy(413),
+    ] {
+        let ask = [Wait::Timer, Wait::Request, Wait::Answer].map(|what| let_happen(1, 0, what, 1));
+        let steps = [
+            vec![
+                break_connection(1, 0),
+                Step::Trouble(trouble),
+                edit(1, Edit::AddItem(0)),
+                edit(1, Edit::Set(0, Field::Title)),
+            ],
+            [ask.clone(), ask.clone(), ask].concat(),
+            vec![
+                Step::Reload {
+                    device: 1,
+                    tab: 0,
+                    saved: 9,
+                },
+                Step::Recover,
+            ],
+        ];
+        passes_on_shared_list(&steps.concat());
+    }
+}
+
+#[test]
+fn a_refused_change_does_not_take_the_others_along() {
+    passes_on_shared_list(&[
+        break_connection(1, 0),
+        edit(1, Edit::AddItem(0)),
+        edit(1, Edit::Set(0, Field::Title)),
+        edit(1, Edit::Unacceptable(0)),
+        edit(1, Edit::Set(0, Field::Notes)),
+    ]);
+}
+
+#[test]
+fn a_tab_closed_while_it_searches_leaves_no_item_that_another_tab_deleted() {
+    passes(&[
+        edit(0, Edit::AddList),
+        Step::Trouble(Trouble::Database),
+        edit(0, Edit::Unacceptable(0)),
+        edit(0, Edit::AddItem(0)),
+        edit(0, Edit::AddList),
+        let_happen(0, 0, Wait::Load, 1),
+        Step::OpenTab(0),
+        catch_up(0, 1),
+        edit(0, Edit::DeleteItem(0)),
+    ]);
+}
+
+#[test]
+fn a_tab_with_a_slow_answer_leaves_no_item_that_another_tab_deleted() {
+    passes(&[
+        edit(0, Edit::AddList),
+        let_happen(0, 0, Wait::Load, 1),
+        let_happen(0, 0, Wait::Request, 1),
+        let_happen(0, 0, Wait::Answer, 1),
+        edit(0, Edit::AddItem(0)),
+        let_happen(0, 0, Wait::Disk, 3),
+        Step::OpenTab(0),
+        catch_up(0, 1),
+        edit_in(1, 0, Edit::DeleteItem(0)),
+        catch_up(0, 1),
+        let_happen(0, 0, Wait::Request, 1),
+        let_happen(0, 0, Wait::Answer, 1),
+        let_happen(0, 0, Wait::Disk, 3),
+        Step::Reload {
+            device: 0,
+            tab: 0,
+            saved: 3,
+        },
     ]);
 }

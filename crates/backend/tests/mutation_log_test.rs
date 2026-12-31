@@ -108,13 +108,9 @@ proptest! {
             let db = Database::new(":memory:").await.unwrap();
             let mut client = State::default();
             let mut deleted = HashSet::new();
-            for (i, mutation) in setup().iter().chain(&changes).enumerate() {
+            // The changes may add the third item, and edit it before that.
+            for (i, mutation) in setup()[..4].iter().chain(&changes).enumerate() {
                 let refused = deleted.contains(&(mutation.list_id(), mutation.target_id()));
-                let absent = !client.items.iter().any(|item| item.id == mutation.target_id());
-                if matches!(mutation, Mutation::ItemSet { .. }) && absent && !refused {
-                    // No device edits an item before its add, and compaction relies on that.
-                    continue;
-                }
                 let applied = db.apply_mutation(mutation, 0, "d", i as i64).await;
                 if refused {
                     prop_assert!(matches!(applied, Ok(None)), "{:?} was not refused", mutation);
@@ -205,6 +201,92 @@ async fn compaction_keeps_one_update_per_field_and_everything_else() {
     assert_eq!(log.len(), 2 + winners.len() + 1);
     assert_eq!(log[2..log.len() - 1], winners);
     assert_eq!(log.last(), Some(&kept_whatever_happens));
+}
+
+/// The two values with the same time are there because keeping the last of equals would be wrong too.
+#[tokio::test]
+async fn compaction_keeps_the_edit_that_counted_not_the_one_from_before_the_add() {
+    let db = Database::new(":memory:").await.unwrap();
+    let [list, _, add, ..] = &setup()[..] else {
+        unreachable!()
+    };
+    let rename = |title: &str| Mutation::ItemSet {
+        id: ITEMS[0],
+        list_id: LISTS[0],
+        field: ItemField::Title(title.into()),
+        updated_at: 200,
+    };
+    for m in [list, &rename("a"), add, &rename("b"), &rename("a")] {
+        db.apply_mutation(m, 0, "d", 0).await.unwrap();
+    }
+    db.compact(COMPACT_AFTER_MS + 1, COMPACT_AFTER_MS, 0).await.unwrap();
+    let mut replayed = State::default();
+    for (mutation, _) in db.mutations_after(LISTS[0], 0).await.unwrap() {
+        replayed.apply(&mutation);
+    }
+    assert_eq!(replayed.items[0].title, "b");
+    assert_eq!(db.get_item(ITEMS[0]).await.unwrap().unwrap().title, "b");
+}
+
+#[tokio::test]
+async fn compaction_ignores_an_edit_from_before_an_add_that_is_no_longer_logged() {
+    let db = Database::new(":memory:").await.unwrap();
+    let [list, _, add, ..] = &setup()[..] else {
+        unreachable!()
+    };
+    let rename = |title: &str, updated_at| Mutation::ItemSet {
+        id: ITEMS[0],
+        list_id: LISTS[0],
+        field: ItemField::Title(title.into()),
+        updated_at,
+    };
+    let now = 2 * COMPACT_AFTER_MS;
+    // The clock was set back between the first edit and the add.
+    for (m, at) in [
+        (list, 0),
+        (&rename("before", 300), COMPACT_AFTER_MS - 1),
+        (add, 0),
+        (&rename("after", 200), COMPACT_AFTER_MS - 1),
+        (add, now),
+    ] {
+        db.apply_mutation(m, at, "d", 0).await.unwrap();
+    }
+    for _ in 0..2 {
+        db.compact(now, COMPACT_AFTER_MS, now - 1).await.unwrap();
+    }
+    let floor = db.compaction_floor(LISTS[0]).await.unwrap();
+    assert_eq!(floor, 3, "the add");
+    let mut away = State::default();
+    away.apply(add);
+    for (mutation, _) in db.mutations_after(LISTS[0], floor).await.unwrap() {
+        away.apply(&mutation);
+    }
+    assert_eq!(away.items[0].title, "after");
+}
+
+/// A device that lost the answer sends its changes again, the adds included.
+#[tokio::test]
+async fn compaction_drops_what_was_sent_twice() {
+    let db = Database::new(":memory:").await.unwrap();
+    let [list, _, add, ..] = &setup()[..] else {
+        unreachable!()
+    };
+    let edit = Mutation::ItemSet {
+        id: ITEMS[0],
+        list_id: LISTS[0],
+        field: ItemField::Title("a".into()),
+        updated_at: 200,
+    };
+    let newest = Mutation::ListSet {
+        id: LISTS[0],
+        field: ListField::Name("b".into()),
+        updated_at: 200,
+    };
+    for m in [list, add, &edit, add, &edit, &newest] {
+        db.apply_mutation(m, 0, "d", 0).await.unwrap();
+    }
+    let stats = db.compact(COMPACT_AFTER_MS + 1, COMPACT_AFTER_MS, 0).await.unwrap();
+    assert_eq!(stats.superseded, 1);
 }
 
 /// What a device without a cursor is sent.
