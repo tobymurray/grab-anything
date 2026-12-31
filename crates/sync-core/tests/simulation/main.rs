@@ -8,6 +8,7 @@ mod server;
 mod world;
 
 use proptest::{prelude::*, test_runner::RngSeed};
+use server::Trouble;
 use world::{Edit, Field, Step, Wait, World};
 
 const MAX_DEVICES: u8 = 3;
@@ -50,6 +51,7 @@ fn edit() -> impl Strategy<Value = Edit> {
         4 => any::<u8>().prop_map(Edit::AddItem),
         6 => (any::<u8>(), field).prop_map(|(n, f)| Edit::Set(n, f)),
         2 => any::<u8>().prop_map(Edit::DeleteItem),
+        1 => any::<u8>().prop_map(Edit::Unacceptable),
     ]
 }
 
@@ -82,6 +84,12 @@ fn step() -> impl Strategy<Value = Step> {
         2 => at.clone().prop_map(|(device, tab)| Step::LoseRequest { device, tab }),
         3 => (at.clone(), 0..3u8).prop_map(|((device, tab), lost)| Step::Disconnect { device, tab, lost }),
         1 => (at, 1..4u8).prop_map(|((device, tab), missed)| Step::Overflow { device, tab, missed }),
+        2 => prop_oneof![
+            Just(Trouble::Database),
+            prop::sample::select(vec![400, 403, 404, 409, 410, 413, 422, 502]).prop_map(Trouble::Proxy),
+        ]
+        .prop_map(Step::Trouble),
+        3 => Just(Step::Recover),
         2 => prop_oneof![Just(1u8), Just(31u8)].prop_map(|days| Step::Compact { days }),
     ]
 }

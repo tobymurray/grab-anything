@@ -75,7 +75,7 @@ The handlers answer an error with `{"errcode": "...", "error": "..."}`. Branch o
 | `LIST_DELETED` | 410 | The list is gone for everyone: drop the local copy |
 | `INSUFFICIENT_PERMISSION` | 403 | A read token on a write, or a token of another list on the token endpoints |
 | `FORBIDDEN` | 403 | The item or mutation belongs to another list than the token |
-| `BAD_REQUEST` | 400 | Failed validation, or the change could not be applied; on `/api/sync` that includes a database error |
+| `BAD_REQUEST` | 400 | Failed validation, or a change that can never be applied: do not send it again |
 | `PROTOCOL_UNSUPPORTED` | 400 | The client is newer than the server: keep the changes and retry later |
 | `LIST_TAKEN` | 409 | The list id is in use with a different token |
 | `NOT_FOUND` | 404 | No such item, list or token. Also the answer to a `ListDelete` sent with `since` null: it was applied, but there is nothing left to take a snapshot of |
@@ -84,7 +84,12 @@ The handlers answer an error with `{"errcode": "...", "error": "..."}`. Branch o
 A deleted list keeps its tokens so that a device that was away can tell "deleted" from "access
 withdrawn".
 
-Requests refused before a handler runs have a plain-text or empty body and no `errcode`:
+**An error without an `errcode` says nothing about the changes sent, whatever its status**: keep
+them and retry. It may come from something in front of the server. So may a success whose body is not
+the expected one. What the frontend does with each error is `sync_core::Refusal::from_http`.
+
+Requests that our server refuses before a handler runs also have a plain-text or empty body and no
+`errcode`:
 unparseable JSON or ids (400, 415, 422), a body over the limit (413), an unknown route or method
 (404, 405), and a rate or connection limit (429, with `Retry-After`).
 
@@ -126,7 +131,9 @@ holds a bare id; every other variant holds an object. `ItemSet` and `ListSet` ch
    (`PROTOCOL_UNSUPPORTED`).
 2. Each mutation is validated, checked to be for the token's list, applied, logged and
    broadcast. **The first failure ends the request with an error, and the mutations before it
-   stay applied.**
+   stay applied.** The error does not say which one failed: after a `BAD_REQUEST` or `FORBIDDEN` the
+   frontend sends half as many at a time until it has found it, and gives up only that one. After a
+   413 it also halves them, but gives up none.
 3. The response covers everything after `since`, including the mutations just sent. For each
    mutation that was skipped because its item is deleted, `mutations` ends with an `ItemDelete`,
    also next to a `snapshot`. The client may still hold the item although its cursor is past the
@@ -173,7 +180,7 @@ change without sending `Auth`, and no `AuthAck`. `tokens/authorized`, `/api/toke
 1. The client connects and sends `Auth` with all its tokens and its protocol version. The server
    closes a connection that has not sent `Auth` within `AppState::ws_auth_timeout`.
 2. The server answers `AuthAck` with the lists it accepted. Bad tokens are skipped, so the list
-   can be empty.
+   can be empty. If it cannot check them, it closes the connection instead.
 3. The client sends `Mutate`. The server applies it if the client gave a write token for the
    list, and sends `Mutated` with its sequence number (`seq`) to every subscriber, the sender
    included. **A refused or skipped `Mutate` gets no answer.** The client keeps a change queued

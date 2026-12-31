@@ -1,4 +1,4 @@
-import { test, expect, navigateToList, addItem, getState, getTokenForList, apiCreateListWithToken, seedListWithToken, waitForApp } from "../fixtures/base";
+import { test, expect, navigateToList, addItem, backendUrl, getState, getTokenForList, apiCreateListWithToken, seedListWithToken, waitForApp } from "../fixtures/base";
 import { v4 as uuidv4 } from "uuid";
 
 test.describe("Offline behavior", () => {
@@ -93,5 +93,40 @@ test.describe("Something in front of the server answers instead of it", () => {
     await page.waitForTimeout(1_000);
     await expect(page.locator("li.item .summary-text")).toHaveText(["Milk"]);
     expect(await getTokenForList(page, listId)).not.toBeNull();
+  });
+
+  test("its answers do not make the device give up a new list or its items", async ({ page }) => {
+    const answer = (status: number) => ({
+      status,
+      headers: { "access-control-allow-origin": "*" },
+      contentType: "text/html",
+      body: "<h1>Something else</h1>",
+    });
+    // Otherwise the changes could arrive over the live connection.
+    await page.routeWebSocket("**/api/ws", (ws) => void ws.close());
+    await page.route("**/api/lists", (route) => route.fulfill(answer(200)));
+    const listId = await navigateToList(page, "Kept");
+    await addItem(page, "Milk");
+    // The second attempt shows that the first was not taken for a registration.
+    const registering = () => page.waitForResponse((r) => r.url().endsWith("/api/lists"), { timeout: 15_000 });
+    await registering();
+    await registering();
+    expect(await getTokenForList(page, listId)).toBeNull();
+
+    await page.unroute("**/api/lists");
+    await page.route("**/api/sync", (route) => route.fulfill(answer(400)));
+    const refused = () => page.waitForResponse((r) => r.url().endsWith("/api/sync"), { timeout: 15_000 });
+    await refused();
+    await refused();
+    await expect(page.locator(".error-banner")).not.toHaveClass(/visible/);
+
+    await page.reload();
+    await page.unroute("**/api/sync");
+    const token = await getTokenForList(page, listId);
+    const titles = async () => {
+      const response = await fetch(backendUrl("items"), { headers: { Authorization: `Bearer ${token}` } });
+      return ((await response.json()) as Array<{ title: string }>).map((i) => i.title);
+    };
+    await expect.poll(titles, { timeout: 15_000 }).toEqual(["Milk"]);
   });
 });

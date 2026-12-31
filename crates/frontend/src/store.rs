@@ -409,7 +409,7 @@ impl ItemStore {
                     targets.push_front(list_id);
                     continue;
                 }
-                if matches!(e, SyncError::ReadOnly) {
+                if e.refusal() == Refusal::ReadOnly {
                     self.add_token(list_id, token, Permission::Read, None);
                 }
             }
@@ -418,12 +418,15 @@ impl ItemStore {
             if let Ok(response) = &result {
                 self.observe_server_protocol(response.protocol);
             }
-            let answer = result.map_err(|e| refusal(&e));
+            let answer = result.map_err(|e| e.refusal());
             let Some(effects) = self.core.try_update_value(|c| c.answered(request, answer, read_only)) else {
                 return;
             };
             if let Some(error) = error {
                 self.report_failed(&effects, &error);
+            }
+            if effects.again {
+                targets.push_front(list_id);
             }
             self.perform(effects);
         }
@@ -483,18 +486,16 @@ impl ItemStore {
                 self.add_token(list_id, token.clone(), Permission::Write, None);
                 Some(token)
             }
-            Err(SyncError::ListDeleted) => {
-                self.forget_list(list_id);
-                None
-            }
             Err(e) => {
-                if list_already_claimed(&e) || matches!(e, SyncError::TokenAuthenticationFailed { .. }) {
-                    log_debug!("🔒 List {} is not ours to claim", list_id);
-                    self.tokens.update(|t| {
-                        t.entry(list_id).or_default();
-                    });
-                } else {
-                    log_debug!("⚠️  Could not register list {}: {}", list_id, e);
+                match e.refusal() {
+                    Refusal::ListDeleted => self.forget_list(list_id),
+                    Refusal::NoAccess => {
+                        log_debug!("🔒 List {} is not ours to claim", list_id);
+                        self.tokens.update(|t| {
+                            t.entry(list_id).or_default();
+                        });
+                    }
+                    _ => log_debug!("⚠️  Could not register list {}: {}", list_id, e),
                 }
                 None
             }
@@ -542,10 +543,11 @@ impl ItemStore {
     /// Stop using a token if `error` shows that the server refused it; the list's next best one
     /// takes over. Returns whether it was refused.
     async fn reject_token(&self, list_id: Uuid, token: &str, error: &SyncError) -> bool {
-        let unrecognised = matches!(error, SyncError::TokenNotRecognised { .. });
-        if !unrecognised && !matches!(error, SyncError::TokenAuthenticationFailed { .. }) {
-            return false;
-        }
+        let unrecognised = match error.refusal() {
+            Refusal::NotRecognised => true,
+            Refusal::NoAccess => false,
+            _ => return false,
+        };
         let stored = self.stored_tokens(list_id).await;
         if !self.tokens.with_untracked(|t| t.contains_key(&list_id)) {
             // Forgotten in the meantime; what was read from storage must not bring it back.
@@ -572,10 +574,8 @@ impl ItemStore {
             usable.map(|t| t.token.clone()).filter(|t| t != token).collect()
         });
         for other in others {
-            if matches!(
-                self.sync.token_info(&other).await,
-                Ok(_) | Err(SyncError::TokenAuthenticationFailed { .. } | SyncError::ListDeleted)
-            ) {
+            let refusal = self.sync.token_info(&other).await.err().map(|e| e.refusal());
+            if matches!(refusal, None | Some(Refusal::NoAccess | Refusal::ListDeleted)) {
                 return true;
             }
         }
@@ -1090,21 +1090,6 @@ impl ItemStore {
         log_debug!("⚠️  No cached default list ID, using nil (will fetch from backend)");
         Uuid::nil()
     }
-}
-
-/// A sync of a list that the same request deleted is answered with [`SyncError::NotFound`].
-fn refusal(e: &SyncError) -> Refusal {
-    match e {
-        SyncError::ListDeleted | SyncError::NotFound => Refusal::ListDeleted,
-        SyncError::ReadOnly => Refusal::ReadOnly,
-        SyncError::TokenNotRecognised { .. } => Refusal::NotRecognised,
-        e if e.is_retriable() => Refusal::Retry,
-        _ => Refusal::Final,
-    }
-}
-
-fn list_already_claimed(e: &SyncError) -> bool {
-    matches!(e, SyncError::ClientError { status: 409, .. })
 }
 
 const RELOAD_ATTEMPT_KEY: &str = "protocol_reload_attempted";

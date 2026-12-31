@@ -2,6 +2,7 @@
 
 use crate::{
     run,
+    server::Trouble,
     world::{Edit, Field, Step, Wait},
 };
 
@@ -366,5 +367,47 @@ fn an_edit_logged_before_and_after_its_items_add_survives_compaction() {
         edit(1, Edit::AddItem(0)),
         catch_up(1, 0),
         Step::Compact { days: 1 },
+    ]);
+}
+
+#[test]
+fn edits_outlast_an_error_that_is_no_verdict_on_them() {
+    for trouble in [
+        Trouble::Database,
+        Trouble::Proxy(400),
+        Trouble::Proxy(403),
+        Trouble::Proxy(410),
+        Trouble::Proxy(413),
+    ] {
+        let ask = [Wait::Timer, Wait::Request, Wait::Answer].map(|what| let_happen(1, 0, what, 1));
+        let steps = [
+            vec![
+                break_connection(1, 0),
+                Step::Trouble(trouble),
+                edit(1, Edit::AddItem(0)),
+                edit(1, Edit::Set(0, Field::Title)),
+            ],
+            [ask.clone(), ask.clone(), ask].concat(),
+            vec![
+                Step::Reload {
+                    device: 1,
+                    tab: 0,
+                    saved: 9,
+                },
+                Step::Recover,
+            ],
+        ];
+        passes_on_shared_list(&steps.concat());
+    }
+}
+
+#[test]
+fn a_refused_change_does_not_take_the_others_along() {
+    passes_on_shared_list(&[
+        break_connection(1, 0),
+        edit(1, Edit::AddItem(0)),
+        edit(1, Edit::Set(0, Field::Title)),
+        edit(1, Edit::Unacceptable(0)),
+        edit(1, Edit::Set(0, Field::Notes)),
     ]);
 }

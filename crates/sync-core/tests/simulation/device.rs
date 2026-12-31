@@ -24,6 +24,8 @@ pub struct Device {
     pub deleted_here: BTreeSet<Uuid>,
     /// Applied by the server for a connection that closed since, but not announced yet.
     pub unannounced: Vec<(i64, Mutation)>,
+    /// Given up because the server refused them.
+    pub failed: Vec<Mutation>,
 }
 
 /// IndexedDB (`lists`, `items`, `queue`) and localStorage (`journal`, `cursors`).
@@ -131,6 +133,7 @@ impl Device {
             had: BTreeSet::new(),
             deleted_here: BTreeSet::new(),
             unannounced: Vec::new(),
+            failed: Vec::new(),
         }
     }
 
@@ -295,7 +298,7 @@ impl Device {
                         Ok(response)
                     }
                     Err(SyncError::Refused(refusal)) => Err(refusal),
-                    Err(SyncError::TokenRevoked) if dropped_elsewhere => Err(Refusal::Final),
+                    Err(SyncError::TokenRevoked) if dropped_elsewhere => Err(Refusal::NoAccess),
                     Err(SyncError::TokenRevoked) => {
                         self.tokens.entry(list_id).or_default().retain(|t| *t != token);
                         if let Some(round) = &mut self.tabs[tab].round {
@@ -304,7 +307,18 @@ impl Device {
                         return self.next_request(tab);
                     }
                 };
-                self.feed(tab, |c| c.answered(request, answer, false));
+                let no_access = matches!(answer, Err(Refusal::NoAccess));
+                let t = &mut self.tabs[tab];
+                let effects = t.core.answered(request, answer, false);
+                if effects.again
+                    && let Some(round) = &mut t.round
+                {
+                    round.targets.push_front(list_id);
+                }
+                if !no_access {
+                    self.failed.extend(effects.failed.iter().cloned());
+                }
+                self.perform(tab, effects);
             }
         }
         self.next_request(tab);

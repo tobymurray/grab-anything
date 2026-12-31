@@ -2,7 +2,7 @@
 
 use crate::{
     device::{Device, Flight, Frame, Socket, Tab, claim, deleted_item},
-    server::{DAY_MS, Server},
+    server::{DAY_MS, Server, Trouble},
 };
 use shared::{Item, ItemField, List, ListField, Mutation, Snapshot, SyncResponse, fractional};
 use std::collections::{BTreeMap, BTreeSet};
@@ -73,6 +73,9 @@ pub enum Step {
         tab: u8,
         missed: u8,
     },
+    /// Requests fail until [`Step::Recover`].
+    Trouble(Trouble),
+    Recover,
     /// Time passes on the server, which then compacts its log.
     Compact {
         days: u8,
@@ -90,6 +93,8 @@ pub enum Edit {
     AddItem(u8),
     Set(u8, Field),
     DeleteItem(u8),
+    /// A change of this list that the server refuses, which a user cannot make.
+    Unacceptable(u8),
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -139,6 +144,7 @@ pub struct World {
     accepted: Vec<Mutation>,
     stamps: BTreeSet<(Uuid, i64)>,
     revoked: BTreeSet<String>,
+    unacceptable: Vec<Mutation>,
     made: u32,
     trace: Vec<String>,
 }
@@ -155,6 +161,7 @@ impl World {
             accepted: Vec::new(),
             stamps: BTreeSet::new(),
             revoked: BTreeSet::new(),
+            unacceptable: Vec::new(),
             made: 0,
             trace: Vec::new(),
         };
@@ -179,6 +186,7 @@ impl World {
         self.settle().await?;
         self.check_agreement().await?;
         self.check_nothing_was_lost().await?;
+        self.check_only_unacceptable_changes_failed()?;
         self.check_repeats_change_nothing()
     }
 
@@ -293,6 +301,8 @@ impl World {
                     }
                 }
             }
+            Step::Trouble(trouble) => self.server.set_trouble(Some(trouble)).await,
+            Step::Recover => self.server.set_trouble(None).await,
             Step::Compact { days } => {
                 self.server.now += i64::from(days) * DAY_MS;
                 for d in &mut self.devices {
@@ -390,6 +400,19 @@ impl World {
                     id: item.id,
                     list_id: item.list_id,
                 }
+            }
+            Edit::Unacceptable(n) => {
+                let Some(list) = pick(&lists, n) else { return Ok(()) };
+                let refused = Mutation::ItemSet {
+                    id: self.new_id(),
+                    list_id: list.id,
+                    field: ItemField::Title("x".repeat(shared::MAX_TEXT_LEN + 1)),
+                    updated_at: 1,
+                };
+                self.log(format!("device {d} tab {t} queues a change nobody accepts"));
+                self.unacceptable.push(refused.clone());
+                self.devices[d].feed(t, |c| c.requeue([refused]));
+                return Ok(());
             }
         };
         self.log(format!("device {d} tab {t} makes {mutation:?}"));
@@ -615,7 +638,7 @@ impl World {
                 }
             }
             any |= busy;
-            if !busy || !self.devices[d].online {
+            if !busy || !self.devices[d].online || self.server.in_trouble() {
                 return Ok(any);
             }
         }
@@ -623,6 +646,7 @@ impl World {
     }
 
     async fn settle(&mut self) -> Result<(), String> {
+        self.server.set_trouble(None).await;
         for d in &mut self.devices {
             d.online = true;
             if d.tabs.is_empty() {
@@ -791,6 +815,14 @@ impl World {
             }
         }
         self.check_names().await
+    }
+
+    fn check_only_unacceptable_changes_failed(&self) -> Result<(), String> {
+        let mut failed = self.devices.iter().flat_map(|d| &d.failed);
+        match failed.find(|m| !self.unacceptable.contains(m)) {
+            Some(m) => Err(format!("given up: {m:?}")),
+            None => Ok(()),
+        }
     }
 
     /// A list shows the latest of the names its users gave it.

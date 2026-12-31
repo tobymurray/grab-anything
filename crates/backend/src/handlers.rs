@@ -24,6 +24,7 @@ use crate::{
         AuthError, ExtractToken, create_token, error_response, hash_token, list_tokens_for_list, raw_token,
         require_write, revoke_token, revoke_token_by_id, token_matches, verify_token,
     },
+    db::Refused,
     models::{
         CreateItemRequest, CreateTokenRequest, CreateTokenResponse, DbItem, DbList, TokenInfoResponse, TokenSummary,
         UpdateItemRequest,
@@ -85,7 +86,10 @@ pub async fn versions() -> Json<serde_json::Value> {
 
 impl From<anyhow::Error> for ApiError {
     fn from(e: anyhow::Error) -> Self {
-        ApiError::Database(e)
+        match e.downcast::<Refused>() {
+            Ok(Refused(reason)) => ApiError::BadRequest(reason),
+            Err(e) => ApiError::Database(e),
+        }
     }
 }
 
@@ -187,8 +191,7 @@ pub async fn create_item(
 
     let items = state.db.get_items_for_list(token.list_id).await?;
     let last_position = items.iter().map(|i| i.position.as_str()).max();
-    let position =
-        shared::fractional::key_between(last_position, None).map_err(|e| ApiError::BadRequest(e.to_string()))?;
+    let position = shared::fractional::key_between(last_position, None).map_err(anyhow::Error::from)?;
 
     let now = chrono::Utc::now().timestamp_millis();
     let item = DbItem {
@@ -373,7 +376,7 @@ pub async fn sync_mutations(
                     source = "http_sync",
                     "Failed to apply mutation"
                 );
-                return Err(ApiError::BadRequest(e.to_string()));
+                return Err(e.into());
             }
         }
     }
@@ -494,7 +497,7 @@ impl SocketGrants {
 }
 
 /// Returns `Some(grants)` on success, or `None` if the auth window
-/// expired, the connection was closed, or the sender could not be flushed.
+/// expired, the connection was closed, the tokens could not be checked, or the sender could not be flushed.
 async fn ws_auth_phase(
     sender: &mut SplitSink<WebSocket, Message>,
     receiver: &mut SplitStream<WebSocket>,
@@ -535,7 +538,9 @@ async fn ws_auth_phase(
                 grants.entry(info.list_id).or_default().push(token_str);
             }
             Err(AuthError::InternalError) => {
+                // Leaving the token out would tell the client that it is not good.
                 error!("WS auth: DB error verifying token");
+                return None;
             }
             Err(e) => {
                 warn!(errcode = e.errcode(), "WS auth: token not accepted (ignored)");
