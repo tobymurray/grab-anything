@@ -228,6 +228,42 @@ async fn compaction_keeps_the_edit_that_counted_not_the_one_from_before_the_add(
     assert_eq!(db.get_item(ITEMS[0]).await.unwrap().unwrap().title, "b");
 }
 
+#[tokio::test]
+async fn compaction_ignores_an_edit_from_before_an_add_that_is_no_longer_logged() {
+    let db = Database::new(":memory:").await.unwrap();
+    let [list, _, add, ..] = &setup()[..] else {
+        unreachable!()
+    };
+    let rename = |title: &str, updated_at| Mutation::ItemSet {
+        id: ITEMS[0],
+        list_id: LISTS[0],
+        field: ItemField::Title(title.into()),
+        updated_at,
+    };
+    let now = 2 * COMPACT_AFTER_MS;
+    // The clock was set back between the first edit and the add.
+    for (m, at) in [
+        (list, 0),
+        (&rename("before", 300), COMPACT_AFTER_MS - 1),
+        (add, 0),
+        (&rename("after", 200), COMPACT_AFTER_MS - 1),
+        (add, now),
+    ] {
+        db.apply_mutation(m, at, "d", 0).await.unwrap();
+    }
+    for _ in 0..2 {
+        db.compact(now, COMPACT_AFTER_MS, now - 1).await.unwrap();
+    }
+    let floor = db.compaction_floor(LISTS[0]).await.unwrap();
+    assert_eq!(floor, 3, "the add");
+    let mut away = State::default();
+    away.apply(add);
+    for (mutation, _) in db.mutations_after(LISTS[0], floor).await.unwrap() {
+        away.apply(&mutation);
+    }
+    assert_eq!(away.items[0].title, "after");
+}
+
 /// A device that lost the answer sends its changes again, the adds included.
 #[tokio::test]
 async fn compaction_drops_what_was_sent_twice() {

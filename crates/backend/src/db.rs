@@ -955,6 +955,9 @@ impl Database {
         let compact_before = now_ms - compact_after_ms;
 
         // An edit that came before its item's first add did nothing, however new it is, so it beats nothing after that.
+        // Nor does one up to the floor: a device past it never gets that one, and it outlasts the add if the clock was
+        // set back.
+        // The unary plus keeps SQLite off the index on `list_seq`, or it would read the whole list for every row.
         let superseded = sqlx::query(
             r#"
             DELETE FROM mutations
@@ -973,6 +976,7 @@ impl Database {
                           AND added.list_id = mutations.list_id
                           AND added.mutation_type = 'ItemAdd'
                     ), 0) NOT BETWEEN winner.id AND mutations.id
+                    AND +winner.list_seq > COALESCE((SELECT compaction_floor FROM lists WHERE id = mutations.list_id), 0)
               )
             "#,
         )
