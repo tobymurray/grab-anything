@@ -941,6 +941,7 @@ impl Database {
         let mut tx = self.pool.begin().await?;
         let compact_before = now_ms - compact_after_ms;
 
+        // An edit that came before its item's add did nothing, however new it is, so it beats nothing after the add.
         let superseded = sqlx::query(
             r#"
             DELETE FROM mutations
@@ -953,6 +954,13 @@ impl Database {
                     AND winner.list_id = mutations.list_id
                     AND winner.mutation_type = mutations.mutation_type
                     AND (winner.updated_at, -winner.id) > (mutations.updated_at, -mutations.id)
+                    AND NOT EXISTS (
+                        SELECT 1 FROM mutations added
+                        WHERE added.target_id = mutations.target_id
+                          AND added.list_id = mutations.list_id
+                          AND added.mutation_type = 'ItemAdd'
+                          AND added.id BETWEEN winner.id AND mutations.id
+                    )
               )
             "#,
         )

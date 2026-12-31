@@ -159,7 +159,8 @@ change without sending `Auth`, and no `AuthAck`. `tokens/authorized`, `/api/toke
 
 1. An update that lost to another update of the same field is dropped once it is
    `COMPACT_AFTER_MS` old. So is any change to an item or list that has since been deleted; the
-   deletion itself stays.
+   deletion itself stays. An update logged before its item's add changed nothing, so none after
+   the add has lost to it.
 2. Everything older than `MUTATION_RETENTION_DAYS` is dropped, and the list's `compaction_floor`
    is raised. Of the two, only this one can cause a `reset`. Deleted items are still remembered,
    in the table `deleted_items`, for as long as their list exists.

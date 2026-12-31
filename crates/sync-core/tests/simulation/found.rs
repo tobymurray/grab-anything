@@ -353,7 +353,6 @@ fn an_edit_refused_with_a_revoked_token_goes_out_with_the_next_one() {
     ]);
 }
 
-/// Passes only because `Server::drop_early_repeats` works around the server.
 #[test]
 fn an_edit_logged_before_and_after_its_items_add_survives_compaction() {
     passes_on_shared_list(&[

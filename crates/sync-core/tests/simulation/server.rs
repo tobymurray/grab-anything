@@ -145,27 +145,11 @@ impl Server {
     }
 
     pub async fn compact(&self) {
-        self.drop_early_repeats().await;
         self.state
             .db
             .compact(self.now, COMPACT_AFTER_MS, RETENTION_MS)
             .await
             .unwrap();
-    }
-
-    /// EXCLUDED: of an edit that is logged twice, compaction keeps the first. If that one came before
-    /// the item's add, a device that reads the log applies it to nothing and never gets the edit.
-    /// Compaction would have to keep the last, which this leaves it as the only one.
-    async fn drop_early_repeats(&self) {
-        sqlx::query(
-            "DELETE FROM mutations WHERE mutation_type NOT IN ('ListAdd', 'ItemAdd') AND EXISTS (
-                SELECT 1 FROM mutations later
-                WHERE later.list_id = mutations.list_id AND later.data = mutations.data
-                  AND later.list_seq > mutations.list_seq)",
-        )
-        .execute(self.state.db.pool())
-        .await
-        .unwrap();
     }
 
     async fn backdate(&self) {
