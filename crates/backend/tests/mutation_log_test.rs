@@ -228,6 +228,31 @@ async fn compaction_keeps_the_edit_that_counted_not_the_one_from_before_the_add(
     assert_eq!(db.get_item(ITEMS[0]).await.unwrap().unwrap().title, "b");
 }
 
+/// A device that lost the answer sends its changes again, the adds included.
+#[tokio::test]
+async fn compaction_drops_what_was_sent_twice() {
+    let db = Database::new(":memory:").await.unwrap();
+    let [list, _, add, ..] = &setup()[..] else {
+        unreachable!()
+    };
+    let edit = Mutation::ItemSet {
+        id: ITEMS[0],
+        list_id: LISTS[0],
+        field: ItemField::Title("a".into()),
+        updated_at: 200,
+    };
+    let newest = Mutation::ListSet {
+        id: LISTS[0],
+        field: ListField::Name("b".into()),
+        updated_at: 200,
+    };
+    for m in [list, add, &edit, add, &edit, &newest] {
+        db.apply_mutation(m, 0, "d", 0).await.unwrap();
+    }
+    let stats = db.compact(COMPACT_AFTER_MS + 1, COMPACT_AFTER_MS, 0).await.unwrap();
+    assert_eq!(stats.superseded, 1);
+}
+
 /// What a device without a cursor is sent.
 async fn first_sync(state: AppState) -> Vec<Mutation> {
     let body = serde_json::json!({ "mutations": [], "since": null, "protocol": shared::PROTOCOL_VERSION });
