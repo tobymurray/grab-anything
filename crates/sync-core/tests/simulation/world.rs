@@ -187,6 +187,7 @@ impl World {
         self.check_agreement().await?;
         self.check_nothing_was_lost().await?;
         self.check_only_unacceptable_changes_failed()?;
+        self.check_every_list_has_a_cursor()?;
         self.check_repeats_change_nothing()
     }
 
@@ -829,6 +830,19 @@ impl World {
             }
         }
         self.check_names().await
+    }
+
+    /// Without one a tab does not notice that it missed a change.
+    fn check_every_list_has_a_cursor(&self) -> Result<(), String> {
+        for (d, device) in self.devices.iter().enumerate() {
+            for (t, tab) in device.tabs.iter().enumerate() {
+                let without = |l: &&List| device.tokens.contains_key(&l.id) && !tab.core.cursors().contains_key(&l.id);
+                if let Some(list) = tab.core.lists().iter().find(without) {
+                    return Err(format!("device {d} tab {t}: no cursor for list {}", list.id));
+                }
+            }
+        }
+        Ok(())
     }
 
     fn check_only_unacceptable_changes_failed(&self) -> Result<(), String> {

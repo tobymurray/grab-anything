@@ -365,7 +365,15 @@ impl SyncCore {
                     self.apply_from_server(m, &mut touched);
                 }
                 self.apply_queued_deletions(&mut touched);
-                self.cursors.insert(list_id, response.cursor);
+                let unsent_add = |m: &Mutation| m.list_id() == list_id && matches!(m, Mutation::ItemAdd(_));
+                if whole_list.is_some() && self.queue.iter().any(unsent_add) {
+                    // The snapshot may lack that item because another tab has sent and deleted it, and a cursor
+                    // stored now would hide the deletion after a reload.
+                    self.cursors.remove(&list_id);
+                    self.full_round_owed = true;
+                } else {
+                    self.cursors.insert(list_id, response.cursor);
+                }
                 let mut effects = self.effects(touched);
                 effects.save.whole_list = whole_list;
                 effects.again = self.batch.contains_key(&list_id) && self.queue.iter().any(|m| m.list_id() == list_id);
@@ -744,6 +752,32 @@ mod tests {
         let effects = core.answered(request, Ok(answer), false);
         assert!(!core.items().iter().any(|i| i.id == gone.id));
         assert!(effects.save.gone.contains(&gone.id));
+    }
+
+    #[test]
+    fn a_reset_while_looking_for_a_refused_change_replaces_the_cursor() {
+        let list = List::new("Groceries", "a0", false);
+        let items = ["Milk", "Bread"].map(|t| Item::new_with_timestamp(list.id, t, "a0", 1));
+        let mut core = holding(&items[0]);
+        core.cursors.insert(list.id, 50);
+        for item in &items {
+            let _ = core.edit(set_complete(item, true, 5));
+        }
+        let (request, _) = core.request(list.id, false);
+        assert!(core.answered(request, Err(Refusal::Invalid), false).again);
+        let (request, _) = core.request(list.id, false);
+        let answer = SyncResponse {
+            mutations: Vec::new(),
+            cursor: 47,
+            snapshot: Some(Snapshot {
+                list: list.clone(),
+                items: items.to_vec(),
+            }),
+            reset: true,
+            protocol: shared::PROTOCOL_VERSION,
+        };
+        assert!(core.answered(request, Ok(answer), false).again);
+        assert_eq!(core.request(list.id, false).0.since, Some(47));
     }
 
     #[test]
