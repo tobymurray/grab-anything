@@ -41,6 +41,12 @@ test.describe("Accessibility (axe-core, WCAG 2.2 AA)", () => {
     await expect(page.locator(".list-card")).not.toHaveCount(0, { timeout: 5_000 });
 
     const violations = await runAxe(page);
+    const card = page.locator(".list-card").last();
+    await card.locator("button.share-button").click();
+    await card.locator("select.access-permission").selectOption("write");
+    await card.locator("button.access-create").click();
+    await expect(card.locator(".access-link-text")).toBeVisible({ timeout: 15_000 });
+    violations.push(...(await runAxe(page)));
     expect(
       violations.length,
       `axe found ${violations.length} WCAG 2.2 AA violation(s) on the dashboard:\n\n${formatViolations(

@@ -1,7 +1,9 @@
 use leptos::prelude::*;
 use leptos_router::hooks::use_navigate;
 
-use crate::{app_config::FrontendConfig, store::ItemStore, sync_service::TokenInfo};
+use crate::{
+    app_config::FrontendConfig, components::share_form::access_name, store::ItemStore, sync_service::TokenInfo,
+};
 
 #[derive(Clone)]
 enum JoinState {
@@ -93,7 +95,7 @@ pub fn JoinView(store: ItemStore) -> impl IntoView {
                             let list_id = info.list_id;
                             let list_name = info.list_name.clone();
                             let permission = info.permission.clone();
-                            let permission_display = permission.clone();
+                            let access = access_name(permission.parse().unwrap_or(shared::Permission::Read));
                             let expires_at = info.expires_at;
                             let tok = token_for_accept.clone();
                             let nav_accept = navigate.clone();
@@ -102,7 +104,7 @@ pub fn JoinView(store: ItemStore) -> impl IntoView {
                                     <h2>"You've been invited"</h2>
                                     <p>
                                         "Join " <strong>{list_name}</strong>
-                                        " with " <em>{permission_display}</em> " access?"
+                                        " with " <em>{access}</em> "?"
                                     </p>
                                     <div class="join-actions">
                                         <button

@@ -7,8 +7,9 @@ SQLite backend, a Leptos (WebAssembly) frontend, and a crate of types and rules 
   PWA and works with no network.
 - Several lists, with drag-and-drop or button reordering, notes on items, and undo for deleting
   an item.
-- Sharing is by link, read-only or read-write. There are no accounts: whoever holds a list's
-  link has that access. Read [SECURITY.md](./SECURITY.md) before putting it on the internet.
+- Sharing is by link, read-only unless you choose full control. There are no accounts: whoever
+  holds a list's link has that access. Read [SECURITY.md](./SECURITY.md) before putting it on the
+  internet.
 
 ## Run it locally
 

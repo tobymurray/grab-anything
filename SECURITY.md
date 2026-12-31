@@ -13,9 +13,8 @@ access**, on any device, until it expires or is revoked. A share link is a URL w
 This means no sign-up and no identity data on the server. The price:
 
 - **A write link makes its holder an equal owner.** They can edit, delete the list for everyone,
-  create more links, and revoke anyone's access, including yours. The dashboard's one-click
-  **Share** creates a write link. For someone who only needs to see the list, make a read link
-  in the list's **Access** panel.
+  create more links, and revoke anyone's access, including yours. The app calls this
+  **Full control**, and makes a read link unless it is chosen.
 - **Access cannot be recovered.** If no device holds a write token for a list any more, nobody
   can get one.
 - **A forwarded link works for whoever receives it.** The server cannot tell them apart.
@@ -64,9 +63,9 @@ The tests for these are `auth_integration_test.rs`, `ws_auth_test.rs`, `read_onl
 - **In the backend log, in one case**: with `BOOTSTRAP_AUTH=off` and debug logging, the
   connecting client's tokens are written to it.
 
-Links made by **Share** expire after seven days; the Access panel offers other lifetimes, or
-none. The token a device creates with a list never expires. Expiry and revocation stop access to
-the server; they do not remove the copy a device already has.
+Links made in the app expire after seven days unless another lifetime, or none, is chosen. The
+token a device creates with a list never expires. Expiry and revocation stop access to the server;
+they do not remove the copy a device already has.
 
 **A device keeps every link it accepts** and falls back to another when one stops working. To
 remove someone, revoke every token they were given and, if one gave write access, every token they

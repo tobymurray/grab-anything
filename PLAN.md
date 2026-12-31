@@ -38,7 +38,7 @@ entry when it is done; git keeps the history.
 - The `#[wasm_bindgen_test]` tests are compiled in CI but never run.
 - The random tests of syncing (`crates/sync-core/tests/simulation`) replace the browser and
   `ItemStore` with a model, and do not move lists. What they leave out is marked `EXCLUDED`.
-- The accessibility checks do not cover the join page or the Access panel.
+- The accessibility checks do not cover the join page or the Access panel's list of tokens.
 - Playwright's WebKit is not Safari on a real iPhone.
 
 ## Why there is no CRDT

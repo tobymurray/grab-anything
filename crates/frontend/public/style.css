@@ -1060,6 +1060,10 @@ textarea:focus-visible,
     transform: translateY(1px);
 }
 
+.share-panel {
+    cursor: auto;
+}
+
 /* Join / share-link accept page */
 .join-view {
     min-height: 100vh;
@@ -1163,8 +1167,9 @@ textarea:focus-visible,
     line-height: 1.4;
 }
 
+/* Not hidden: a screen reader may miss the first message of a live region that was. */
 .access-panel-status:empty {
-    display: none;
+    margin: 0;
 }
 
 .access-list {
@@ -1249,6 +1254,20 @@ textarea:focus-visible,
     color: #1f2937;
 }
 
+.access-share-help {
+    flex-basis: 100%;
+    font-size: 13px;
+    color: #4b5563;
+    line-height: 1.4;
+}
+
+.access-share-help.full-control {
+    padding: 8px 10px;
+    border-radius: 6px;
+    background: #fef2f2;
+    color: #991b1b;
+}
+
 .access-create {
     min-height: 36px;
     padding: 6px 14px;
@@ -1260,15 +1279,16 @@ textarea:focus-visible,
     cursor: pointer;
 }
 
-.access-created-link {
-    font-size: 13px;
-    color: #1f2937;
-    margin: 0 0 8px;
-    word-break: break-all;
-}
-
 .access-link-text {
-    user-select: all;
+    width: 100%;
+    min-height: 36px;
+    margin: 0 0 8px;
+    padding: 6px 8px;
+    border: 1px solid #d1d5db;
+    border-radius: 6px;
+    font: 16px monospace; /* Below 16px iOS zooms in on a focused field. */
+    background: white;
+    color: #1f2937;
 }
 
 /* ── Update banner ── */
