@@ -131,9 +131,8 @@ holds a bare id; every other variant holds an object. `ItemSet` and `ListSet` ch
    (`PROTOCOL_UNSUPPORTED`).
 2. Each mutation is validated, checked to be for the token's list, applied, logged and
    broadcast. **The first failure ends the request with an error, and the mutations before it
-   stay applied.** The error does not say which one failed: after a `BAD_REQUEST` or `FORBIDDEN` the
-   frontend sends half as many at a time until it has found it, and gives up only that one. After a
-   413 it also halves them, but gives up none.
+   stay applied.** The error does not say which one failed; `SyncCore::answered` finds it by sending
+   fewer at a time.
 3. The response covers everything after `since`, including the mutations just sent. For each
    mutation that was skipped because its item is deleted, `mutations` ends with an `ItemDelete`,
    also next to a `snapshot`. The client may still hold the item although its cursor is past the

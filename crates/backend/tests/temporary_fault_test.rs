@@ -1,5 +1,4 @@
-//! A fault of the server must not look like a verdict on the change: a device gives up a change for good only
-//! on the latter.
+//! A fault of the server must not look like a verdict on the change.
 
 use axum::{
     Router,

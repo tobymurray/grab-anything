@@ -203,8 +203,7 @@ async fn compaction_keeps_one_update_per_field_and_everything_else() {
     assert_eq!(log.last(), Some(&kept_whatever_happens));
 }
 
-/// A device sends an edit again when it overtook the add of its item. The two values with the same
-/// time show that keeping the last of equals would be wrong too: the first one won.
+/// The two values with the same time are there because keeping the last of equals would be wrong too.
 #[tokio::test]
 async fn compaction_keeps_the_edit_that_counted_not_the_one_from_before_the_add() {
     let db = Database::new(":memory:").await.unwrap();

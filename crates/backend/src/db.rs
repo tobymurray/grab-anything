@@ -14,8 +14,7 @@ use crate::models::DbItem;
 const LIST_HEAD: &str = "SELECT MAX(COALESCE((SELECT MAX(list_seq) FROM mutations WHERE list_id = ?1), 0), \
                                 COALESCE((SELECT compaction_floor FROM lists WHERE id = ?1), 0))";
 
-/// Why the server will never apply a change, in words for its author. Any other error is a fault of the
-/// server, after which the same change may work.
+/// Why a change can never be applied, in words for its author; any other error is a fault that may pass.
 #[derive(Debug)]
 pub struct Refused(pub String);
 

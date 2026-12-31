@@ -70,15 +70,14 @@ pub enum Refusal {
     ReadOnly,
     /// The token will never open the list again, or never did.
     NoAccess,
-    /// One of the changes can never be applied. Those before it were.
+    /// One of the changes can never be applied; those before it were.
     Invalid,
     /// All of it at once is too much.
     TooLarge,
 }
 
 impl Refusal {
-    /// What an HTTP error says. Only our server's errors have an `errcode`: without one the answer comes from
-    /// something in front of it, or from before the server had looked at the changes.
+    /// What an HTTP error says; without an `errcode` nobody has judged the changes (`API.md`, Errors).
     pub fn from_http(status: u16, errcode: Option<&str>) -> Self {
         match errcode {
             // A sync of a list that the same request deleted is answered with `NOT_FOUND`.

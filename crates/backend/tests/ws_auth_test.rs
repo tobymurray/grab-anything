@@ -131,8 +131,7 @@ async fn test_ws_closes_after_auth_timeout() {
     assert!(closed);
 }
 
-/// Leaving the list out of the acknowledgement would say that its token is no good, and the client would wait
-/// for changes that never come.
+/// Leaving the list out of the acknowledgement would say that its token is no good.
 #[tokio::test]
 async fn a_token_that_cannot_be_checked_closes_the_connection_unanswered() {
     let state = build_test_state().await;

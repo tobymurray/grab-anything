@@ -13,7 +13,7 @@ pub enum SyncError {
     Network(String),
     /// A success, but not with the body our server sends.
     Unreadable(String),
-    /// An error status. Only our server's errors have an `errcode`.
+    /// An error status; [`Refusal::from_http`] says what it means.
     Http {
         status: u16,
         errcode: Option<String>,
