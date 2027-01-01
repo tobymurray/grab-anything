@@ -219,6 +219,6 @@ test.describe("The disk is full", () => {
     await addItem(page, "Bread");
     await page.route("**/api/**", (route) => route.abort());
     await reopen(page);
-    await expect(titles(page)).toHaveText(["Milk", "Bread"], { timeout: 10_000 });
+    await expect(titles(page)).toHaveText(["Bread", "Milk"], { timeout: 10_000 });
   });
 });

@@ -481,18 +481,14 @@ pub fn merge_lists_lww(mut local: Vec<List>, server: Vec<List>) -> Vec<List> {
     local
 }
 
-/// Return the position a newly added item should receive so it sorts last
-/// within `list_id`.
-///
-/// Items from other lists are ignored; only items belonging to `list_id`
-/// contribute to the maximum.  Returns `1.0` when the list is empty.
+/// Return a position before all existing items in the target list.
 pub fn next_item_position(items: &[Item], list_id: Uuid) -> String {
-    let last = items
+    let first = items
         .iter()
         .filter(|i| i.list_id == list_id)
         .map(|i| i.position.as_str())
-        .max();
-    fractional::key_between(last, None).unwrap_or_else(|_| fractional::first_key())
+        .min();
+    fractional::key_between(None, first).unwrap_or_else(|_| fractional::first_key())
 }
 
 /// The positions to save, in this order, to move the row at `old_idx` of `rows`, exactly the items on
@@ -1311,46 +1307,22 @@ mod tests {
 
     // ── next_item_position ────────────────────────────────────────────────────
 
-    /// Regression test: a high-positioned item in another list must not inflate
-    /// the position assigned to a new item in the target list.
-    ///
-    /// Before the fix, `next_item_position` folded over *all* items regardless
-    /// of list, so list A's item at 100.0 would cause the result to be 101.0
-    /// instead of the correct 3.0.
-    #[test]
-    fn test_next_item_position_not_inflated_by_other_list() {
-        let list_a = Uuid::now_v7();
-        let list_b = Uuid::now_v7();
-
-        let all_items = vec![
-            make_item(Uuid::now_v7(), list_a, 100.0), // list A — high position
-            make_item(Uuid::now_v7(), list_b, 1.0),
-            make_item(Uuid::now_v7(), list_b, 2.0),
-        ];
-
-        let pos = next_item_position(&all_items, list_b);
-
-        assert!(pos > key(2.0) && pos < key(100.0), "{pos}");
-    }
-
-    /// After the fix, next_item_position must use only the target list's items.
     #[test]
     fn test_next_item_position_uses_current_list_only() {
         let list_a = Uuid::now_v7();
         let list_b = Uuid::now_v7();
 
         let all_items = vec![
-            make_item(Uuid::now_v7(), list_a, 100.0),
-            make_item(Uuid::now_v7(), list_b, 1.0),
+            make_item(Uuid::now_v7(), list_a, 1.0),
+            make_item(Uuid::now_v7(), list_b, 3.0),
             make_item(Uuid::now_v7(), list_b, 2.0),
         ];
 
         let pos = next_item_position(&all_items, list_b);
 
-        assert!(pos > key(2.0) && pos < key(100.0), "{pos}");
+        assert!(pos < key(2.0) && pos > key(1.0), "{pos}");
     }
 
-    /// Empty list: should return 1.0 (the conventional first position).
     #[test]
     fn test_next_item_position_empty_list() {
         let list_id = Uuid::now_v7();
@@ -1364,7 +1336,6 @@ mod tests {
         assert_eq!(pos, fractional::first_key());
     }
 
-    /// Single existing item: new item should be placed directly after it.
     #[test]
     fn test_next_item_position_single_item() {
         let list_id = Uuid::now_v7();
@@ -1372,7 +1343,7 @@ mod tests {
 
         let pos = next_item_position(&items, list_id);
 
-        assert!(pos > key(7.5), "{pos}");
+        assert!(pos < key(7.5), "{pos}");
     }
 
     fn make_item(id: Uuid, list_id: Uuid, position: f64) -> Item {
@@ -1755,15 +1726,15 @@ mod tests {
     }
 
     #[test]
-    fn an_item_added_beside_equal_positions_stays_last() {
-        let items = lettered(&[("A", "a0"), ("B", "a1"), ("C", "a1")]);
+    fn an_item_added_beside_equal_positions_stays_first() {
+        let items = lettered(&[("A", "a0"), ("B", "a0"), ("C", "a1")]);
         let mut after = items.clone();
-        for change in calculate_reorder_positions(&items, &items, 0, 1) {
+        for change in calculate_reorder_positions(&items, &items, 2, 1) {
             move_to_position(&mut after, &change, 1);
         }
         let position = next_item_position(&items, Uuid::nil());
         after.push(Item::new_with_timestamp(Uuid::nil(), "+", position, 1));
-        assert_eq!(order(&after), "BAC+");
+        assert_eq!(order(&after), "+ACB");
     }
 
     #[test]

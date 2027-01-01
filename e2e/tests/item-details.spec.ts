@@ -164,8 +164,8 @@ test.describe("Expanding an item", () => {
     await addItem(page, "Eggs");
     await addItem(page, "Bread");
     await summary(row(page, "Eggs")).click();
-    await dragToTop(page, "Bread");
-    await expect.poll(() => page.locator(".summary-text").allTextContents()).toEqual(["Bread", "Milk", "Eggs"]);
+    await dragToTop(page, "Milk");
+    await expect.poll(() => page.locator(".summary-text").allTextContents()).toEqual(["Milk", "Bread", "Eggs"]);
   });
 
   test("collapsed and expanded at phone width", async ({ page, snap }) => {
@@ -237,12 +237,12 @@ test.describe("Undoing a deletion", () => {
     await titleField(eggs).fill("Free-range eggs");
     await eggs.locator("button.delete-item").click();
 
-    await expect(page.locator(".summary-text")).toHaveText(["Milk", "Bread"]);
+    await expect(page.locator(".summary-text")).toHaveText(["Bread", "Milk"]);
     await expect(page.locator(".undo-toast-text")).toHaveText("Deleted Free-range eggs");
     await expect(page.locator(".undo-toast-btn")).toBeFocused();
     await page.keyboard.press("Enter");
 
-    await expect(page.locator(".summary-text")).toHaveText(["Milk", "Free-range eggs", "Bread"]);
+    await expect(page.locator(".summary-text")).toHaveText(["Bread", "Free-range eggs", "Milk"]);
     await expect(page.locator(".undo-toast-btn")).toHaveCount(0);
     await expect(eggs).toHaveClass(/completed/);
     await expect(summary(eggs)).toBeFocused();
@@ -312,13 +312,13 @@ test.describe("Undoing a deletion", () => {
       await row(page, title).locator("button.delete-item").click();
       if (title === "Milk") await page.locator(".undo-toast-btn").click();
     }
-    await expect(page.locator(".summary-text")).toHaveText(["Milk", "Bread"]);
+    await expect(page.locator(".summary-text")).toHaveText(["Bread", "Milk"]);
     await expect(page.locator(".undo-toast-btn")).toHaveCount(0, { timeout: 12_000 });
     await context.setOffline(false);
     await expect
       .poll(async () => (await apiItems(token)).map((i) => i.title).sort(), { timeout: 30_000 })
       .toEqual(["Bread", "Milk"]);
-    await expect(page.locator(".summary-text")).toHaveText(["Milk", "Bread"]);
+    await expect(page.locator(".summary-text")).toHaveText(["Bread", "Milk"]);
   });
 });
 
