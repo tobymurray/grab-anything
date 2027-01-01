@@ -295,7 +295,15 @@ pub fn ItemListView(store: ItemStore) -> impl IntoView {
         }
     });
 
-    let items_signal = store.items();
+    let items_left = move || {
+        let current_list_id = list_id();
+        store.items().with(|items| {
+            items
+                .iter()
+                .filter(|i| i.list_id == current_list_id && !i.completed)
+                .count()
+        })
+    };
 
     let toggle_reorder = move |_| {
         let now_reordering = !reordering.get();
@@ -553,7 +561,7 @@ pub fn ItemListView(store: ItemStore) -> impl IntoView {
                         />
                     </form>
                 </header>
-                <section class="main" class:hidden=move || items_signal.get().is_empty()>
+                <section class="main" class:hidden=move || !has_items()>
                     <ul class="todo-list" node_ref=todo_list_ref>
                         <For
                             each=move || rows.get()
@@ -572,9 +580,9 @@ pub fn ItemListView(store: ItemStore) -> impl IntoView {
                         />
                     </ul>
                 </section>
-                <footer class="footer" class:hidden=move || items_signal.get().is_empty()>
+                <footer class="footer" class:hidden=move || !has_items()>
                     <span class="item-count">
-                        <strong>{move || items_signal.get().iter().filter(|i| !i.completed).count()}</strong>
+                        <strong>{items_left}</strong>
                         " item(s) left"
                     </span>
                     <ul class="filters" aria-label="Filter items">
