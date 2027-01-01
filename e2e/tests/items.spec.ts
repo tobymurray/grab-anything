@@ -86,21 +86,31 @@ test.describe("Item List View — CRUD", () => {
     await snap("items-after-delete");
   });
 
-  test("footer shows active item count", async ({ page }) => {
+  test("footer counts unfinished items in the open list", async ({ page }) => {
+    const listName = await page.locator("header.header h1").innerText();
     await addItem(page, "Item A");
     await addItem(page, "Item B");
     await addItem(page, "Item C");
     // Switch to All so completing an item doesn't remove it from view
     await page.locator("ul.filters a", { hasText: "All" }).click();
     await page.locator("li.item", { hasText: "Item A" }).locator("input.toggle").click();
-    // Footer should show 2 active
-    await expect(page.locator("span.item-count strong")).toHaveText("2");
+    const count = page.locator("footer .item-count strong");
+    await expect(count).toHaveText("2");
+
+    await navigateToList(page, "Other list");
+    await addItem(page, "Item in other list");
+    await expect(count).toHaveText("1");
+
+    await page.getByRole("button", { name: "Back to lists" }).click();
+    await page.getByRole("link", { name: listName, exact: true }).click();
+    await expect(count).toHaveText("2");
   });
 
-  test("main and footer are hidden when list is empty", async ({ page }) => {
-    // Nothing added: main and footer should be hidden
-    await expect(page.locator("section.main")).toHaveClass(/hidden/);
-    await expect(page.locator("footer.footer")).toHaveClass(/hidden/);
+  test("main and footer are hidden for an empty list even when another list has items", async ({ page }) => {
+    await addItem(page, "Item in first list");
+    await navigateToList(page, "Empty list");
+    await expect(page.locator("section.main")).toBeHidden();
+    await expect(page.locator("footer.footer")).toBeHidden();
   });
 
   test("back button returns to dashboard", async ({ page, snap }) => {
