@@ -497,6 +497,7 @@ pub fn next_item_position(items: &[Item], list_id: Uuid) -> String {
 
 /// The positions to save, in this order, to move the row at `old_idx` of `rows`, exactly the items on
 /// screen, to `new_idx`; `items` holds the hidden ones too, and both are sorted by position and then id.
+/// `items` can be newer than `rows`.
 pub fn calculate_reorder_positions(
     items: &[Item],
     rows: &[Item],
@@ -518,7 +519,7 @@ pub fn calculate_reorder_positions(
         .filter(|i| i.id != moved.id && above == below && below == Some(&i.position))
         .map(|i| i.id)
         .collect();
-    let gap = tied.iter().take_while(|id| next.is_some_and(|n| n.id != **id)).count();
+    let gap = tied.iter().take_while(|id| next.is_some_and(|n| **id < n.id)).count();
     let (tied_above, tied_below) = tied.split_at(gap);
     let upwards = if tied.is_empty() {
         next.is_some()
@@ -1666,6 +1667,17 @@ mod tests {
         assert_eq!(changed(4, 2), "BE", "only B above");
         assert_eq!(changed(4, 3), "DE", "only D below");
         assert_eq!(changed(4, 1), "E", "above all of them");
+    }
+
+    #[test]
+    fn a_move_between_equal_positions_lands_where_shown_if_the_next_row_is_gone() {
+        let rows = lettered(&[("A", "a0"), ("B", "a1"), ("C", "a1"), ("D", "a1")]);
+        let mut items = rows.clone();
+        items.remove(2);
+        for change in calculate_reorder_positions(&items, &rows, 0, 1) {
+            move_to_position(&mut items, &change, 1);
+        }
+        assert_eq!(order(&items), "BAD");
     }
 
     #[test]

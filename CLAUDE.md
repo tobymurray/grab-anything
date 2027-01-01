@@ -149,6 +149,8 @@ The compiler finds most places, but not these:
   the wrong place.
 - Two items can have [the same position](./API.md#mutations). No key fits between them, so a move
   there changes other items' positions too (`calculate_reorder_positions`).
+- **While a row is held, changes to which rows are shown, and in what order, wait** (`holding`).
+  SortableJS takes rows that shift under the pointer for a move, and puts back a row that was removed.
 - **Never move a row that has the focus in the DOM**: the browser drops the focus, and with it
   whatever is typed next. Leptos's keyed `<For>` would, so its `rows` keep their old order
   (`keep_rows_in_place`), and `arrange_rows` moves the other rows around the focused one. Focusing

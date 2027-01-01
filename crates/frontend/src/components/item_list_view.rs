@@ -57,6 +57,17 @@ fn focused_within(list: &web_sys::Element, selector: &str) -> Option<web_sys::El
     list.contains(Some(&found)).then_some(found)
 }
 
+/// For when SortableJS misses the end of a press, and would go on holding the row.
+fn release_held_row() {
+    if let Ok(up) = web_sys::PointerEvent::new("pointerup") {
+        let _ = document().dispatch_event(&up);
+    }
+    // SortableJS listens to this one instead in desktop Safari.
+    if let Ok(up) = web_sys::MouseEvent::new("mouseup") {
+        let _ = document().dispatch_event(&up);
+    }
+}
+
 /// Put the rows of `list` in the order of `ids` by moving the others around the focused one,
 /// since a browser takes the focus from any element that is moved.
 fn arrange_rows(list: &web_sys::Element, ids: &[Uuid]) {
@@ -66,29 +77,17 @@ fn arrange_rows(list: &web_sys::Element, ids: &[Uuid]) {
             .flatten()
     };
     let focused = focused_within(list, "[data-id]");
-    // Mid-drag, this row is where SortableJS put it.
-    let dragged = list.query_selector(":scope > .sortable-ghost").ok().flatten();
-    let after = |row: &web_sys::Element| {
-        let mut next = row.next_element_sibling();
-        if next.is_some() && next == dragged {
-            next = next.and_then(|n| n.next_element_sibling());
-        }
-        next
-    };
 
     let mut next = list.first_element_child();
-    if next.is_some() && next == dragged {
-        next = next.and_then(|n| n.next_element_sibling());
-    }
-    for row in ids.iter().filter_map(row).filter(|row| Some(row) != dragged.as_ref()) {
+    for row in ids.iter().filter_map(row) {
         if Some(&row) == focused.as_ref() {
             while let Some(early) = next.filter(|n| *n != row) {
-                next = after(&early);
+                next = early.next_element_sibling();
                 let _ = list.insert_before(&early, row.next_sibling().as_ref());
             }
-            next = after(&row);
+            next = row.next_element_sibling();
         } else if next.as_ref() == Some(&row) {
-            next = after(&row);
+            next = row.next_element_sibling();
         } else {
             let _ = list.insert_before(&row, next.as_deref());
         }
@@ -235,8 +234,15 @@ pub fn ItemListView(store: ItemStore) -> impl IntoView {
     // Where the edited field was before the changes that are not arranged yet, if on screen:
     // the page must not follow a field the user has scrolled away from.
     let field_top = StoredValue::new(None::<f64>);
+    // While a row is held, changes to the list wait: SortableJS takes rows that shift under the
+    // pointer for a move, and puts back a removed one.
+    let holding = RwSignal::new(false);
+    let picked_up_from = StoredValue::new(Vec::<Item>::new());
     Effect::new(move || {
         let ids = visible_ids.get();
+        if holding.get() {
+            return;
+        }
         let Some(list) = todo_list_ref.get() else {
             return;
         };
@@ -331,6 +337,21 @@ pub fn ItemListView(store: ItemStore) -> impl IntoView {
         }
     });
 
+    // SortableJS misses a cancelled touch in some browsers.
+    let on_cancel = window_event_listener(leptos::ev::pointercancel, |ev| {
+        if ev.pointer_type() == "touch" {
+            release_held_row();
+        }
+    });
+    on_cleanup(move || on_cancel.remove());
+    // The page may not hear the end of a press, such as one in a menu or another tab.
+    let on_pointer_move = window_event_listener(leptos::ev::pointermove, move |ev| {
+        if holding.get_untracked() && ev.pointer_type() != "touch" && ev.buttons() == 0 {
+            release_held_row();
+        }
+    });
+    on_cleanup(move || on_pointer_move.remove());
+
     Effect::new(move || {
         if let Some(list_element) = todo_list_ref.get() {
             use wasm_bindgen::prelude::*;
@@ -369,13 +390,29 @@ pub fn ItemListView(store: ItemStore) -> impl IntoView {
             set("scrollSensitivity", 60.into());
             set("scrollSpeed", 12.into());
 
-            let store_clone = store;
-            // Both list_id and mode are Copy (all their captures are Leptos
-            // signals / ItemStore, which are Copy).
-            let list_id_for_drag = list_id;
-            let mode_for_drag = mode;
+            let on_choose =
+                Closure::<dyn Fn()>::new(move || {
+                    // The view can go in the `delay` before a touch counts as a hold.
+                    if holding.is_disposed() {
+                        return;
+                    }
+                    let items = store.items().get_untracked();
+                    picked_up_from.set_value(open.with_untracked(|open| {
+                        visible_sorted_items(&items, untrack(list_id), mode.get_untracked(), open)
+                    }));
+                    holding.set(true);
+                });
+            set("onChoose", on_choose.as_ref().clone());
+            on_choose.forget();
+
+            // Not `onEnd`, which does not follow a press that never became a drag.
+            let on_unchoose = Closure::<dyn Fn()>::new(move || {
+                holding.try_set(false);
+            });
+            set("onUnchoose", on_unchoose.as_ref().clone());
+            on_unchoose.forget();
+
             let on_end = Closure::<dyn Fn(JsValue)>::new(move |evt: JsValue| {
-                // By id: `oldIndex` is out of date if someone else changed the list mid-drag.
                 let dragged = js_sys::Reflect::get(&evt, &"item".into())
                     .ok()
                     .and_then(|v| v.dyn_into::<web_sys::Element>().ok())
@@ -386,17 +423,12 @@ pub fn ItemListView(store: ItemStore) -> impl IntoView {
                     .and_then(|v| v.as_f64())
                     .map(|f| f as usize);
 
-                if let (Some(dragged), Some(new_idx)) = (dragged, new_index) {
-                    let items = store_clone.items().get();
-                    let list_items = open.with_untracked(|open| {
-                        visible_sorted_items(&items, list_id_for_drag(), mode_for_drag.get(), open)
-                    });
-
-                    if let Some(old_idx) = list_items.iter().position(|i| i.id == dragged)
-                        && old_idx != new_idx
-                    {
-                        store_clone.move_row(&list_items, old_idx, new_idx);
-                    }
+                // SortableJS can end a drag after the view is gone.
+                if let (Some(dragged), Some(new_idx), Some(rows)) = (dragged, new_index, picked_up_from.try_get_value())
+                    && let Some(old_idx) = rows.iter().position(|i| i.id == dragged)
+                    && visible_ids.try_with_untracked(|ids| ids.contains(&dragged)) == Some(true)
+                {
+                    store.move_row(&rows, old_idx, new_idx);
                 }
             });
 

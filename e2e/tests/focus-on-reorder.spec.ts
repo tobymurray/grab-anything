@@ -317,54 +317,6 @@ test("the page stays put when the edited row moves after being scrolled away fro
   await expect(notes).toBeFocused();
 });
 
-/** Pick up Dill and hold it over Bread, so that it shows second. */
-async function holdDillOverBread(page: Page) {
-  const at = async (title: string) => {
-    const box = (await row(page, title).locator(".drag-handle").boundingBox())!;
-    return { x: box.x + box.width / 2, y: box.y + box.height / 2 };
-  };
-  const from = await at("Dill");
-  await page.mouse.move(from.x, from.y);
-  await page.mouse.down();
-  await page.mouse.move(from.x, from.y - 10, { steps: 5 });
-  await expect(page.locator("li.item.sortable-ghost")).toHaveText(/Dill/);
-  // SortableJS ignores rows that are still animating, so keep the pointer moving.
-  let to = from;
-  await expect(async () => {
-    to = await at("Bread");
-    await page.mouse.move(to.x, to.y + 4);
-    await page.mouse.move(to.x, to.y);
-    await expect(page.locator("li.item .summary-text")).toHaveText(["Apples", "Dill", "Bread", "Cheese"], { timeout: 100 });
-  }).toPass({ timeout: 5_000 });
-  return to;
-}
-
-const duringDrag = [
-  { what: "moves a row", mutation: () => move("Cheese", "a0V"), shown: ["Apples", "Cheese", "Bread"] },
-  { what: "adds a row above", mutation: () => add("Eggs", "Zz"), shown: ["Eggs", "Apples", "Bread", "Cheese"] },
-  { what: "deletes a row above", mutation: () => remove("Apples"), shown: ["Bread", "Cheese"] },
-];
-for (const { what, mutation, shown } of duringDrag) {
-  test(`a drag lands where it is shown when someone else ${what} during it`, async ({ page }) => {
-    const pointer = await holdDillOverBread(page);
-    await peer(mutation());
-    await expect(page.locator("li.item:not(.sortable-ghost) .summary-text")).toHaveText(shown, { timeout: 10_000 });
-    // SortableJS only responds to the rows now under the pointer when the pointer moves.
-    for (const nudge of [1, 0]) {
-      await page.waitForTimeout(300);
-      await page.mouse.move(pointer.x, pointer.y + nudge);
-    }
-    await page.waitForTimeout(300);
-    const order = await page.locator("li.item .summary-text").allTextContents();
-    expect(order.at(-1), "still held away from where it was picked up").not.toBe("Dill");
-    await page.mouse.up();
-    await expect(page.locator("li.item.sortable-ghost")).toHaveCount(0);
-    await expectOrder(page, order);
-    await page.reload();
-    await expectOrder(page, order);
-  });
-}
-
 test("walking a row down a long list in reorder mode keeps its button on screen", async ({ page }) => {
   await peer(...[..."bcdefghijklmnopqrst"].map((c) => add(`Row ${c}`, `a0${c}`)));
   await expect(page.locator("li.item")).toHaveCount(23, { timeout: 10_000 });
