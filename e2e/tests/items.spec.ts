@@ -19,12 +19,15 @@ test.describe("Item List View — CRUD", () => {
     await expect(page.locator("li.item")).toHaveCount(1);
   });
 
-  test("create multiple items in sequence", async ({ page, snap }) => {
+  test("each new item appears at the top", async ({ page, snap }) => {
     await addItem(page, "First item");
     await addItem(page, "Second item");
     await addItem(page, "Third item");
-    await expect(page.locator("li.item")).toHaveCount(3);
+    const titles = page.locator("li.item .summary-text");
+    await expect(titles).toHaveText(["Third item", "Second item", "First item"]);
     await snap("items-multiple");
+    await page.reload();
+    await expect(titles).toHaveText(["Third item", "Second item", "First item"]);
   });
 
   test("complete item via checkbox", async ({ page, snap }) => {

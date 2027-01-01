@@ -3,9 +3,9 @@ import { test, expect, navigateToList, addItem } from "../fixtures/base";
 test.describe("Reorder mode (keyboard)", () => {
   test.beforeEach(async ({ page }) => {
     await navigateToList(page, `ReorderMode-${Date.now()}`);
-    await addItem(page, "Item A");
-    await addItem(page, "Item B");
     await addItem(page, "Item C");
+    await addItem(page, "Item B");
+    await addItem(page, "Item A");
   });
 
   test("Reorder button toggles mode and swaps row controls", async ({ page }) => {

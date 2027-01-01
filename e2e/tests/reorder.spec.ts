@@ -3,10 +3,9 @@ import { test, expect, navigateToList, addItem, dragToTop } from "../fixtures/ba
 test.describe("Drag-and-drop reordering", () => {
   test.beforeEach(async ({ page }) => {
     await navigateToList(page, `Reorder-${Date.now()}`);
-    // Add three items — they appear top-to-bottom in creation order
-    await addItem(page, "Item A");
-    await addItem(page, "Item B");
     await addItem(page, "Item C");
+    await addItem(page, "Item B");
+    await addItem(page, "Item A");
   });
 
   test("dragging an item changes its order", async ({ page, snap }) => {

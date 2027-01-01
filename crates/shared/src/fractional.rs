@@ -192,13 +192,18 @@ pub fn key_between(a: Option<&str>, b: Option<&str>) -> Result<String, KeyError>
         (None, Some(b)) => {
             let ib = integer_part(b)?;
             let fb = &b[ib.len()..];
-            if ib == smallest_integer() {
+            let smallest = smallest_integer();
+            if ib == smallest {
                 return Ok(format!("{ib}{}", midpoint("", Some(fb))));
             }
             if ib < b {
                 return Ok(ib.to_string());
             }
-            decrement_integer(ib).ok_or(KeyError::Exhausted)
+            let previous = decrement_integer(ib).ok_or(KeyError::Exhausted)?;
+            if previous == smallest {
+                return Ok(format!("{previous}{}", midpoint("", None)));
+            }
+            Ok(previous)
         }
         (Some(a), None) => {
             let ia = integer_part(a)?;
@@ -296,6 +301,10 @@ mod tests {
             key_between(None, Some("A00000000000000000000000000")),
             Err(KeyError::Invalid(_))
         ));
+        assert_eq!(
+            kb(None, Some("A00000000000000000000000001")),
+            "A00000000000000000000000000V"
+        );
         assert_eq!(
             kb(None, Some("A000000000000000000000000001")),
             "A000000000000000000000000000V"
